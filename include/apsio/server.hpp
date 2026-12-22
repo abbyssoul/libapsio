@@ -22,6 +22,7 @@
 
 #include <kasofs/kasofs.hpp>
 #include <solace/dialstring.hpp>
+#include <solace/optional.hpp>
 #include <solace/posixErrorDomain.hpp>
 
 #include <asio/io_context.hpp>
@@ -100,7 +101,19 @@ struct Observer {
  */
 struct Server {
 
+	/// Kind of a node: the filesystem driver that serves it and the driver's node type.
+	struct NodeKind {
+		kasofs::VfsId		fsId;
+		kasofs::VfsNodeType	nodeType;
+	};
+
 	struct BaseConfig {
+		/**
+		 * Kind of node that a 9P `create` makes for a regular file. A VFS can hold files of several drivers, so the
+		 * server can not choose one: without it, clients can create directories but not files.
+		 */
+		Solace::Optional<NodeKind>	newFileKind{};
+
 		/// Maximum number of concurrent connections allowed.
 		Solace::uint16		maxConnections{32};
 

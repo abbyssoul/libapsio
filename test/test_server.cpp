@@ -72,13 +72,13 @@ TEST_F(TestServer, callingListenMoreThenOnceIsOk) {
 	std::string strPath{"unix:"};
 	strPath += (std::filesystem::temp_directory_path() / "apsio.test");
 
-	auto maybeLocal = tryParseDailString(StringView(strPath.data(), strPath.size()));
+	auto maybeLocal = tryParseDialString(StringView(strPath.data(), strPath.size()));
 	ASSERT_TRUE(maybeLocal.isOk());
 
 	auto maybeListeners1 = server.listen(*maybeLocal, Server::Config{});
 	EXPECT_TRUE(maybeListeners1.isOk());
 
-	auto maybeRemote = tryParseDailString("tcp:0.0.0.0:53535");
+	auto maybeRemote = tryParseDialString("tcp:0.0.0.0:53535");
 	ASSERT_TRUE(maybeRemote.isOk());
 
 	auto maybeListeners2 = server.listen(*maybeRemote, Server::Config{});
@@ -91,7 +91,7 @@ TEST_F(TestServer, emptyAuthPolicyDenyAll) {
 
 	std::string strPath{"unix:"};
 	strPath += (std::filesystem::temp_directory_path() / "apsio.test");
-	auto maybeLocal = tryParseDailString(StringView(strPath.data(), strPath.size()));
+	auto maybeLocal = tryParseDialString(StringView(strPath.data(), strPath.size()));
 	ASSERT_TRUE(maybeLocal.isOk());
 
 	Server::Config config;

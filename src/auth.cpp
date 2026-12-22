@@ -38,7 +38,7 @@ lookup(StringView uname) {
 	char uNameBuffer[256];
 	char pwdBuffer[256];
 
-	auto unameSize = std::min<size_t>(sizeof(uNameBuffer) - 1, uname.size());
+	auto unameSize = std::min<StringView::size_type>(sizeof(uNameBuffer) - 1, uname.size());
 	strncpy(uNameBuffer, uname.data(), unameSize);
 	uNameBuffer[unameSize] = 0;
 

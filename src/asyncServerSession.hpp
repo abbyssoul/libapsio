@@ -38,6 +38,7 @@
 
 #include <memory>  // std::unique_ptr
 #include <unordered_map>
+#include <unordered_set>
 
 
 namespace apsio {
@@ -48,6 +49,15 @@ void logConnection(asio::ip::tcp::socket const& channel);
 
 namespace impl {
 
+
+
+/// 9P dialect negotiated for a session: the base protocol or one of its extensions.
+enum class Dialect : Solace::byte {
+	Base,  //!< 9P2000
+	Unix,  //!< 9P2000.u: Unix users, extended stat and errno codes
+	Erlang,  //!< 9P2000.e: session resumption, short reads and writes
+	Linux,  //!< 9P2000.L: Linux file operations and errno codes
+};
 
 
 /**
@@ -74,11 +84,16 @@ struct UnauthenticatedSessionHandler : public UnversionedSessionHandler {
 
 	UnauthenticatedSessionHandler(styxe::RequestParser&& parser,
 								  std::shared_ptr<Auth::Policy> auth,
-								  UnversionedSessionHandler&& baseHandler) noexcept
+								  UnversionedSessionHandler&& baseHandler,
+								  Dialect sessionDialect = Dialect::Base) noexcept
 		: UnversionedSessionHandler{Solace::mv(baseHandler)}
 		, _parser{Solace::mv(parser)}
 		, _authPolicy{Solace::mv(auth)}
+		, _dialect{sessionDialect}
 	{}
+
+	/// The dialect of 9P the session speaks.
+	Dialect dialect() const noexcept { return _dialect; }
 
 	styxe::RequestParser&			parser() noexcept			{ return _parser; }
 	styxe::RequestParser const&		parser() const noexcept		{ return _parser; }
@@ -99,6 +114,7 @@ protected:
 
 	styxe::RequestParser						_parser;
 	std::shared_ptr<Auth::Policy>				_authPolicy;
+	Dialect										_dialect;
 
 	/// Active auth 'files'
 	std::unordered_map<styxe::Fid, AuthFile>   _fidToAuth;
@@ -115,38 +131,39 @@ static_assert(std::is_move_constructible_v<UnauthenticatedSessionHandler>);
 struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	using size_type = styxe::size_type;
 
+	/**
+	 * What a fid names: a node and the directory it was reached from. The name is not kept: another session may
+	 * rename or remove the link, so the name is looked up in the directory when it is needed, @see linkName.
+	 */
 	struct FidEntry {
-		kasofs::Entry		entry;
+		kasofs::INode::Id	nodeId;
 		kasofs::INode::Id	parentId;
 
-		constexpr FidEntry(kasofs::Entry e, kasofs::INode::Id pId) noexcept
-			: entry{e}
+		constexpr FidEntry(kasofs::INode::Id id, kasofs::INode::Id pId) noexcept
+			: nodeId{id}
 			, parentId{pId}
 		{}
 
-		constexpr FidEntry(Solace::StringView name, kasofs::INode::Id nodeId, kasofs::INode::Id pId) noexcept
-			: entry{name, nodeId}
-			, parentId{pId}
-		{}
+		/// The root of an attached tree is its own parent.
+		bool isRoot() const noexcept { return nodeId == parentId; }
 	};
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
-						   styxe::Fid fid, Solace::StringView aname, kasofs::INode::Id id,
+						   styxe::Fid fid, kasofs::INode::Id id,
 						   UnauthenticatedSessionHandler&& handler) noexcept
 		: UnauthenticatedSessionHandler{Solace::mv(handler)}
 		, _vfs{vfs}
 		, _user{user}
+		, _treeId{id}
 	{
-		hashFid(fid, aname, id, id);
+		hashFid(fid, FidEntry{id, id});
 	}
 
 	kasofs::Vfs& vfs() noexcept		{ return _vfs; }
 	kasofs::User user() noexcept	{ return _user; }
 
-	bool
-	hashFid(styxe::Fid fid, Solace::StringView name, kasofs::INode::Id nodeId, kasofs::INode::Id parentId) noexcept {
-		return _fidToEntry.try_emplace(fid, name, nodeId, parentId).second;
-	}
+	/// Root of the tree the session attached to: '..' does not walk above it.
+	kasofs::INode::Id treeId() const noexcept { return _treeId; }
 
 	bool
 	hashFid(styxe::Fid fid, FidEntry entry) noexcept {
@@ -156,7 +173,23 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	void
 	removeEntryByFid(styxe::Fid fid) {
 		_fidToEntry.erase(fid);
+		_removeOnClunk.erase(fid);
 	}
+
+	/// Remove the file a fid names when the fid is clunked: the fid was opened with ORCLOSE.
+	void
+	removeOnClunk(styxe::Fid fid) {
+		_removeOnClunk.insert(fid);
+	}
+
+	bool
+	isRemovedOnClunk(styxe::Fid fid) const noexcept {
+		return _removeOnClunk.find(fid) != _removeOnClunk.end();
+	}
+
+	/// Current name of the link a fid was reached by, or none if the link was removed. The root is named "/".
+	Solace::Optional<Solace::StringView>
+	linkName(FidEntry entry) const noexcept;
 
 	Solace::Optional<FidEntry>
 	entryByFid(styxe::Fid fid) const noexcept {
@@ -191,10 +224,12 @@ private:
 
 	std::reference_wrapper<kasofs::Vfs>		_vfs;
 	kasofs::User							_user;
+	kasofs::INode::Id						_treeId;
 
 	// Cache
 	std::unordered_map<styxe::Fid, FidEntry>		_fidToEntry;
 	std::unordered_map<styxe::Fid, kasofs::File>	_openedNodes;
+	std::unordered_set<styxe::Fid>					_removeOnClunk;
 };
 
 // SessionProtocolHandler type requirements
@@ -225,6 +260,7 @@ struct AsyncSessionBase :
 					 Solace::MemoryResource&& inBuffer,
 					 Solace::MemoryResource&& outBuffer) noexcept
 		: Session{server, Solace::mv(authPolicy), observer}
+		, _config{config}
 		, _protocolHandler{UnversionedSessionHandler(config.maxMessageSize - styxe::headerSize())}
 		, _requestBuffer{Solace::mv(inBuffer)}
 		, _responseBuffer{Solace::mv(outBuffer)}
@@ -254,6 +290,9 @@ protected:
 	}
 
 protected:
+
+	/// Configuration of the listener that accepted this session
+	Server::BaseConfig		_config;
 
 	/// State of the session:
 	SessionHandler			_protocolHandler;

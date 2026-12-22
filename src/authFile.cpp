@@ -15,6 +15,9 @@
 */
 #include "authFile.hpp"
 
+#include <solace/posixErrorDomain.hpp>
+#include <solace/utils.hpp>  // narrow_cast
+
 
 using namespace Solace;
 using namespace apsio;
@@ -35,11 +38,16 @@ AuthFile::AuthFile(String user, Optional<uint32> uid, String resource, Auth::Str
 apsio::Result<AuthFile::size_type>
 AuthFile::write(MemoryView data, uint64 offset) {
 	auto view = _authBuffer.view();
-	auto writeResult = view.write(data, offset);
-	if (!writeResult)
-		return writeResult.moveError();
+	if (offset > view.size()) {
+		return makeError(GenericError::DOM, "AuthFile::write");
+	}
 
-	return 0;
+	auto dest = view.slice(narrow_cast<size_type>(offset), view.size());
+	if (auto writeResult = dest.write(data); !writeResult) {
+		return writeResult.moveError();
+	}
+
+	return Ok(data.size());
 }
 
 

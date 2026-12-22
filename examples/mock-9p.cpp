@@ -92,7 +92,7 @@ struct RegularFS final : public kasofs::Filesystem {
 		kasofs::INode node{type, owner, perms};
 		node.vfsData = nextId();
 
-		return Ok(std::move(node));
+		return Ok(mv(node));
 	}
 
 	kasofs::Result<void> destroyNode(kasofs::INode& node) override {
@@ -118,7 +118,7 @@ struct RegularFS final : public kasofs::Filesystem {
 	}
 
 	kasofs::Result<size_type>
-	read(OpenFID streamId, kasofs::INode&, size_type, Solace::MutableMemoryView dest) override {
+	read(OpenFID streamId, kasofs::INode&, size_type offset, Solace::MutableMemoryView dest) override {
 		auto it = _openFiles.find(streamId);
 		if (it == _openFiles.end()) {
 			return makeError(GenericError::IO, "read");
@@ -279,7 +279,8 @@ mountFiles(kasofs::Vfs& vfs, kasofs::User user, int argc, char* const* argv) {
 }
 
 
-Solace::Result<void, Error>
+/// Register the RAM fs driver and create a file with it. Returns the driver's id.
+Solace::Result<kasofs::VfsId, Error>
 mountRamFS(kasofs::Vfs& vfs, kasofs::User user) {
 	auto maybeRamFsDriverId = vfs.registerFilesystem<kasofs::RamFS>(4096);
 	if (!maybeRamFsDriverId) {
@@ -307,12 +308,13 @@ mountRamFS(kasofs::Vfs& vfs, kasofs::User user) {
 		return writeResult.moveError();
 	}
 
-	return Ok();
+	return Ok(ramFsId);
 }
 
 
+/// Make a VFS with the files given on the command line. The id of its RAM fs driver is written to 'ramFsId'.
 Solace::Result<kasofs::Vfs, Error>
-makeVFS(int argc, char* const* argv) {
+makeVFS(int argc, char* const* argv, kasofs::VfsId& ramFsId) {
 	auto currentUser = getSystemUser();
 	auto maybeVfs = apsio::Result<kasofs::Vfs>{types::okTag, in_place, currentUser, kasofs::FilePermissions{0777}};
 	auto& vfs = maybeVfs.unwrap();
@@ -322,13 +324,17 @@ makeVFS(int argc, char* const* argv) {
 	if (!maybeMounted)
 		return maybeMounted.moveError();
 
+	ramFsId = *maybeMounted;
+
 	return maybeVfs;
 }
 
 apsio::Server::Config
-configure() {
+configure(kasofs::VfsId ramFsId) {
 	apsio::Server::Config config{};
 	config.authPolicy = configureAuthPolicy();
+	// Files that clients create are kept in RAM
+	config.newFileKind = apsio::Server::NodeKind{ramFsId, kasofs::RamFS::kNodeType};
 
 	return config;
 }
@@ -345,7 +351,7 @@ int main(int argc, char* const* argv) {
 	}
 
 	// Attempt to parse a dialstring - address to listen for incoming connections for.
-	auto maybeBind = tryParseDailString(argv[1]);
+	auto maybeBind = tryParseDialString(argv[1]);
 	if (!maybeBind) {
 		return logAndExit("Error parsing dial-string", maybeBind);
 	}
@@ -365,13 +371,14 @@ int main(int argc, char* const* argv) {
 	});
 
 	// Create a new vfs with mounted files
-	auto maybeVfs = makeVFS(argc, argv);
+	kasofs::VfsId ramFsId{};
+	auto maybeVfs = makeVFS(argc, argv, ramFsId);
 	if (!maybeVfs) {
 		return logAndExit("Create VFS", maybeVfs);
 	}
 
 	auto mockServer = apsio::SimpleServer{iocontext, *maybeVfs};
-	auto maybeListener = mockServer.listen(*maybeBind, configure());
+	auto maybeListener = mockServer.listen(*maybeBind, configure(ramFsId));
 	if (!maybeListener) {
 		return logAndExit("Error attempting to listen", maybeListener);
 	}
