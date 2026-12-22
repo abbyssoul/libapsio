@@ -15,6 +15,8 @@
 */
 #include <apsio/simpleServer.hpp>
 
+#include "regularFs.hpp"
+
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <solace/posixErrorDomain.hpp>
 #include <solace/output_utils.hpp>
@@ -22,12 +24,10 @@
 #include <asio/signal_set.hpp>
 
 #include <iostream>
-#include <filesystem> // C++17 filesystem for file name handling
-#include <map>
+#include <filesystem>  // C++17 filesystem for file name handling
 
 #include <stdlib.h>
-#include <sys/types.h>
-#include <sys/stat.h>
+#include <unistd.h>  // getuid
 
 
 using namespace Solace;
@@ -49,8 +49,8 @@ usage(const char* progname) {
 			  << "  -h  Display help and exit\n"
 			  << "\n"
 			  << "Arguments: \n"
-			  << "  [dial]   Bind-address to listen for connections\n"
-			  << "  <Files>  List of files to serve\n"
+			  << "  [dial]   Address to listen on, such as tcp:127.0.0.1:5640 or unix:/tmp/mock.sock\n"
+			  << "  <Files>  List of files to serve, read-only\n"
 			  << "\n"
 			  << std::endl;
 
@@ -79,143 +79,27 @@ getSystemUser() noexcept {
 
 
 /**
- * VFS driver to serve *regular* system files.
+ * Let users of this host in. On a Unix socket the kernel tells who a client is. Over a network nothing does: then any
+ * client that names an account is believed, as this is a demo for trusted clients.
  */
-struct RegularFS final : public kasofs::Filesystem {
-	using FileHandle = std::unique_ptr<FILE, decltype(&fclose)>;
-
-	// Filesystem interface
-	kasofs::FilePermissions defaultFilePermissions(NodeType) const noexcept override { return {0666}; }
-
-	kasofs::Result<kasofs::INode>
-	createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override {
-		kasofs::INode node{type, owner, perms};
-		node.vfsData = nextId();
-
-		return Ok(mv(node));
+apsio::Result<apsio::Auth::Policy>
+configureAuthPolicy(DialString const& endpoint) {
+	std::unique_ptr<apsio::Auth::Strategy> strategy;
+	if (endpoint.protocol == kProtocolUnix) {
+		strategy = std::make_unique<apsio::Auth::PeerCredentials>();
+	} else {
+		std::clog << "Warning: clients are not authenticated. Use this for trusted clients only\n";
+		strategy = std::make_unique<apsio::Auth::TrustedLocalUsers>();
 	}
 
-	kasofs::Result<void> destroyNode(kasofs::INode& node) override {
-		_nameBind.erase(node.vfsData);
-		return Ok();
-	}
-
-	kasofs::Result<OpenFID>
-	open(kasofs::INode& node, kasofs::Permissions) override {
-		auto boundNameIt = _nameBind.find(node.vfsData);
-		if (boundNameIt == _nameBind.end()) {
-			return makeError(GenericError::NOENT, "open: node name not bound");
-		}
-
-		auto file = FileHandle{fopen(boundNameIt->second.c_str(), "rw"), &fclose};
-		if (!file)
-			return makeErrno();
-
-		auto fileId = nextOpenId();
-		_openFiles.emplace(fileId, mv(file));
-
-		return fileId;
-	}
-
-	kasofs::Result<size_type>
-	read(OpenFID streamId, kasofs::INode&, size_type offset, Solace::MutableMemoryView dest) override {
-		auto it = _openFiles.find(streamId);
-		if (it == _openFiles.end()) {
-			return makeError(GenericError::IO, "read");
-		}
-
-		auto file = it->second.get();
-		size_type bytesRead = fread(dest.dataAddress(), 1, dest.size(), file);
-		if (ferror(file)) {
-			return makeErrno("read");
-		}
-
-		return bytesRead;
-	}
-
-
-	kasofs::Result<size_type>
-	write(OpenFID streamId, kasofs::INode&, size_type, Solace::MemoryView src) override {
-		auto it = _openFiles.find(streamId);
-		if (it == _openFiles.end()) {
-			return makeError(GenericError::IO, "write");
-		}
-
-		auto file = it->second.get();
-		size_type bytesWritten = fwrite(src.dataAddress(), 1, src.size(), file);
-		if (ferror(file)) {
-			return makeErrno("write");
-		}
-
-		return bytesWritten;
-	}
-
-
-	kasofs::Result<size_type>
-	seek(OpenFID streamId, kasofs::INode&, size_type offset, SeekDirection direction) override {
-		auto it = _openFiles.find(streamId);
-		if (it == _openFiles.end()) {
-			return makeError(GenericError::IO, "seek");
-		}
-
-		auto const origin = (direction == SeekDirection::FromStart)
-				? SEEK_SET
-				: (direction == SeekDirection::Relative) ? SEEK_CUR : SEEK_END;
-
-		auto file = it->second.get();
-		if (fseek(file, offset, origin)) {
-			return makeErrno("seek");
-		}
-
-		size_type currentPos = ftell(file);
-		return currentPos;
-	}
-
-
-	kasofs::Result<void>
-	close(OpenFID streamId, kasofs::INode&) override {
-		_openFiles.erase(streamId);
-		return Ok();
-	}
-
-
-	void bind(StringView filename, kasofs::INode& node) {
-		auto it = _nameBind.emplace(node.vfsData, std::string{filename.data(), filename.size()});
-
-		struct stat fileStats;
-		if (stat(it.first->second.c_str(), &fileStats) == 0) {
-			node.atime = fileStats.st_atim.tv_sec;
-			node.mtime = fileStats.st_mtim.tv_sec;
-			node.dataSize = fileStats.st_size;
-			node.owner = kasofs::User{fileStats.st_uid, fileStats.st_gid};
-		}
-	}
-
-
-protected:
-
-	kasofs::INode::VfsData		nextId() noexcept { return _idBase++; }
-	OpenFID						nextOpenId() noexcept { return _openIdBase++; }
-
-private:
-
-	kasofs::INode::VfsData	_idBase{0};
-	OpenFID					_openIdBase{0};
-
-	std::unordered_map<NodeType, std::string>	_nameBind;
-	std::unordered_map<OpenFID, FileHandle>		_openFiles;
-};
-
-
-apsio::Auth::Policy
-configureAuthPolicy() {
-	apsio::Auth::Policy::ACL acl{{"*", "*"}, std::make_unique<apsio::Auth::Strategy>()};
-	acl.strategy->isRequired = false;
+	apsio::Auth::Policy::ACL acl{{"*", "*"}, mv(strategy)};
 
 	auto maybePolicy = makeArrayOf<apsio::Auth::Policy::ACL>(mv(acl));
-	// CHECK ERRORS
+	if (!maybePolicy) {
+		return maybePolicy.moveError();
+	}
 
-	return apsio::Auth::Policy{maybePolicy.moveResult()};
+	return apsio::Result<apsio::Auth::Policy>{types::okTag, in_place, maybePolicy.moveResult()};
 }
 
 
@@ -260,16 +144,17 @@ mountFiles(kasofs::Vfs& vfs, kasofs::User user, int argc, char* const* argv) {
 			 return maybeNodeId.moveError();
 		 }
 
-		 auto boundName = vfs.nodeById(*maybeNodeId)
-				 .map([fileName, fsDriver, &vfs, &maybeNodeId](kasofs::INode& node) {
-					 fsDriver->bind(fileName, node);
-					 vfs.updateNode(*maybeNodeId, node);
-					 return 0;
-				 });
-
-		 if (!boundName) {
-			 std::cerr << "[Internal]: Failed to bind filename: " << fileName << '\n';
+		 auto maybeNode = vfs.nodeById(*maybeNodeId);
+		 if (!maybeNode) {
 			 return makeError(GenericError::IO, "Failed to bind a name");
+		 }
+
+		 auto& node = *maybeNode;
+		 auto bound = fsDriver->bind(argv[i], node)
+				 .then([&]() { return vfs.updateNode(*maybeNodeId, node); });
+		 if (!bound) {
+			 std::cerr << "[Internal]: Failed to bind filename: " << fileName << '\n';
+			 return bound.moveError();
 		 }
 
 		 std::clog << "[ok]\n";
@@ -279,10 +164,13 @@ mountFiles(kasofs::Vfs& vfs, kasofs::User user, int argc, char* const* argv) {
 }
 
 
+/// Size of all files that clients create together.
+constexpr uint32 RamFsCapacity = 16 * 1024 * 1024;
+
 /// Register the RAM fs driver and create a file with it. Returns the driver's id.
 Solace::Result<kasofs::VfsId, Error>
 mountRamFS(kasofs::Vfs& vfs, kasofs::User user) {
-	auto maybeRamFsDriverId = vfs.registerFilesystem<kasofs::RamFS>(4096);
+	auto maybeRamFsDriverId = vfs.registerFilesystem<kasofs::RamFS>(RamFsCapacity);
 	if (!maybeRamFsDriverId) {
 		std::cerr << "[Internal]: Failed to register RAM fs driver\n";
 		return maybeRamFsDriverId.moveError();
@@ -329,14 +217,20 @@ makeVFS(int argc, char* const* argv, kasofs::VfsId& ramFsId) {
 	return maybeVfs;
 }
 
-apsio::Server::Config
-configure(kasofs::VfsId ramFsId) {
+apsio::Result<apsio::Server::Config>
+configure(kasofs::VfsId ramFsId, DialString const& endpoint) {
+	auto maybePolicy = configureAuthPolicy(endpoint);
+	if (!maybePolicy) {
+		return maybePolicy.moveError();
+	}
+
 	apsio::Server::Config config{};
-	config.authPolicy = configureAuthPolicy();
+	config.authPolicy = maybePolicy.moveResult();
 	// Files that clients create are kept in RAM
 	config.newFileKind = apsio::Server::NodeKind{ramFsId, kasofs::RamFS::kNodeType};
+	config.logsMessages = true;
 
-	return config;
+	return apsio::Result<apsio::Server::Config>{types::okTag, in_place, mv(config)};
 }
 
 }  // anonymous namespace
@@ -378,7 +272,12 @@ int main(int argc, char* const* argv) {
 	}
 
 	auto mockServer = apsio::SimpleServer{iocontext, *maybeVfs};
-	auto maybeListener = mockServer.listen(*maybeBind, configure(ramFsId));
+	auto maybeConfig = configure(ramFsId, *maybeBind);
+	if (!maybeConfig) {
+		return logAndExit("Error configuring the server", maybeConfig);
+	}
+
+	auto maybeListener = mockServer.listen(*maybeBind, maybeConfig.moveResult());
 	if (!maybeListener) {
 		return logAndExit("Error attempting to listen", maybeListener);
 	}
@@ -400,6 +299,8 @@ int main(int argc, char* const* argv) {
 
 	std::clog << "Listening on: '" << *maybeBind << "'\n";
 	iocontext.run();
+
+	mockServer.terminate();  // Closes the files that clients have open, while the VFS still exists
 	std::clog << "done\n";
 
 	return EXIT_SUCCESS;

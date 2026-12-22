@@ -16,7 +16,10 @@
 #include "authFile.hpp"
 
 #include <solace/posixErrorDomain.hpp>
-#include <solace/utils.hpp>  // narrow_cast
+#include <solace/output_utils.hpp>
+
+#include <algorithm>  // std::min
+#include <iostream>  // std::clog
 
 
 using namespace Solace;
@@ -24,41 +27,90 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
-AuthFile::AuthFile(String user, Optional<uint32> uid, String resource, Auth::Strategy& auth)
+AuthFile::AuthFile(String user, Optional<uint32> uid, String resource, std::unique_ptr<Auth::Exchange> exchange,
+				   Limits limits) noexcept
 	: _uname{mv(user)}
 	, _resource{mv(resource)}
 	, _uid{mv(uid)}
-	, _strategy{auth}
-	, _authBuffer{}
+	, _exchange{mv(exchange)}
+	, _limits{limits}
 {
+}
 
+
+Error
+AuthFile::fail(StringLiteral cause) {
+	std::clog << "Authentication failed: " << cause << '\n';
+	_exchange.reset();
+
+	return makeError(GenericError::ACCES, "auth");
+}
+
+
+apsio::Result<void>
+AuthFile::requireActive() {
+	if (hasFailed()) {
+		return makeError(GenericError::ACCES, "auth");
+	}
+	if (!_exchange->user() && Clock::now() >= _limits.expiresAt) {
+		return fail("took too long");
+	}
+
+	return Ok();
 }
 
 
 apsio::Result<AuthFile::size_type>
-AuthFile::write(MemoryView data, uint64 offset) {
-	auto view = _authBuffer.view();
-	if (offset > view.size()) {
-		return makeError(GenericError::DOM, "AuthFile::write");
+AuthFile::write(MemoryView data) {
+	if (auto active = requireActive(); !active) {
+		return active.moveError();
+	}
+	if (data.size() > _limits.maxData) {
+		return fail("too much data");
 	}
 
-	auto dest = view.slice(narrow_cast<size_type>(offset), view.size());
-	if (auto writeResult = dest.write(data); !writeResult) {
-		return writeResult.moveError();
+	auto const written = _exchange->write(data);
+	if (!written || *written > data.size()) {
+		return fail("refused");
+	}
+	_limits.maxData -= *written;
+
+	return Ok(size_type{*written});
+}
+
+
+apsio::Result<AuthFile::size_type>
+AuthFile::read(MutableMemoryView dest) {
+	if (auto active = requireActive(); !active) {
+		return active.moveError();
 	}
 
-	return Ok(data.size());
+	auto const room = std::min(dest.size(), _limits.maxData);
+	auto const bytesRead = _exchange->read(dest.slice(0, room));
+	if (!bytesRead || *bytesRead > room) {
+		return fail("refused");
+	}
+	_limits.maxData -= *bytesRead;
+
+	return Ok(size_type{*bytesRead});
 }
 
 
 apsio::Result<kasofs::User>
 AuthFile::authenticate(StringView uname, Optional<uint32> uid, StringView resource) {
-	// Check username and resource the same as what this file been created for.
-	Auth::Match acl{_uname.view(), _resource.view()};
-	if (!acl.matches({uname, resource}) || _uid != uid) {
+	// The user and resource must be exactly what this file was created for. This is not a policy rule: the names are
+	// the client's, so a "*" among them is no wildcard.
+	if (!(_uname.view() == uname) || !(_resource.view() == resource) || _uid != uid) {
+		return makeError(GenericError::ACCES, "authenticate");
+	}
+	if (auto active = requireActive(); !active) {
+		return active.moveError();
+	}
+
+	auto const maybeUser = _exchange->user();
+	if (!maybeUser) {
 		return makeError(GenericError::ACCES, "authenticate");
 	}
 
-	// Delegate authentication to the strategy
-	return _strategy.get().authenticate(uname, uid, resource, _authBuffer.view());
+	return Ok(kasofs::User{*maybeUser});
 }

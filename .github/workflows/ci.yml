@@ -53,6 +53,11 @@ jobs:
             build_type: Release
             cppstd: 23
 
+          # Without OpenSSL
+          - config: { name: Linux x86_64 GCC no TLS, runner: ubuntu-24.04, cc: gcc, cxx: g++ }
+            build_type: Release
+            without_tls: true
+
     steps:
       - uses: actions/checkout@v7
 
@@ -96,6 +101,7 @@ jobs:
           -s build_type=${{ matrix.build_type }}
           -s compiler.cppstd=${{ matrix.cppstd || 17 }}
           -o "&:shared=${{ matrix.shared && 'True' || 'False' }}"
+          -o "&:with_tls=${{ matrix.without_tls && 'False' || 'True' }}"
 
   # Debug build with AddressSanitizer and UndefinedBehaviorSanitizer.
   sanitizers:

@@ -1,0 +1,705 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * apsio Unit Test Suit
+ *	@file test/test_tls.cpp
+ *	@brief		TLS endpoints: who is let in by a certificate, end to end over TCP
+ ******************************************************************************/
+#include <apsio/simpleServer.hpp>    // Class being tested.
+
+#include "asio_utils.hpp"
+#include "tempDirectory.hpp"
+#include "testPki.hpp"
+
+#include <kasofs/extras/ramfsDriver.hpp>
+#include <styxe/styxe.hpp>
+
+#include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/ssl.hpp>
+#include <asio/write.hpp>
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <vector>
+
+#include <pwd.h>  // getpwuid
+#include <unistd.h>  // getuid
+
+
+using namespace Solace;
+using namespace apsio;
+
+
+namespace /*anonymous*/ {
+
+constexpr styxe::Fid RootFid = 1;
+constexpr styxe::size_type LargeMessage = 1024 * 1024;
+
+StringView
+asView(std::string const& text) {
+	return {text.data(), static_cast<StringView::size_type>(text.size())};
+}
+
+/// An account of this host that is not root.
+std::string
+userAccount() {
+	auto const* account = getpwuid(getuid());  // NOLINT(runtime/threadsafe_fn): tests run on one thread
+	return account && account->pw_uid != 0 ? account->pw_name : "daemon";
+}
+
+
+/// How far a client gets.
+enum class Outcome {
+	NoSession,  //!< The connection was closed before any 9P
+	Refused,
+	Attached
+};
+
+std::ostream& operator<< (std::ostream& ostr, Outcome outcome) {
+	char const* const names[] = {"NoSession", "Refused", "Attached"};
+	return ostr << names[static_cast<int>(outcome)];
+}
+
+
+/// Run the server until something has happened. False if it did not in time.
+bool
+runUntil(asio::io_context& iocontext, std::function<bool()> const& isDone,
+		 std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+	auto const giveUpAt = std::chrono::steady_clock::now() + timeout;
+	while (!isDone()) {
+		if (std::chrono::steady_clock::now() > giveUpAt) {
+			return false;
+		}
+		iocontext.restart();
+		iocontext.run_one_for(std::chrono::milliseconds{5});
+	}
+	return true;
+}
+
+
+/// Run an operation to its end. None if it did not end in time: then it can still end later, so it owns its result.
+template <typename Operation>
+std::optional<asio::error_code>
+outcomeOf(asio::io_context& iocontext, Operation&& start) {
+	auto const outcome = std::make_shared<std::optional<asio::error_code>>();
+	start([outcome](asio::error_code const& ec, auto...) { *outcome = ec; });
+	runUntil(iocontext, [&] { return outcome->has_value(); });
+	return *outcome;
+}
+
+
+/// Run an operation to its end. True if it succeeded.
+template <typename Operation>
+bool
+succeeds(asio::io_context& iocontext, Operation&& start) {
+	auto const outcome = outcomeOf(iocontext, start);
+	return outcome && !*outcome;
+}
+
+
+/// A 9P client over TLS, on the thread of the server.
+struct TlsClient {
+	TlsClient(asio::io_context& iocontext, uint16 port, std::string const& authorities, pki::Identity const* identity,
+			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION)
+		: _iocontext{iocontext}
+		, _context{asio::ssl::context::tls_client}
+	{
+		_context.load_verify_file(authorities);
+		_context.set_verify_mode(asio::ssl::verify_peer);
+		SSL_CTX_set_max_proto_version(_context.native_handle(), maxVersion);
+		if (identity) {
+			SSL_CTX_use_certificate(_context.native_handle(), identity->certificate.get());
+			SSL_CTX_use_PrivateKey(_context.native_handle(), identity->key.get());
+			if (intermediate) {
+				SSL_CTX_add1_chain_cert(_context.native_handle(), intermediate);
+			}
+		}
+
+		_stream.emplace(_iocontext, _context);
+		_stream->next_layer().connect({asio::ip::address_v4::loopback(), port});
+
+		_isOpen = succeeds(_iocontext, [&](auto handler) {
+			_stream->async_handshake(asio::ssl::stream_base::client, handler);
+		});
+	}
+
+	/// Send a request. Its response is in 'payload'.
+	/// @return Type of the response, or 0 if the connection was closed.
+	template <typename Request>
+	byte call(Request const& request) {
+		if (!_isOpen) {
+			return 0;
+		}
+
+		auto writer = ByteWriter{wrapMemory(_buffer.data(), _buffer.size())};
+		auto messageWriter = styxe::RequestWriter{writer, 1};
+		messageWriter << request;
+		auto const isSent = succeeds(_iocontext, [&](auto handler) {
+			asio::async_write(*_stream, asio_buffer(writer.viewWritten()), handler);
+		});
+		if (!isSent || !receive(styxe::headerSize())) {
+			return 0;
+		}
+
+		uint32 size = 0;
+		memcpy(&size, _buffer.data(), sizeof(size));
+		auto const type = _buffer[4];
+		payloadSize = size - styxe::headerSize();
+
+		return receive(payloadSize) ? type : byte{0};
+	}
+
+	Outcome attach(std::string const& uname, styxe::size_type messageSize = 8192) {
+		auto const version = call(styxe::Request::Version{messageSize, styxe::kProtocolVersion});
+		if (version != styxe::messageCodeOf<styxe::Response::Version>()) {
+			return Outcome::NoSession;
+		}
+
+		auto const response = call(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(uname), ""});
+		return response == styxe::messageCodeOf<styxe::Response::Attach>()
+				? Outcome::Attached
+				: response == styxe::messageCodeOf<styxe::Response::Error>() ? Outcome::Refused : Outcome::NoSession;
+	}
+
+	bool isAlive() {
+		return call(styxe::Request::Stat{RootFid}) == styxe::messageCodeOf<styxe::Response::Stat>();
+	}
+
+	SSL* ssl() { return _stream->native_handle(); }
+	byte const* payload() const { return _buffer.data(); }
+
+	styxe::size_type payloadSize{0};
+
+private:
+	bool receive(size_t size) {
+		_isOpen = succeeds(_iocontext, [&](auto handler) {
+			asio::async_read(*_stream, asio::buffer(_buffer.data(), size), handler);
+		});
+		return _isOpen;
+	}
+
+	asio::io_context&										_iocontext;
+	asio::ssl::context										_context;
+	std::optional<asio::ssl::stream<asio::ip::tcp::socket>>	_stream;
+	std::vector<byte>										_buffer = std::vector<byte>(LargeMessage + 1024);
+	bool													_isOpen{false};
+};
+
+
+struct TestTls : public ::testing::Test {
+
+	void SetUp() override {
+		_server.writeTo(file("server.crt"), file("server.key"));
+		_authority.writeTo(file("users.crt"), file("users.key"));
+		_serverAuthority.writeTo(file("ca.crt"), file("ca.key"));
+
+		_tls.certificateChainFile = file("server.crt");
+		_tls.privateKeyFile = file("server.key");
+		_tls.userAuthoritiesFile = file("users.crt");
+		_tls.userDomain = "example.org";
+	}
+
+	void TearDown() override {
+		_apsio.terminate();
+		_iocontext.restart();
+		_iocontext.poll();
+	}
+
+	apsio::Result<std::shared_ptr<Server::ConnectionListener>>
+	tryListen(StringView port = "0") {
+		auto maybeRules = makeArrayOf<Auth::Policy::ACL>(Auth::Policy::ACL{{"*", "*"}, mv(_strategy)});
+		_strategy = std::make_unique<Auth::CertificateUsers>();
+
+		auto config = Server::Config{};
+		static_cast<Server::BaseConfig&>(config) = _config;
+		config.authPolicy = Auth::Policy{maybeRules.moveResult()};
+		config.tls = TlsConfig{_tls};
+		return _apsio.listen(DialString{kProtocolTLS, "127.0.0.1", port}, mv(config));
+	}
+
+	/// Listen on a free port.
+	void listen() {
+		// The port that the OS chooses is not reported, so take one that was free a moment ago
+		for (int i = 0; i < 20 && !_listener; ++i) {
+			auto probe = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+			_port = probe.local_endpoint().port();
+			probe.close();
+
+			auto const port = std::to_string(uint32{_port});
+			auto maybeListener = tryListen(asView(port));
+			if (maybeListener) {
+				_listener = maybeListener.moveResult();
+			}
+		}
+		ASSERT_TRUE(_listener);
+	}
+
+	TlsClient connect(pki::Identity const* identity, X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION) {
+		return TlsClient{_iocontext, _port, file("ca.crt"), identity, intermediate, maxVersion};
+	}
+
+	Outcome attachWith(pki::Identity const& identity, std::string const& uname) {
+		return connect(&identity).attach(uname);
+	}
+
+	pki::Spec userSpec(std::string const& user) const {
+		auto spec = pki::Spec{};
+		spec.emails = {user + "@example.org"};
+		return spec;
+	}
+
+	pki::Identity issueFor(std::string const& user) const { return pki::issue(userSpec(user), &_authority); }
+
+	std::string file(char const* name) const { return _directory.file(name); }
+
+	static pki::Identity makeAuthority(char const* name) {
+		auto spec = pki::Spec{};
+		spec.commonName = name;
+		spec.isAuthority = true;
+		return pki::issue(spec);
+	}
+
+	static pki::Identity makeServer(pki::Identity const& authority) {
+		auto spec = pki::Spec{};
+		spec.commonName = "server";
+		spec.usage = "serverAuth";
+		return pki::issue(spec, &authority);
+	}
+
+	TempDirectory		_directory;
+	std::string			_me{userAccount()};
+	pki::Identity		_authority{makeAuthority("users")};
+	pki::Identity		_serverAuthority{makeAuthority("servers")};
+	pki::Identity		_server{makeServer(_serverAuthority)};
+
+	asio::io_context	_iocontext;
+	kasofs::Vfs			_vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0777}};
+	SimpleServer		_apsio{_iocontext, _vfs};
+
+	TlsConfig							_tls;
+	Server::BaseConfig					_config;
+	std::unique_ptr<Auth::Strategy>		_strategy{std::make_unique<Auth::CertificateUsers>()};
+	std::shared_ptr<Server::ConnectionListener>	_listener;
+	uint16								_port{0};
+};
+
+}  // anonymous namespace
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Certificates issued by an authority
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestTls, certificateIsForItsUserOnly) {
+	listen();
+	auto const mine = issueFor(_me);
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+	EXPECT_EQ(Outcome::Refused, attachWith(mine, "root"));
+	EXPECT_EQ(Outcome::Refused, attachWith(mine, ""));
+
+	// A certificate for someone without an account
+	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), "nosuchuser"));
+	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), _me));
+}
+
+TEST_F(TestTls, rootNeedsPermission) {
+	listen();
+	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("root"), "root"));
+
+	_listener.reset();
+	_strategy = std::make_unique<Auth::CertificateUsers>(Auth::CertificateUsers::Root::Allowed);
+	listen();
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor("root"), "root"));
+}
+
+TEST_F(TestTls, badCertificatesGetNoSession) {
+	listen();
+	EXPECT_EQ(Outcome::NoSession, connect(nullptr).attach(_me));
+
+	auto const otherAuthority = makeAuthority("users");  // The same name, but another key
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me), &otherAuthority), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me), &_serverAuthority), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));  // Signed by itself
+
+	auto expired = userSpec(_me);
+	expired.validUntil = -60;
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(expired, &_authority), _me));
+
+	auto future = userSpec(_me);
+	future.validFrom = 60 * 60;
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(future, &_authority), _me));
+
+	auto forServers = userSpec(_me);
+	forServers.usage = "serverAuth";
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(forServers, &_authority), _me));
+
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));  // The server goes on
+}
+
+TEST_F(TestTls, certificateMustNameOneUserOfTheDomain) {
+	listen();
+	auto const attachAs = [this](std::vector<std::string> const& emails) {
+		auto spec = pki::Spec{};
+		spec.commonName = _me;  // Never looked at
+		spec.emails = emails;
+		return attachWith(pki::issue(spec, &_authority), _me);
+	};
+
+	EXPECT_EQ(Outcome::Attached, attachAs({_me + "@EXAMPLE.org"}));
+
+	EXPECT_EQ(Outcome::NoSession, attachAs({}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me + "@example.com"}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me + "@sub.example.org"}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({"@example.org"}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me + "@example.com@example.org"}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me + std::string("\0x", 2) + "@example.org"}));  // Not cut to a valid name
+	EXPECT_EQ(Outcome::NoSession, attachAs({_me + "@example.org", "root@example.org"}));
+	EXPECT_EQ(Outcome::NoSession, attachAs({"root@example.com", _me + "@example.org"}));
+}
+
+TEST_F(TestTls, intermediateAuthorityIsAccepted) {
+	listen();
+	auto spec = pki::Spec{};
+	spec.commonName = "department";
+	spec.isAuthority = true;
+	auto const department = pki::issue(spec, &_authority);
+	auto const mine = pki::issue(userSpec(_me), &department);
+
+	EXPECT_EQ(Outcome::Attached, connect(&mine, department.certificate.get()).attach(_me));
+	EXPECT_EQ(Outcome::NoSession, connect(&mine).attach(_me));
+
+	// A user can not issue certificates
+	auto const user = issueFor(_me);
+	auto const forged = pki::issue(userSpec("root"), &user);
+	EXPECT_EQ(Outcome::NoSession, connect(&forged, user.certificate.get()).attach("root"));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Listed keys
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestTls, listedKeyNeedsNoAuthority) {
+	auto expired = pki::Spec{};
+	expired.validUntil = -60;
+	auto const mine = pki::issue(expired);
+	auto const other = pki::issue(pki::Spec{});
+	std::ofstream{file("keys")} << "# Users without an authority\n\n" << mine.keyDigest() << "\t" << _me << " # laptop\n";
+
+	_tls.userAuthoritiesFile.clear();
+	_tls.userDomain.clear();
+	_tls.pinnedKeysFile = file("keys");
+	listen();
+
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+	EXPECT_EQ(Outcome::Refused, attachWith(mine, "root"));
+	EXPECT_EQ(Outcome::NoSession, attachWith(other, _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(_me), _me));  // No authority is trusted
+}
+
+TEST_F(TestTls, listedKeysAndAuthoritiesWorkTogether) {
+	auto const mine = pki::issue(pki::Spec{});
+	std::ofstream{file("keys")} << mine.keyDigest() << ' ' << _me;  // No newline at the end
+	_tls.pinnedKeysFile = file("keys");
+	listen();
+
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(pki::Spec{}), _me));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Revocation
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestTls, revokedCertificateIsRefused) {
+	auto const revoked = issueFor(_me);
+	auto const good = issueFor(_me);
+	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
+	_tls.revocationListFile = file("revoked");
+	listen();
+
+	EXPECT_EQ(Outcome::NoSession, attachWith(revoked, _me));
+	EXPECT_EQ(Outcome::Attached, attachWith(good, _me));
+}
+
+TEST_F(TestTls, expiredRevocationListRefusesEveryone) {
+	pki::writeRevoked(file("revoked"), _authority, {}, -60);
+	_tls.revocationListFile = file("revoked");
+	listen();
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(_me), _me));
+}
+
+TEST_F(TestTls, revocationListMustCoverTheAuthority) {
+	pki::writeRevoked(file("revoked"), _serverAuthority, {});
+	_tls.revocationListFile = file("revoked");
+	listen();
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(_me), _me));
+}
+
+TEST_F(TestTls, reloadEndsSessionsOfRevokedCertificates) {
+	auto const revoked = issueFor(_me);
+	auto const good = issueFor(_me);
+	pki::writeRevoked(file("revoked"), _authority, {});
+	_tls.revocationListFile = file("revoked");
+	listen();
+
+	auto first = connect(&revoked);
+	auto second = connect(&good);
+	ASSERT_EQ(Outcome::Attached, first.attach(_me));
+	ASSERT_EQ(Outcome::Attached, second.attach(_me));
+	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	EXPECT_TRUE(first.isAlive());
+
+	std::remove(file("revoked").c_str());
+	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
+	EXPECT_TRUE(first.isAlive());  // Not before it is told
+	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	EXPECT_FALSE(first.isAlive());
+	EXPECT_TRUE(second.isAlive());
+	EXPECT_EQ(Outcome::NoSession, attachWith(revoked, _me));
+	EXPECT_EQ(Outcome::Attached, attachWith(good, _me));
+}
+
+TEST_F(TestTls, reloadEndsSessionsOfKeysNoLongerListed) {
+	auto const first = pki::issue(pki::Spec{});
+	auto const second = pki::issue(pki::Spec{});
+	std::ofstream{file("keys")} << first.keyDigest() << ' ' << _me << '\n' << second.keyDigest() << ' ' << _me << '\n';
+	_tls.pinnedKeysFile = file("keys");
+	listen();
+
+	auto removed = connect(&first);
+	auto reassigned = connect(&second);
+	ASSERT_EQ(Outcome::Attached, removed.attach(_me));
+	ASSERT_EQ(Outcome::Attached, reassigned.attach(_me));
+
+	std::ofstream{file("keys")} << second.keyDigest() << " root\n";
+	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	EXPECT_FALSE(removed.isAlive());
+	EXPECT_FALSE(reassigned.isAlive());  // It is someone else's key now
+}
+
+TEST_F(TestTls, failedReloadChangesNothing) {
+	listen();
+	auto const mine = issueFor(_me);
+	auto session = connect(&mine);
+	ASSERT_EQ(Outcome::Attached, session.attach(_me));
+
+	std::ofstream{file("users.crt")} << "not a certificate";
+	EXPECT_TRUE(_listener->reloadCredentials().isError());
+	EXPECT_TRUE(session.isAlive());
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Connections
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestTls, olderVersionsAreRefused) {
+	listen();
+	auto const mine = issueFor(_me);
+	EXPECT_EQ(Outcome::NoSession, connect(&mine, nullptr, TLS1_2_VERSION).attach(_me));
+}
+
+TEST_F(TestTls, noMessageButDataFollowsTheHandshake) {
+	listen();
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+
+	int handshakeMessages = 0;
+	SSL_set_msg_callback(client.ssl(), [](int isSent, int, int type, void const*, size_t, SSL*, void* count) {
+		*static_cast<int*>(count) += (!isSent && type == SSL3_RT_HANDSHAKE);
+	});
+	SSL_set_msg_callback_arg(client.ssl(), &handshakeMessages);
+	ASSERT_EQ(Outcome::Attached, client.attach(_me));
+	EXPECT_TRUE(client.isAlive());
+	EXPECT_EQ(0, handshakeMessages);  // The kernel's client would end the connection
+}
+
+TEST_F(TestTls, plainTextIsNotServed) {
+	listen();
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect({asio::ip::address_v4::loopback(), _port});
+
+	byte buffer[64];
+	auto writer = ByteWriter{wrapMemory(buffer)};
+	auto messageWriter = styxe::RequestWriter{writer, 1};
+	messageWriter << styxe::Request::Version{8192, styxe::kProtocolVersion};
+	asio::write(client, asio_buffer(writer.viewWritten()));
+
+	// The answer is a TLS alert at most
+	std::vector<char> received;
+	EXPECT_TRUE(outcomeOf(_iocontext, [&](auto handler) {
+		asio::async_read(client, asio::dynamic_buffer(received), handler);
+	}));
+	EXPECT_LE(received.size(), 7U);
+
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+}
+
+TEST_F(TestTls, stalledHandshakeIsEnded) {
+	_config.requestTimeout = std::chrono::milliseconds{300};
+	_config.maxConnections = 1;
+	listen();
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect({asio::ip::address_v4::loopback(), _port});
+
+	char buffer;
+	auto const end = outcomeOf(_iocontext, [&](auto handler) {
+		client.async_read_some(asio::buffer(&buffer, 1), handler);
+	});
+	ASSERT_TRUE(end);
+	EXPECT_TRUE(*end);
+
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));  // Its place is free again
+}
+
+TEST_F(TestTls, serverCanEndDuringHandshake) {
+	listen();
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect({asio::ip::address_v4::loopback(), _port});
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
+
+	EXPECT_TRUE(_listener->reloadCredentials().isOk());  // Ends it, as it has no certificate yet
+	client = asio::ip::tcp::socket{_iocontext};
+	client.connect({asio::ip::address_v4::loopback(), _port});
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
+	_apsio.terminate();
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
+}
+
+TEST_F(TestTls, memoryForLargeMessagesIsTakenWhenNegotiated) {
+	listen();
+	auto const mine = issueFor(_me);
+	auto const& memory = getSystemHeapMemoryManager();
+	auto const before = memory.size();
+
+	auto client = connect(&mine);
+	runUntil(_iocontext, [&] { return memory.size() > before; });
+	EXPECT_LE(memory.size() - before, 2 * Server::BaseConfig::InitialMessageSize);
+
+	ASSERT_EQ(Outcome::Attached, client.attach(_me, LargeMessage));
+	EXPECT_GE(memory.size() - before, 2 * LargeMessage);
+}
+
+TEST_F(TestTls, largeMessagesAreServed) {
+	auto const maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(4 * LargeMessage);
+	ASSERT_TRUE(maybeRamFs.isOk());
+	auto const root = kasofs::User{0, 0};
+	auto const maybeFile = _vfs.mknode(_vfs.rootId(), "large", *maybeRamFs, kasofs::RamFS::kNodeType, root,
+									   kasofs::FilePermissions{0666});
+	ASSERT_TRUE(maybeFile.isOk());
+	listen();
+
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+	ASSERT_EQ(Outcome::Attached, client.attach(_me, LargeMessage));
+
+	byte pathBuffer[16];
+	auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
+	auto encoder = styxe::Encoder{pathWriter};
+	encoder << StringView{"large"};
+	auto const path = styxe::WalkPath{1, pathWriter.viewWritten()};
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Walk>(), client.call(styxe::Request::Walk{{RootFid, 2}, path}));
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Open>(), client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR}));
+
+	std::string content(LargeMessage - 100, '\0');
+	for (size_t i = 0; i < content.size(); ++i) {
+		content[i] = static_cast<char>(i * 7 + i / 251);
+	}
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(),
+			  client.call(styxe::Request::Write{{2, 0}, wrapMemory(content.data(), content.size())}));
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client.call(styxe::Request::Read{2, 0, LargeMessage}));
+	ASSERT_EQ(content.size() + sizeof(uint32), client.payloadSize);
+	EXPECT_EQ(0, memcmp(content.data(), client.payload() + sizeof(uint32), content.size()));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Configuration
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestTls, endpointAndSettingsMustMatch) {
+	EXPECT_TRUE(_apsio.listen(DialString{kProtocolTLS, "127.0.0.1", "0"}, Server::Config{}).isError());
+
+	auto config = Server::Config{};
+	config.tls = TlsConfig{_tls};
+	EXPECT_TRUE(_apsio.listen(DialString{kProtocolTCP, "127.0.0.1", "0"}, mv(config)).isError());
+
+	EXPECT_TRUE(tryListen().isOk());
+}
+
+TEST_F(TestTls, settingsThatCanNotBeEnforcedAreRefused) {
+	auto const good = _tls;
+	auto const isRefused = [&](auto const& change) {
+		_tls = good;
+		change(_tls);
+		return tryListen().isError();
+	};
+
+	std::ofstream{file("garbage")} << "garbage";
+	std::ofstream{file("empty")} << "";
+	issueFor(_me).writeTo(file("other.crt"), file("other.key"));
+	auto otherType = issueFor(_me);
+	otherType.key.reset(EVP_RSA_gen(2048));
+	otherType.writeTo(file("ignored.crt"), file("rsa.key"));
+	_server.writeTo(file("ignored.crt"), file("locked.key"), "passphrase");
+
+	for (auto const& bad : {std::string{}, file("missing"), file("garbage"), file("empty")}) {
+		EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.certificateChainFile = bad; })) << bad;
+		EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.privateKeyFile = bad; })) << bad;
+		EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.userAuthoritiesFile = bad; })) << bad;
+		if (!bad.empty()) {
+			EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.revocationListFile = bad; })) << bad;
+		}
+	}
+	EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.pinnedKeysFile = file("missing"); }));
+	EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.pinnedKeysFile = file("garbage"); }));
+
+	EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.privateKeyFile = file("other.key"); }));  // Of another certificate
+	EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.privateKeyFile = file("rsa.key"); }));
+	EXPECT_TRUE(isRefused([&](TlsConfig& tls) { tls.privateKeyFile = file("locked.key"); }));  // And does not ask
+	EXPECT_TRUE(isRefused([](TlsConfig& tls) { tls.userDomain.clear(); }));
+	EXPECT_TRUE(isRefused([](TlsConfig& tls) { tls.userAuthoritiesFile.clear(); tls.userDomain.clear(); }));
+}
+
+TEST_F(TestTls, listOfKeysMustBeWellFormed) {
+	auto const digest = pki::issue(pki::Spec{}).keyDigest();
+	auto const isAccepted = [&](std::string const& content) {
+		std::ofstream{file("keys")} << content;
+		_tls.pinnedKeysFile = file("keys");
+		return tryListen().isOk();
+	};
+
+	EXPECT_TRUE(isAccepted(""));
+	EXPECT_TRUE(isAccepted("  " + digest + "  alice  \n"));
+	EXPECT_FALSE(isAccepted(digest + "\n"));
+	EXPECT_FALSE(isAccepted(digest + " alice bob\n"));
+	EXPECT_FALSE(isAccepted(digest.substr(1) + " alice\n"));
+	EXPECT_FALSE(isAccepted("x" + digest.substr(1) + " alice\n"));
+	EXPECT_FALSE(isAccepted(digest + " alice\n" + digest + " bob\n"));
+}

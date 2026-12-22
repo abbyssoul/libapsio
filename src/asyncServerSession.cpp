@@ -22,11 +22,17 @@
 
 #include <cstdio>    // snprintf
 #include <cstring>   // strlen
+#include <limits>
 #include <iostream>  // std::clog
 #include <iomanip>   // std::setw
+#include <new>       // std::bad_alloc
+#include <optional>
+#include <stdexcept>  // std::length_error
 
 #include <grp.h>  // getgrgid_r
 #include <pwd.h>  // getpwuid_r
+#include <sys/socket.h>  // SO_PEERCRED
+#include <unistd.h>  // getpeereid
 
 
 using namespace Solace;
@@ -36,15 +42,47 @@ using namespace apsio::impl;
 
 
 void apsio::logConnection(asio::local::stream_protocol::socket const& channel) {
+	asio::error_code ec;  // The peer may be gone already
+	auto const peer = channel.remote_endpoint(ec);
 	std::clog << "Local connection from: '"
-			  << channel.remote_endpoint() << '\''
+			  << peer << '\''
 			  << std::endl;
 }
 
 void apsio::logConnection(asio::ip::tcp::socket const& channel) {
+	asio::error_code ec;  // The peer may be gone already
+	auto const peer = channel.remote_endpoint(ec);
 	std::clog << "Remote connection from: '"
-			  << channel.remote_endpoint().address() << ':' << channel.remote_endpoint().port() << '\''
+			  << peer.address() << ':' << peer.port() << '\''
 			  << std::endl;
+}
+
+
+Auth::Peer
+apsio::peerOf(asio::local::stream_protocol::socket& channel) noexcept {
+#if defined(__linux__)
+	ucred credentials{};
+	socklen_t size = sizeof(credentials);
+	if (getsockopt(channel.native_handle(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
+		size == sizeof(credentials)) {
+		return {kasofs::User{credentials.uid, credentials.gid}};
+	}
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+	uid_t uid = 0;
+	gid_t gid = 0;
+	if (getpeereid(channel.native_handle(), &uid, &gid) == 0) {
+		return {kasofs::User{uid, gid}};
+	}
+#else
+	(void)channel;
+#endif
+	return {};
+}
+
+
+Auth::Peer
+apsio::peerOf(asio::ip::tcp::socket&) noexcept {
+	return {};
 }
 
 
@@ -89,8 +127,11 @@ isDontTouch(styxe::Qid const& qid) noexcept {
 
 styxe::QidType
 mapType(kasofs::INode const& inode) noexcept {
-	if (kasofs::isDirectory(inode)) {
-		return styxe::QidType::DIR;
+	switch (inode.kind) {
+	case kasofs::NodeKind::Directory: return styxe::QidType::DIR;
+	case kasofs::NodeKind::Symlink: return styxe::QidType::LINK;
+	case kasofs::NodeKind::File:
+	case kasofs::NodeKind::Special: break;
 	}
 
 	return styxe::QidType::FILE;
@@ -99,11 +140,19 @@ mapType(kasofs::INode const& inode) noexcept {
 /**
  * Qid of a node. Its path must be unique among the files of the server: it is made of the node's id, which the
  * VFS never reuses, rather than of data of the node's driver, which several drivers can repeat.
+ * A file of a mounted tree has a node only while it is used, so its own identity counts, together with its driver.
+ * The first bit tells the two kinds apart: the VFS makes far fewer nodes than it would take to set it.
  */
 styxe::Qid
 nodeToQid(kasofs::INode::Id id, kasofs::INode const& inode) noexcept {
+	constexpr auto FileIdBits = 56;
+	auto const path = (inode.fileId == 0)
+			? (static_cast<uint64>(id.gen) << 32) | id.index
+			: (uint64{1} << 63) | ((uint64{inode.fsTypeId} & 0x7F) << FileIdBits)
+					| (inode.fileId & ((uint64{1} << FileIdBits) - 1));
+
 	return styxe::Qid {
-		(static_cast<uint64>(id.gen) << 32) | id.index,
+		path,
 		inode.version,
 		static_cast<byte>(mapType(inode))
 	};
@@ -116,6 +165,8 @@ kasofsPermissionsTo9pMode(kasofs::INode const& inode) noexcept {
 
 	if (kasofs::isDirectory(inode)) {
 		mode |= static_cast<uint32>(styxe::DirMode::DIR);
+	}
+	if (kasofs::isDirectory(inode) && inode.fileId == 0) {  // Directories in memory need no permission to search them
 		if (inode.permissions.user().can(kasofs::Permissions::READ)) { mode |= 0100; }
 		if (inode.permissions.group().can(kasofs::Permissions::READ)) { mode |= 0010; }
 		if (inode.permissions.others().can(kasofs::Permissions::READ)) { mode |= 0001; }
@@ -126,7 +177,7 @@ kasofsPermissionsTo9pMode(kasofs::INode const& inode) noexcept {
 }
 
 styxe::Qid
-authQid(AuthFile const& SOLACE_UNUSED(strategy)) noexcept {
+authQid() noexcept {
 	return styxe::Qid{0, 0, static_cast<byte>(styxe::QidType::AUTH)};
 }
 
@@ -231,12 +282,19 @@ struct Linux {
 	static constexpr uint32 RemoveDirectory = 0x200;  //!< AT_REMOVEDIR of unlinkat(2)
 	static constexpr uint32 DirectoryMode = 0040000;  //!< S_IFDIR
 	static constexpr uint32 RegularMode = 0100000;  //!< S_IFREG
-	static constexpr byte DirectoryType = 4;  //!< DT_DIR
-	static constexpr byte RegularType = 8;  //!< DT_REG
+	static constexpr uint32 SymlinkMode = 0120000;  //!< S_IFLNK
 	static constexpr uint32 NotSupported = 95;  //!< EOPNOTSUPP
 	static constexpr uint32 V9fsMagic = 0x01021997;  //!< Filesystem type of 9P mounts
 	static constexpr uint32 MaxNameLength = 255;
 	static constexpr uint32 BlockSize = 4096;
+	static constexpr size_t MaxPathLength = 4096;  //!< PATH_MAX
+
+	/// File type bits of a mode. Special files have those of a regular file, but no permissions.
+	static constexpr uint32
+	fileType(kasofs::NodeKind kind) noexcept {
+		return (kind == kasofs::NodeKind::Directory) ? DirectoryMode
+			 : (kind == kasofs::NodeKind::Symlink) ? SymlinkMode : RegularMode;
+	}
 };
 
 
@@ -302,9 +360,13 @@ errnoOf(Error const& error) noexcept {
 
 
 
+/// Outcome of a request that is answered.
 struct SessionStateTransition {
-	styxe::MessageHeader	responseHeader;
-	SessionHandler			newHandler;
+	MemoryView						response;  //!< The one message to send: a view into the response buffer
+	styxe::MessageHeader			responseHeader;
+	std::optional<SessionHandler>	newHandler;  //!< The state to enter, or nothing to stay in the current one
+	std::optional<styxe::Tag>		sendAfter{};  //!< The request that has to be answered first
+	std::optional<FileWork>			work{};  //!< To be done instead of sending a response
 };
 
 
@@ -316,66 +378,42 @@ unsupportedMessage() /*noexcept */{
 }
 
 
-apsio::Result<AuthFile>
-make_auth(StringView uname, Optional<uint32> uid, StringView resource, Auth::Strategy& strategy) {
+/// Log text that a client sent: control characters must not let it forge log entries.
+struct ClientText {
+	StringView text;
+};
 
-	auto maybeName = makeString(uname);
-	if (!maybeName)
-		return maybeName.moveError();
+std::ostream&
+operator<< (std::ostream& ostr, ClientText const& value) {
+	for (auto const c : value.text) {
+		auto const isControl = static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
+		ostr << (isControl ? '?' : c);
+	}
+	return ostr;
+}
 
-	auto maybeResource = makeString(resource);
-	if (!maybeResource)
-		return maybeResource.moveError();
+/// Record who was, or was not, let in.
+void
+logAuthDecision(Auth::Claim const& claim, bool isAllowed) {
+	std::clog << "Attach " << (isAllowed ? "allowed" : "denied")
+			  << ": user '" << ClientText{claim.uname} << "' resource '" << ClientText{claim.resource} << '\'';
+	if (claim.peer.user) {
+		std::clog << " peer uid " << (*claim.peer.user).uid;
+	}
+	if (!claim.peer.certificateUser.empty()) {
+		std::clog << " certificate of '" << ClientText{claim.peer.certificateUser} << '\'';
+	}
+	std::clog << '\n';
+}
 
-	return apsio::Result<AuthFile>{types::okTag, in_place,
-				maybeName.moveResult(),
-				mv(uid),
-				maybeResource.moveResult(),
-				strategy
-			};
+
+/// The uid of a request, unless the client chose not to give one.
+Optional<uint32>
+claimedUid(uint32 uid) noexcept {
+	return uid == styxe::_9P2000U::kNonUid ? Optional<uint32>{none} : Optional<uint32>{uid};
 }
 
 }  // anonymous namespace
-
-
-
-Auth::Strategy&
-UnauthenticatedSessionHandler::findAuthStrategy(StringView uname,
-												   Optional<uint32> uid,
-												   StringView resource) {
-	return authPolicy()->findAuthStrategyFor({uname, resource});
-}
-
-
-apsio::Result<kasofs::User>
-UnauthenticatedSessionHandler::authenticate(styxe::Fid afid, StringView name, Optional<uint32> uid, StringView res) {
-	auto it = _fidToAuth.find(afid);
-	if (it == _fidToAuth.end()) {
-		return makeError(GenericError::IO, "authenticate");
-	}
-
-	auto& authFile = it->second;
-	return authFile.authenticate(name, uid, res);
-}
-
-
-styxe::Qid
-UnauthenticatedSessionHandler::beginAuth(styxe::Fid fid, AuthFile&& file) {
-	auto it = _fidToAuth.try_emplace(fid, mv(file));
-	auto& emplacedFile = it.first->second;
-
-	return authQid(emplacedFile);
-}
-
-
-apsio::Result<AuthFile&>
-UnauthenticatedSessionHandler::findAuthForFid(styxe::Fid fid) {
-	auto it = _fidToAuth.find(fid);
-	if (it == _fidToAuth.end())
-		return makeError(GenericError::IO, "find");
-
-	return Result<AuthFile&>{types::okTag, std::ref(it->second)};
-}
 
 
 
@@ -385,12 +423,40 @@ SessionProtocolHandler::linkName(FidEntry entry) const noexcept {
 		return StringView{"/"};
 	}
 
-	auto const maybeLink = _vfs.get().entryOf(entry.parentId, entry.nodeId);
+	auto const maybeLink = _vfs.get().entryByLink(entry.parentId, entry.linkId);
 	if (!maybeLink) {
 		return none;
 	}
 
 	return (*maybeLink).name;
+}
+
+
+bool
+SessionProtocolHandler::clunk(styxe::Fid fid) {
+	auto const maybeEntry = entryByFid(fid);
+	if (!maybeEntry) {
+		return endAuth(fid);
+	}
+
+	auto const removes = isRemovedOnClunk(fid);
+	forget(fid);
+
+	if (removes) {
+		if (auto const maybeName = linkName(*maybeEntry)) {
+			vfs().unlink(user(), (*maybeEntry).parentId, *maybeName);
+		}
+	}
+
+	return true;
+}
+
+
+void
+SessionProtocolHandler::clunkAll() {
+	while (!_fidToEntry.empty()) {
+		clunk(_fidToEntry.begin()->first);
+	}
 }
 
 
@@ -452,81 +518,120 @@ struct BaseRequestVisiter {
 struct UnversionedRequestVisiter : public BaseRequestVisiter {
 	using BaseRequestVisiter::operator();
 
+	/// Negotiate a version and message size. This starts a new session: everything of an earlier one is dropped.
 	MaybeTransition operator()(styxe::Request::Version const& req) {
-		const auto minMessageSize = std::min(unversionedHandler.maxPayloadSize, req.msize);
+		auto const messageSize = std::min(unversionedHandler.maxMessageSize, req.msize);
 		auto const negotiated = selectProtocol(req.version);
-
-		// The version proposed is not supported - reply with 'UnknownProtocolVersion'
-		if (!negotiated) {
-			responseWriter << styxe::Response::Version{minMessageSize, styxe::kUnknownProtocolVersion};
-			return responseOk();
+		if (!negotiated || messageSize < Server::BaseConfig::MinMessageSize) {
+			return refuseVersion(messageSize);
 		}
 
 		auto const [version, sessionDialect] = *negotiated;
-		auto versionedParser = styxe::createRequestParser(version, minMessageSize);
-		if (!versionedParser) {  // If failed to create a parser for the version, reply with 'UnknownProtocolVersion'
-			responseWriter << styxe::Response::Version{minMessageSize, styxe::kUnknownProtocolVersion};
-			return responseOk();
+		auto versionedParser = styxe::createRequestParser(version, messageSize - styxe::headerSize());
+		if (!versionedParser) {
+			return refuseVersion(messageSize);
 		}
 
 		// Propose selected version and switch parser for a versioned one.
-		responseWriter << styxe::Response::Version{minMessageSize, version};
+		reply() << styxe::Response::Version{messageSize, version};
 		return transitTo<UnauthenticatedSessionHandler>(versionedParser.moveResult(), authPolicy,
-														mv(unversionedHandler), sessionDialect);
+														UnversionedSessionHandler{unversionedHandler.maxMessageSize},
+														sessionDialect);
 	}
 
+	/// The version or message size proposed is not supported: reply with 'unknown' and wait for another proposal.
 	MaybeTransition
-	responseOk() noexcept {
-		return SessionStateTransition{responseWriter.header(), mv(unversionedHandler)};
+	refuseVersion(styxe::size_type messageSize) {
+		reply() << styxe::Response::Version{messageSize, styxe::kUnknownProtocolVersion};
+		if (reply().header().messageSize > messageSize) {  // Not even the refusal is what the client can receive
+			return makeError(SystemErrors::MSGSIZE, "version");
+		}
+
+		return transitTo<UnversionedSessionHandler>(unversionedHandler.maxMessageSize);
 	}
 
+
+	/// Writer of the response.
+	styxe::ResponseWriter& reply() noexcept { return *_responseWriter; }
+
+	/// Send the response written and stay in the current state.
 	MaybeTransition
-	transit(SessionHandler&& newSessionHandler) {
-		return SessionStateTransition{responseWriter.header(), mv(newSessionHandler)};
+	responseOk() {
+		auto maybeResponse = reply().finish();
+		if (!maybeResponse) {
+			return responseNAK(maybeResponse.getError());
+		}
+
+		return SessionStateTransition{*maybeResponse, reply().header(), std::nullopt, std::nullopt, std::nullopt};
 	}
 
+	/// Send the response written and enter a new state. The state does not change if the response can not be written.
 	template<typename NextState, typename...Args>
 	MaybeTransition
 	transitTo(Args&&...args) {
-		return SessionStateTransition{responseWriter.header(), NextState{fwd<Args>(args)...}};
+		auto maybeTransition = responseOk();
+		if (maybeTransition) {
+			(*maybeTransition).newHandler.emplace(std::in_place_type<NextState>, fwd<Args>(args)...);
+		}
+
+		return maybeTransition;
 	}
 
 
-	/// Reply with an error in the form of the session's dialect: a message, an errno code, or both.
+	/**
+	 * Reply with an error in the form of the session's dialect: a message, an errno code, or both. What was written of
+	 * another response is dropped: a request gets one response. The session stays in its current state.
+	 */
 	MaybeTransition
-	error(SessionHandler&& newSessionHandler, uint32 errorCode, StringView message) {
+	responseNAK(uint32 errorCode, StringView message) {
+		if (auto rewound = _outputStream.position(_responseStart); !rewound) {
+			return rewound.moveError();
+		}
+		_responseWriter.emplace(_outputStream, _tag);
+
 		switch (dialect) {
 		case Dialect::Linux:
-			responseWriter << styxe::_9P2000L::Response::LError{errorCode};
+			reply() << styxe::_9P2000L::Response::LError{errorCode};
 			break;
 		case Dialect::Unix:
-			responseWriter << styxe::_9P2000U::Response::Error{{message}, errorCode};
+			reply() << styxe::_9P2000U::Response::Error{{message}, errorCode};
 			break;
 		case Dialect::Base:
 		case Dialect::Erlang:
-			responseWriter << styxe::Response::Error{message};
+			reply() << styxe::Response::Error{message};
 			break;
 		}
 
-		return SessionStateTransition{responseWriter.header(), mv(newSessionHandler)};
+		auto maybeResponse = reply().finish();
+		if (!maybeResponse) {  // Nothing can be said to the client: the connection is closed
+			return maybeResponse.moveError();
+		}
+
+		return SessionStateTransition{*maybeResponse, reply().header(), std::nullopt, std::nullopt, std::nullopt};
 	}
 
 	MaybeTransition
-	error(SessionHandler&& newSessionHandler, StringView message) {
-		return error(mv(newSessionHandler), static_cast<uint32>(GenericError::IO), message);
+	responseNAK(StringView message) {
+		return responseNAK(GenericError::IO, message);
 	}
 
 	MaybeTransition
-	error(SessionHandler&& newSessionHandler, GenericError errCode, StringView message) {
-		return error(mv(newSessionHandler), static_cast<uint32>(errCode), message);
+	responseNAK(GenericError errCode, StringView message) {
+		return responseNAK(static_cast<uint32>(errCode), message);
+	}
+
+	/// Largest data that fits into a response made of a 4-byte count and the data.
+	size_t
+	maxDataSize() const noexcept {
+		return _outputStream.limit() - _responseStart - styxe::headerSize() - sizeof(uint32);
 	}
 
 	MaybeTransition
-	error(SessionHandler&& newSessionHandler, Error const& err) {
+	responseNAK(Error const& err) {
 		auto const domain = findErrorDomain(err.domain());
 		if (domain) {
 			auto const message = (*domain).message(err.value());
-			return error(mv(newSessionHandler), errnoOf(err), message.view());
+			return responseNAK(errnoOf(err), message.view());
 		}
 
 		// In case domain is not known: "<domain>: <tag>"
@@ -542,9 +647,9 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 		writer.write(wrapMemory(tag.data(), std::min<size_t>(tag.size(), writer.remaining())));
 
 		auto const written = writer.viewWritten();
-		return error(mv(newSessionHandler), errnoOf(err),
-					 StringView{static_cast<char const*>(written.dataAddress()),
-								static_cast<StringView::size_type>(written.size())});
+		return responseNAK(errnoOf(err),
+						   StringView{static_cast<char const*>(written.dataAddress()),
+									  static_cast<StringView::size_type>(written.size())});
 	}
 
 
@@ -554,14 +659,21 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 							  std::shared_ptr<Auth::Policy> auth)
 		: unversionedHandler{handler}
 		, authPolicy{mv(auth)}
-		, responseWriter{outputStream, responseTag}
+		, _outputStream{outputStream}
+		, _responseStart{outputStream.position()}
+		, _tag{responseTag}
+		, _responseWriter{std::in_place, outputStream, responseTag}
 	{}
 
 	UnversionedSessionHandler&		unversionedHandler;
 	std::shared_ptr<Auth::Policy>	authPolicy;
 	Dialect							dialect{Dialect::Base};  //!< Until a version is negotiated, the base protocol
 
-	styxe::ResponseWriter			responseWriter;
+private:
+	ByteWriter&							_outputStream;
+	ByteWriter::size_type				_responseStart;
+	styxe::Tag							_tag;
+	std::optional<styxe::ResponseWriter>	_responseWriter;  //!< Replaced to start the response over
 };
 
 
@@ -569,19 +681,12 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 
 	using UnversionedRequestVisiter::operator();
 
-	auto responseOk() { return transit(mv(_unauthenticatedHandler)); }
-	auto responseNAK(StringView message) { return error(mv(_unauthenticatedHandler), message); }
-	auto responseNAK(Error const& err) { return error(mv(_unauthenticatedHandler), err); }
-	auto responseNAK(GenericError errCode, StringView message) {
-		return error(mv(_unauthenticatedHandler), errCode, message);
-	}
-
 	MaybeTransition operator()(styxe::Request::Auth const& req) {
 		return handleAuthRequest(req.afid, req.uname, none, req.aname);
 	}
 
 	MaybeTransition operator()(styxe::_9P2000U::Request::Auth const& req) {
-		return handleAuthRequest(req.afid, req.uname, req.n_uname, req.aname);
+		return handleAuthRequest(req.afid, req.uname, claimedUid(req.n_uname), req.aname);
 	}
 
 	MaybeTransition operator()(styxe::Request::Attach const& req) {
@@ -589,38 +694,57 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 	}
 
 	MaybeTransition operator()(styxe::_9P2000U::Request::Attach const& req) {
-		return handleAttachRequest(req.fid, req.afid, req.uname, req.n_uname, req.aname);
+		return handleAttachRequest(req.fid, req.afid, req.uname, claimedUid(req.n_uname), req.aname);
 	}
 
 
-	// Note: It should be possible to read data from afid if selected authentication scheme supports it
+	/// Read what an authentication exchange has for the client.
 	MaybeTransition operator()(styxe::Request::Read const& req) {
-		auto maybeStrategy = _unauthenticatedHandler.findAuthForFid(req.fid);
-		if (!maybeStrategy) {
+		auto* const exchange = _unauthenticatedHandler.findAuth(req.fid);
+		if (!exchange) {
 			return responseNAK("Not attached fid");
 		}
-		// TODO(abbyssoul): not yet implemented
-		// AuthStrategy& strategy = (*maybeStrategy);
-		// responseWriter << styxe::Response::Read{*maybeBytesWritten};
 
-		return unsupportedMessage();
+		auto dataWriter = reply() << styxe::Response::Partial::Read{};
+		MutableMemoryView dest = dataWriter.viewRemainder();
+		auto const hadFailed = exchange->hasFailed();
+		auto maybeRead = exchange->read(dest.slice(0, std::min<size_t>(req.count, maxDataSize())));
+		if (!maybeRead) {
+			countFailure(!hadFailed);
+			return responseNAK(maybeRead.getError());
+		}
+		dataWriter.update(*maybeRead);
+
+		return responseOk();
 	}
 
 
-	// Note: Write call is used to write authentication details into provided afid
+	/// Write to an authentication exchange.
 	MaybeTransition operator()(styxe::Request::Write const& req) {
-		auto maybeStrategy = _unauthenticatedHandler.findAuthForFid(req.fid);
-		if (!maybeStrategy) {
+		auto* const exchange = _unauthenticatedHandler.findAuth(req.fid);
+		if (!exchange) {
 			return responseNAK("Not attached fid");
 		}
 
-		AuthFile& strategy = (*maybeStrategy);
-		auto maybeBytesWritten = strategy.write(req.data, req.offset);
-		if (!maybeBytesWritten) {
-			return responseNAK(maybeBytesWritten.getError());
+		auto const hadFailed = exchange->hasFailed();
+		auto maybeWritten = exchange->write(req.data);
+		if (!maybeWritten) {
+			countFailure(!hadFailed);
+			return responseNAK(maybeWritten.getError());
 		}
 
-		responseWriter << styxe::Response::Write{narrow_cast<styxe::size_type>(*maybeBytesWritten)};
+		reply() << styxe::Response::Write{narrow_cast<styxe::size_type>(*maybeWritten)};
+		return responseOk();
+	}
+
+
+	/// End an authentication exchange. Before attach there is nothing else to clunk, so other fids are ill-formed.
+	MaybeTransition operator()(styxe::Request::Clunk const& req) {
+		if (!_unauthenticatedHandler.endAuth(req.fid)) {
+			return unsupportedMessage();
+		}
+
+		reply() << styxe::Response::Clunk{};
 		return responseOk();
 	}
 
@@ -630,59 +754,75 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 	 * the client authenticates and attaches anew, as the extension provides for.
 	 */
 	MaybeTransition operator()(styxe::_9P2000E::Request::Session const&) {
-		return error(mv(_unauthenticatedHandler), GenericError::NOENT, "session: unknown session key");
+		return responseNAK(GenericError::NOENT, "session: unknown session key");
 	}
 
 
 	UnauthenticatedRequestVisiter(styxe::Tag responseTag,
 								  ByteWriter& outputStream,
 								  UnauthenticatedSessionHandler& handler,
-								  kasofs::Vfs& vfs)
+								  Server& server,
+								  Server::BaseConfig const& sessionConfig,
+								  ClientRecord& client)
 		: UnversionedRequestVisiter{responseTag, outputStream, handler, handler.authPolicy()}
+		, config{sessionConfig}
+		, _client{client}
 		, _unauthenticatedHandler{handler}
-		, _vfs{vfs}
+		, _server{server}
+		, _vfs{server.vfs()}
 	{
 		dialect = handler.dialect();
 	}
 
 protected:
 
-	apsio::Result<SessionStateTransition>
+	MaybeTransition
 	handleAuthRequest(styxe::Fid afid, StringView uname, Optional<uint32> uid, StringView aname) {
-		// Prepare authentication mechanism for a new user idenfied as req.uname who wants to access resource req.aname
-
-		// SEC: TODO: DO NOT open unlimited number of auth files for each auth request - as it can lead to DoS
-
-		// TODO(abbyssoul): Even if user name is not valid - but auth is enabled - we should reply with ok, not an error
-		auto& authStrategy = _unauthenticatedHandler.findAuthStrategy(uname, uid, aname);
-
-		// 9PSEC: http://knusbaum.com/useful/rfc9p2000#P9SEC
-		// If no auth is required - client must set its afid to NOFID on attach.
-		if (!authStrategy.isRequired) {
-			return responseNAK("Auth not required");
+		if (hasFailedTooOften()) {
+			return makeError(GenericError::ACCES, "auth: too many failures");
 		}
 
-		auto maybeAuthFile = make_auth(uname, uid, aname, authStrategy);
-		if (!maybeAuthFile) {
-			// ???? Internal server error! Close the session
-			responseWriter << styxe::Response::Auth{};
-			return responseOk();
+		if (afid == styxe::kNoFID || _unauthenticatedHandler.isAuthFid(afid)) {
+			return responseNAK(GenericError::BADF, "auth: fid can not be used");
+		}
+		if (_unauthenticatedHandler.authFidCount() >= config.maxExchanges) {
+			return responseNAK(GenericError::MFILE, "auth: too many exchanges");
 		}
 
-		auto authQid = _unauthenticatedHandler.beginAuth(afid, maybeAuthFile.moveResult());
-		responseWriter << styxe::Response::Auth{authQid};  // authQid(authFile)};
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer};
+		auto maybeName = makeString(uname);
+		auto maybeResource = makeString(aname);
+		if (!maybeName || !maybeResource) {
+			return responseNAK(GenericError::NOMEM, "auth");
+		}
+
+		// Without an exchange, the client is to attach with NOFID for its afid.
+		auto maybeExchange = _unauthenticatedHandler.findAuthStrategy(claim).begin(claim);
+		if (!maybeExchange) {
+			return responseNAK(maybeExchange.getError());
+		}
+
+		auto const expiresAt = config.authTimeout.count() == 0
+				? AuthFile::Clock::time_point::max()
+				: AuthFile::Clock::now() + config.authTimeout;
+		_unauthenticatedHandler.beginAuth(afid, AuthFile{maybeName.moveResult(), uid, maybeResource.moveResult(),
+														 maybeExchange.moveResult(),
+														 {config.maxExchangeSize, expiresAt}});
+		reply() << styxe::Response::Auth{authQid()};
 		return responseOk();
+	}
 
+	bool
+	hasFailedTooOften() const noexcept {
+		return config.maxAuthFailures > 0 && _client.authFailures >= config.maxAuthFailures;
+	}
 
-		/*
-		auto& authFile = *maybeAuthFile;
-		if (!authFile.isAuthRequired()) {
-			return responseNAK("Auth not required");
+	/// Count a failed attempt to authenticate, unless it was counted already.
+	void
+	countFailure(bool isNew) noexcept {
+		if (isNew && _client.authFailures < std::numeric_limits<uint32>::max()) {
+			_client.authFailures += 1;
 		}
-
-		responseWriter << styxe::Response::Auth{authQid(authFile)};
-		return responseOk();
-		*/
 	}
 
 
@@ -721,13 +861,30 @@ protected:
 
 	MaybeTransition
 	handleAttachRequest(styxe::Fid fid, styxe::Fid afid, StringView uname, Optional<uint32> uid, StringView aname) {
-		auto& authStrategy = _unauthenticatedHandler.findAuthStrategy(uname, uid, aname);
+		if (hasFailedTooOften()) {
+			return makeError(GenericError::ACCES, "attach: too many failures");
+		}
 
-		auto user = (afid == styxe::kNoFID && !authStrategy.isRequired)
-				? authStrategy.authenticate(uname, uid, aname, {})
-				: _unauthenticatedHandler.authenticate(afid, uname, uid, aname);
+		if (fid == styxe::kNoFID || _unauthenticatedHandler.isAuthFid(fid)) {
+			return responseNAK(GenericError::BADF, "attach: fid can not be used");
+		}
 
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer};
+		auto* const exchange = _unauthenticatedHandler.findAuth(afid);
+		auto const hadFailed = exchange && exchange->hasFailed();
+		auto user = [&]() -> apsio::Result<kasofs::User> {
+			if (afid == styxe::kNoFID) {
+				return _unauthenticatedHandler.findAuthStrategy(claim).authenticate(claim);
+			}
+			if (!exchange) {
+				return makeError(GenericError::ACCES, "attach");
+			}
+			return exchange->authenticate(uname, uid, aname);
+		}();
+
+		logAuthDecision(claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
+			countFailure(!hadFailed);
 			return responseNAK(GenericError::ACCES, "attach");
 		}
 
@@ -743,14 +900,24 @@ protected:
 			return responseNAK(GenericError::NOENT, "attach");
 		}
 
-		responseWriter << styxe::Response::Attach{nodeToQid(treeId, *maybeTreeNode)};
+		reply() << styxe::Response::Attach{nodeToQid(treeId, *maybeTreeNode)};
 
-		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, mv(_unauthenticatedHandler));
+		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _server.locks(), mv(_unauthenticatedHandler));
 	}
+
+protected:
+
+	/// Whether there are other threads to wait for files.
+	bool hasIoThreads() const noexcept { return _server.ioThreads().isEnabled(); }
+
+	Server::BaseConfig const&		config;
 
 private:
 
+	ClientRecord&					_client;
+
 	UnauthenticatedSessionHandler&  _unauthenticatedHandler;
+	Server&							_server;
 	kasofs::Vfs&					_vfs;
 };
 
@@ -763,10 +930,17 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	using UnauthenticatedRequestVisiter::operator();
 
-	auto responseOk() { return transit(mv(sessionHandler)); }
-	auto responseNAK(StringView message) { return error(mv(sessionHandler), message); }
-	auto responseNAK(Error const& err) { return error(mv(sessionHandler), err); }
-	auto responseNAK(GenericError errCode, StringView message) { return error(mv(sessionHandler), errCode, message); }
+	MaybeTransition operator()(styxe::Request::Auth const& req) {
+		return sessionHandler.entryByFid(req.afid)
+				? responseNAK("Fid already in use")
+				: UnauthenticatedRequestVisiter::operator()(req);
+	}
+
+	MaybeTransition operator()(styxe::_9P2000U::Request::Auth const& req) {
+		return sessionHandler.entryByFid(req.afid)
+				? responseNAK("Fid already in use")
+				: UnauthenticatedRequestVisiter::operator()(req);
+	}
 
 	/**
 	 * Walk from 'fid' along the path and make 'newfid' name the file reached. If the walk fails part way, the
@@ -784,8 +958,13 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		// The new fid may be the fid itself: then the fid is moved along the path.
-		if (req.newfid != req.fid && sessionHandler.entryByFid(req.newfid)) {
-			return responseNAK("Fid already in use");
+		if (req.newfid != req.fid) {
+			if (req.newfid == styxe::kNoFID || sessionHandler.isInUse(req.newfid)) {
+				return responseNAK("Fid already in use");
+			}
+			if (sessionHandler.fidCount() >= config.maxFids) {
+				return responseNAK(GenericError::MFILE, "walk: too many fids");
+			}
 		}
 
 		if (req.path.size() > styxe::kMaxWalkElements) {
@@ -797,7 +976,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				sessionHandler.hashFid(req.newfid, *maybeEntry);
 			}
 
-			responseWriter << styxe::Response::Walk{0, {}};
+			reply() << styxe::Response::Walk{0, {}};
 			return responseOk();
 		}
 
@@ -808,14 +987,14 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				return responseNAK(walked.getError());
 			}
 
-			responseWriter << resp;  // Partial walk: the client learns how far the path exists
+			reply() << resp;  // Partial walk: the client learns how far the path exists
 			return responseOk();
 		}
 
-		sessionHandler.removeEntryByFid(req.newfid);  // When the fid itself is moved
+		sessionHandler.forget(req.newfid);  // When the fid itself is moved
 		sessionHandler.hashFid(req.newfid, *walked);
 
-		responseWriter << resp;
+		reply() << resp;
 		return responseOk();
 	}
 
@@ -844,7 +1023,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto& vfs = sessionHandler.vfs();
 		if (removesOnClunk) {
 			auto const maybeParent = vfs.nodeById(entry.parentId);
-			if (entry.isRoot() || !maybeParent || !(*maybeParent).userCan(user, kasofs::Permissions::WRITE)) {
+			if (entry.isRoot() || !maybeParent || !vfs.userCan(user, *maybeParent, kasofs::Permissions::WRITE)) {
 				return makeError(GenericError::PERM, "open: ORCLOSE");
 			}
 		}
@@ -881,75 +1060,110 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(maybeQid.getError());
 		}
 
-		responseWriter << styxe::Response::Open{*maybeQid, 0};
+		reply() << styxe::Response::Open{*maybeQid, 0};
 		return responseOk();
 	}
 
 
 	MaybeTransition operator()(styxe::Request::Stat const& req) {
-		auto maybeEntry = sessionHandler.entryByFid(req.fid);
-		if (!maybeEntry) {
-			return responseNAK("Not attached fid");
-		}
+		auto maybeOk = requiresNode(req.fid, "stat");
+		if (!maybeOk)
+			return responseNAK(maybeOk.getError());
 
 		auto& vfs = sessionHandler.vfs();
-		auto& entry = *maybeEntry;
-		auto maybeFsNode = vfs.nodeById(entry.nodeId);
-		if (!maybeFsNode)
-			return responseNAK(GenericError::NOENT, "stat");
-
+		auto const& [entry, node, user] = *maybeOk;
 		auto const maybeName = sessionHandler.linkName(entry);
-		if (!maybeName)  // Another session removed the link
+		if (!maybeName && !sessionHandler.findOpened(req.fid)) {  // Another session removed the link
 			return responseNAK(GenericError::NOENT, "stat");
+		}
 
+		auto const name = maybeName ? *maybeName : StringView{};  // An open file whose link was removed has no name
 		OwnerNames names;
-		auto nodeMeta = nodeStats(vfs, kasofs::Entry{*maybeName, entry.nodeId}, *maybeFsNode, names);
+		auto nodeMeta = nodeStats(vfs, kasofs::Entry{name, entry.nodeId}, node, names);
 		if (sessionHandler.dialect() == Dialect::Unix) {
-			auto const extended = unixStats(nodeMeta, *maybeFsNode);
-			responseWriter << styxe::_9P2000U::Response::Stat{
+			auto const extended = unixStats(nodeMeta, node);
+			reply() << styxe::_9P2000U::Response::Stat{
 								  narrow_cast<styxe::var_datum_size_type>(styxe::protocolSize(extended)),
 								  extended};
 			return responseOk();
 		}
 
 		auto const datumSize = styxe::protocolSize(nodeMeta);
-		responseWriter << styxe::Response::Stat{
+		reply() << styxe::Response::Stat{
 								  narrow_cast<styxe::var_datum_size_type>(datumSize),
 								  nodeMeta};
 		return responseOk();
 	}
 
 
-	MaybeTransition operator()(styxe::Request::Flush const&) {
-		// NOTE: In a single threaded environment - there are no concurrent operations
-		responseWriter << styxe::Response::Flush{};
+	/**
+	 * A request that is worked on is not cancelled: it is answered, and after it the flush is. All others have been
+	 * answered already, or never came.
+	 */
+	MaybeTransition operator()(styxe::Request::Flush const& req) {
+		reply() << styxe::Response::Flush{};
+		auto maybeTransition = responseOk();
+		if (maybeTransition && session.isPending(req.oldtag)) {
+			(*maybeTransition).sendAfter = req.oldtag;
+		}
+		return maybeTransition;
+	}
+
+	/// Have work done on the content of a file. Its result is given to finish.
+	static MaybeTransition
+	startWork(FileWork::Reply kind, std::function<FileWork::Outcome()>&& function) {
+		return SessionStateTransition{{}, {}, std::nullopt, std::nullopt, FileWork{kind, mv(function)}};
+	}
+
+	/// Reply to a request whose work is done. Data that was read is in the response's buffer already.
+	MaybeTransition
+	finish(FileWork::Reply kind, FileWork::Outcome&& outcome) {
+		if (!outcome) {
+			return responseNAK(outcome.getError());
+		}
+
+		switch (kind) {
+		case FileWork::Reply::Read: {
+			auto dataWriter = reply() << styxe::Response::Partial::Read{};
+			dataWriter.update(*outcome);
+		} break;
+		case FileWork::Reply::Write:
+			reply() << styxe::Response::Write{narrow_cast<styxe::size_type>(*outcome)};
+			break;
+		case FileWork::Reply::FSync:
+			reply() << styxe::_9P2000L::Response::FSync{};
+			break;
+		}
+
 		return responseOk();
+	}
+
+	/// Content of an open file for another thread, or a null pointer if this one has to do the work.
+	kasofs::Result<std::shared_ptr<kasofs::SharedContent>>
+	shareContent(kasofs::File& file, kasofs::Permissions op) {
+		using Shared = std::shared_ptr<kasofs::SharedContent>;
+
+		return hasIoThreads()
+				? file.share(op)
+				: kasofs::Result<Shared>{types::okTag, Shared{}};
 	}
 
 
 	MaybeTransition operator()(styxe::Request::Clunk const& req) {
-		auto maybeEntry = sessionHandler.entryByFid(req.fid);
-		if (!maybeEntry) {
+		if (!sessionHandler.clunk(req.fid)) {
 			return responseNAK("Not attached");
 		}
 
-		auto const removes = sessionHandler.isRemovedOnClunk(req.fid);
-		sessionHandler.removeOpened(req.fid);
-		sessionHandler.removeEntryByFid(req.fid);
-
-		// Opened with ORCLOSE: clunk succeeds even if the file can no longer be removed.
-		if (removes) {
-			if (auto const maybeName = sessionHandler.linkName(*maybeEntry)) {
-				sessionHandler.vfs().unlink(sessionHandler.user(), (*maybeEntry).parentId, *maybeName);
-			}
-		}
-
-		responseWriter << styxe::Response::Clunk{};
+		reply() << styxe::Response::Clunk{};
 		return responseOk();
 	}
 
 
 	MaybeTransition operator()(styxe::Request::Read const& req) {
+		if (sessionHandler.isAuthFid(req.fid)) {
+			return UnauthenticatedRequestVisiter::operator()(req);
+		}
+
 		auto maybeOk = requiresNode(req.fid, "read");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
@@ -957,26 +1171,29 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto [fidEntry, node, user] = *maybeOk;
 
 		if (kasofs::isDirectory(node)) {
+			if (node.nLinks == 0) {
+				return responseNAK(GenericError::NOENT, "read: directory was removed");
+			}
+
 			auto& vfs = sessionHandler.vfs();
-			auto dirWriter = styxe::DirListingWriter{responseWriter, req.count, req.offset};
+			auto dirWriter = styxe::DirListingWriter{reply(), req.count, req.offset};
 			OwnerNames names;  // Each record is encoded before the next one reuses the names
-			auto maybeIter = vfs.enumerateDirectory(user, fidEntry.nodeId);
-			if (!maybeIter)
-				return responseNAK(maybeIter.getError());
 
-			for (auto entry : *maybeIter) {
-				auto entryNode = vfs.nodeById(entry.nodeId);
-				if (!entryNode) {
-					return responseNAK(GenericError::IO, "read");
-				}
-
-				auto const stats = nodeStats(vfs, entry, *entryNode, names);
-				auto const encoded = (sessionHandler.dialect() == Dialect::Unix)
-						? dirWriter.encode(unixStats(stats, *entryNode))
+			auto isAll = true;
+			auto maybeRead = vfs.readDirectory(user, fidEntry.nodeId, 0,
+											   [&](kasofs::Entry const& entry, kasofs::INode const& entryNode, uint64) {
+				auto const stats = nodeStats(vfs, entry, entryNode, names);
+				isAll = (sessionHandler.dialect() == Dialect::Unix)
+						? dirWriter.encode(unixStats(stats, entryNode))
 						: dirWriter.encode(stats);
-				if (!encoded) {
-					break;
-				}
+				return isAll;
+			});
+			if (!maybeRead) {
+				return responseNAK(maybeRead.getError());
+			}
+			if (!isAll && dirWriter.bytesEncoded() == 0) {
+				// No records at all would mean the end of the directory: tell the client that it is not
+				return responseNAK(GenericError::INVAL, "read: bad offset, or count too small for the next entry");
 			}
 
 			return responseOk();
@@ -988,13 +1205,31 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK("not opened");
 
 		auto& file = *(*maybeOpenedFile);
+		auto dataWriter = reply() << styxe::Response::Partial::Read{};
+		auto const dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(req.count, maxDataSize()));
+
+		auto maybeAtOnce = file.readAtOnce(req.offset, dest);
+		if (!maybeAtOnce)
+			return responseNAK(maybeAtOnce.getError());
+		if (auto const& bytesRead = *maybeAtOnce) {
+			dataWriter.update(*bytesRead);
+			return responseOk();
+		}
+
+		auto maybeContent = shareContent(file, kasofs::Permissions::READ);
+		if (!maybeContent)
+			return responseNAK(maybeContent.getError());
+		if (*maybeContent) {
+			return startWork(FileWork::Reply::Read, [content = *maybeContent, offset = req.offset, dest]() {
+				return content->read(offset, dest);
+			});
+		}
+
 		auto maybeOffset = file.seekRead(req.offset, kasofs::Filesystem::SeekDirection::FromStart);
 		if (!maybeOffset)
 			return responseNAK(maybeOffset.getError());
 
-		auto dataWriter = responseWriter << styxe::Response::Partial::Read{};
-		MutableMemoryView dataDest = dataWriter.viewRemainder();
-		auto maybeReader = file.read(dataDest.slice(0, req.count));
+		auto maybeReader = file.read(dest);
 		if (!maybeReader)
 			return responseNAK(maybeReader.getError());
 		dataWriter.update(*maybeReader);
@@ -1004,6 +1239,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	MaybeTransition operator()(styxe::Request::Write const& req) {
+		if (sessionHandler.isAuthFid(req.fid)) {
+			return UnauthenticatedRequestVisiter::operator()(req);
+		}
+
 		auto maybeOk = requiresNode(req.fid, "write");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
@@ -1020,6 +1259,15 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK("not opened");
 
 		auto& file = *(*maybeOpenedFile);
+		auto maybeContent = shareContent(file, kasofs::Permissions::WRITE);
+		if (!maybeContent)
+			return responseNAK(maybeContent.getError());
+		if (*maybeContent) {
+			return startWork(FileWork::Reply::Write, [content = *maybeContent, offset = req.offset, data = req.data]() {
+				return content->write(offset, data);
+			});
+		}
+
 		auto maybeOffset = file.seekWrite(req.offset, kasofs::Filesystem::SeekDirection::FromStart);
 		if (!maybeOffset)
 			return responseNAK(maybeOffset.getError());
@@ -1029,15 +1277,15 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(bytesWritten.getError());
 		}
 
-		responseWriter << styxe::Response::Write{narrow_cast<styxe::size_type>(*bytesWritten)};
+		reply() << styxe::Response::Write{narrow_cast<styxe::size_type>(*bytesWritten)};
 		return responseOk();
 	}
 
 
 	/**
 	 * Create a file or directory in the directory 'fid' names, open it, and make 'fid' name the new file.
-	 * Directories are always created. Regular files are created only if the server is configured with a kind of
-	 * node for them, as a VFS can hold files served by several drivers.
+	 * Directories are always created. In a mounted tree so are files. In memory, regular files are created only if the
+	 * server is configured with a kind of node for them, as a VFS can hold files served by several drivers.
 	 */
 	apsio::Result<styxe::Qid>
 	createInFid(styxe::Request::Create const& req) {
@@ -1064,36 +1312,56 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return makeError(GenericError::ISDIR, "create: a directory can only be opened for reading");
 		}
 
-		if (!isDir && !newFileKind) {
+		auto& vfs = sessionHandler.vfs();
+		auto const dirId = fidEntry.nodeId;
+		auto const isInTree = kasofs::Vfs::isInTree(dirId);
+		auto const& newFileKind = config.newFileKind;
+		if (!isDir && !isInTree && !newFileKind) {
 			return makeError(GenericError::PERM, "create: server does not create files");
 		}
 
-		// The new node's permissions are limited by the directory's, as 9P requires: done by Vfs::mknode.
-		auto& vfs = sessionHandler.vfs();
-		auto const dirId = fidEntry.nodeId;
-		auto const perms = kasofs::FilePermissions{req.perm & 0777};
-		auto const maybeNodeId = isDir
-				? vfs.createDirectory(dirId, req.name, user, perms)
-				: vfs.mknode(dirId, req.name, (*newFileKind).fsId, (*newFileKind).nodeType, user, perms);
-		if (!maybeNodeId) {
-			return Error{maybeNodeId.getError()};
+		// The new node's permissions are limited by the directory's, as 9P requires. In memory, Vfs::mknode does it.
+		// Linux clients have no such rule: they apply the umask of the process.
+		auto perms = kasofs::FilePermissions{req.perm & 0777};
+		if (isInTree && sessionHandler.dialect() != Dialect::Linux) {
+			auto const limited = isDir ? 0777U : 0666U;
+			perms.value &= ~limited | (dirNode.permissions.value & limited);
 		}
 
-		auto const nodeId = *maybeNodeId;
-		auto maybeFile = vfs.open(user, nodeId, modeToOp(req.mode));
-		if (!maybeFile) {  // The file can not be opened as asked: do not leave it behind.
-			vfs.unlink(user, dirId, req.name);
+		auto const& owner = user;  // A structured binding can not be captured in C++17
+		auto maybeFile = [&]() -> apsio::Result<kasofs::File> {
+			if (isInTree && !isDir) {
+				return vfs.createFile(dirId, req.name, owner, perms, modeToOp(req.mode));
+			}
+
+			auto const maybeNodeId = isDir
+					? vfs.createDirectory(dirId, req.name, owner, perms)
+					: vfs.mknode(dirId, req.name, (*newFileKind).fsId, (*newFileKind).nodeType, owner, perms);
+			if (!maybeNodeId) {
+				return Error{maybeNodeId.getError()};
+			}
+
+			auto opened = vfs.open(owner, *maybeNodeId, modeToOp(req.mode));
+			if (!opened) {  // The file can not be opened as asked: do not leave it behind.
+				vfs.unlink(owner, dirId, req.name);
+			}
+			return opened;
+		}();
+		if (!maybeFile) {
 			return Error{maybeFile.getError()};
 		}
 
+		auto const nodeId = maybeFile.unwrap().nodeId();
 		auto const maybeStats = maybeFile.unwrap().stat();
 		if (!maybeStats) {
 			vfs.unlink(user, dirId, req.name);
 			return Error{maybeStats.getError()};
 		}
 
-		sessionHandler.removeEntryByFid(req.fid);
-		sessionHandler.hashFid(req.fid, SessionProtocolHandler::FidEntry{nodeId, dirId});
+		auto const maybeLink = vfs.lookup(dirId, req.name);
+		sessionHandler.forget(req.fid);
+		sessionHandler.hashFid(req.fid, SessionProtocolHandler::FidEntry{
+								   nodeId, dirId, maybeLink ? (*maybeLink).linkId : kasofs::NoLink});
 		sessionHandler.addOpened(req.fid, maybeFile.moveResult());
 		if ((openMode & styxe::OpenMode::RCLOSE) != 0) {  // The creator may remove what it created
 			sessionHandler.removeOnClunk(req.fid);
@@ -1108,21 +1376,20 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(maybeQid.getError());
 		}
 
-		responseWriter << styxe::Response::Create{*maybeQid, 0};
+		reply() << styxe::Response::Create{*maybeQid, 0};
 		return responseOk();
 	}
 
 
 	MaybeTransition operator()(styxe::Request::Remove const& req) {
-		auto maybeOk = requiresNode(req.fid, "remove");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
-
-		auto [fidEntry, node, user] = *maybeOk;
+		auto const maybeEntry = sessionHandler.entryByFid(req.fid);
+		if (!maybeEntry) {
+			return responseNAK(GenericError::BADF, "remove");
+		}
 
 		// Remove clunks the fid, even if the file could not be removed.
-		sessionHandler.removeOpened(req.fid);
-		sessionHandler.removeEntryByFid(req.fid);
+		auto const fidEntry = *maybeEntry;
+		sessionHandler.forget(req.fid);
 
 		if (fidEntry.isRoot()) {  // The attached root has no directory to be removed from
 			return responseNAK(GenericError::PERM, "remove: root");
@@ -1134,12 +1401,12 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto& vfs = sessionHandler.vfs();
-		auto result = vfs.unlink(user, fidEntry.parentId, *maybeName);
+		auto result = vfs.unlink(sessionHandler.user(), fidEntry.parentId, *maybeName);
 		if (!result) {
 			return responseNAK(result.getError());
 		}
 
-		responseWriter << styxe::Response::Remove{};
+		reply() << styxe::Response::Remove{};
 		return responseOk();
 	}
 
@@ -1224,7 +1491,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 					}
 
 					auto const maybeDir = vfs.nodeById(fidEntry.parentId);
-					if (!maybeDir || !(*maybeDir).userCan(user, kasofs::Permissions::WRITE)) {
+					if (!maybeDir || !vfs.userCan(user, *maybeDir, kasofs::Permissions::WRITE)) {
 						return responseNAK(GenericError::PERM, "wstat: rename");
 					}
 
@@ -1268,7 +1535,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 		}
 
-		responseWriter << styxe::Response::WStat{};
+		reply() << styxe::Response::WStat{};
 		return responseOk();
 	}
 
@@ -1310,6 +1577,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto const treeId = sessionHandler.treeId();
 		auto parentId = from.parentId;
 		auto currentId = from.nodeId;
+		auto linkId = from.linkId;
 		for (auto name : path) {
 			if (walked.nqids >= styxe::kMaxWalkElements) {
 				return makeError(GenericError::INVAL, "walk: too many path elements");
@@ -1323,14 +1591,17 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				}
 				walked.qids[walked.nqids++] = nodeToQid(currentId, *maybeNode);
 				parentId = currentId;
+				linkId = kasofs::NoLink;
 				continue;
 			}
 
 			StringView const segment[] = {name};
 			auto const previousId = currentId;
+			auto followedLink = kasofs::NoLink;
 			auto step = vfs.walk(user, currentId, segment,
-								 [&walked, &currentId] (kasofs::Entry entry, kasofs::INode const& node) {
+								 [&walked, &currentId, &followedLink] (kasofs::Entry entry, kasofs::INode const& node) {
 									currentId = entry.nodeId;
+									followedLink = entry.linkId;
 									walked.qids[walked.nqids++] = nodeToQid(entry.nodeId, node);
 								 });
 			if (!step) {
@@ -1341,12 +1612,15 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				parentId = (currentId == treeId)
 						? treeId
 						: vfs.parentOf(currentId).orElse(currentId);
+				auto const maybeLink = vfs.entryOf(parentId, currentId);  // The one link to the directory
+				linkId = maybeLink ? (*maybeLink).linkId : kasofs::NoLink;
 			} else if (!kasofs::Vfs::kThisDir.equals(name)) {
 				parentId = previousId;
+				linkId = followedLink;
 			}
 		}
 
-		return Ok(SessionProtocolHandler::FidEntry{currentId, parentId});
+		return Ok(SessionProtocolHandler::FidEntry{currentId, parentId, linkId});
 	}
 
 
@@ -1384,8 +1658,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		// The whole file must fit into one response, after the message header and the data's 4-byte count.
-		auto const negotiatedPayload = sessionHandler.parser().maxMessageSize() - styxe::headerSize();
-		auto const capacity = std::min<size_t>(MaxShortReadSize, negotiatedPayload - sizeof(uint32));
+		auto const capacity = std::min<size_t>(MaxShortReadSize, maxDataSize());
 		byte data[MaxShortReadSize + 1];
 		auto dest = wrapMemory(data, capacity + 1);  // One byte more tells a file that does not fit
 
@@ -1406,7 +1679,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::FBIG, "short read: file does not fit into a message");
 		}
 
-		responseWriter << styxe::_9P2000E::Response::ShortRead{wrapMemory(data, bytesRead)};
+		reply() << styxe::_9P2000E::Response::ShortRead{wrapMemory(data, bytesRead)};
 		return responseOk();
 	}
 
@@ -1429,7 +1702,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(written.getError());
 		}
 
-		responseWriter << styxe::_9P2000E::Response::ShortWrite{narrow_cast<styxe::size_type>(*written)};
+		reply() << styxe::_9P2000E::Response::ShortWrite{narrow_cast<styxe::size_type>(*written)};
 		return responseOk();
 	}
 
@@ -1438,15 +1711,13 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	// 9P2000.L: Linux file operations. Walk, read, write, clunk, remove and flush are the base protocol's.
 	//------------------------------------------------------------------------------------------------------------------
 
-	auto responseNAK(uint32 errorCode, StringView message) { return error(mv(sessionHandler), errorCode, message); }
-
 	MaybeTransition operator()(styxe::_9P2000L::Request::LOpen const& req) {
 		auto const maybeQid = openFid(styxe::Request::Open{req.fid, openModeOf(req.flags)});
 		if (!maybeQid) {
 			return responseNAK(maybeQid.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::LOpen{{*maybeQid, 0}};
+		reply() << styxe::_9P2000L::Response::LOpen{{*maybeQid, 0}};
 		return responseOk();
 	}
 
@@ -1457,7 +1728,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(maybeQid.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::LCreate{{*maybeQid, 0}};
+		reply() << styxe::_9P2000L::Response::LCreate{{*maybeQid, 0}};
 		return responseOk();
 	}
 
@@ -1486,7 +1757,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::IO, "mkdir");
 		}
 
-		responseWriter << styxe::_9P2000L::Response::MkDir{nodeToQid(*maybeId, *maybeNode)};
+		reply() << styxe::_9P2000L::Response::MkDir{nodeToQid(*maybeId, *maybeNode)};
 		return responseOk();
 	}
 
@@ -1499,8 +1770,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		styxe::_9P2000L::Response::GetAttr attr{};
 		attr.qid = nodeToQid(entry.nodeId, node);
 		attr.valid = styxe::_9P2000L::AttributesMask::GET_BASIC;
-		attr.mode = (kasofs::isDirectory(node) ? Linux::DirectoryMode : Linux::RegularMode)
-				| (node.permissions.value & 0777);
+		attr.mode = Linux::fileType(node.kind) | (node.permissions.value & 0777);
 		attr.uid = node.owner.uid;
 		attr.gid = node.owner.gid;
 		attr.nlink = node.nLinks;
@@ -1509,9 +1779,12 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		attr.blocks = (node.dataSize + 511) / 512;
 		attr.atime_sec = node.atime;
 		attr.mtime_sec = node.mtime;
+		attr.atime_nsec = node.atimeNsec;
+		attr.mtime_nsec = node.mtimeNsec;
 		attr.ctime_sec = node.mtime;  // Status changes are not tracked
+		attr.ctime_nsec = node.mtimeNsec;
 
-		responseWriter << attr;
+		reply() << attr;
 		return responseOk();
 	}
 
@@ -1537,7 +1810,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if ((sets(Mask::SET_MODE) || (changesTimes && setsGivenTimes)) && !isOwner) {
 			return responseNAK(GenericError::PERM, "setattr");
 		}
-		if (changesTimes && !isOwner && !node.userCan(user, kasofs::Permissions::WRITE)) {  // Touch needs write
+		// Touch needs write
+		if (changesTimes && !isOwner && !sessionHandler.vfs().userCan(user, node, kasofs::Permissions::WRITE)) {
 			return responseNAK(GenericError::ACCES, "setattr: times");
 		}
 
@@ -1547,27 +1821,36 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				return responseNAK(GenericError::ISDIR, "setattr: size");
 			}
 
-			auto resized = vfs.open(user, entry.nodeId, kasofs::Permissions::WRITE)
-					.then([&req](kasofs::File&& file) { return file.truncate(req.size); });
+			// A file that was unlinked can not be opened anew, but it can be resized through the fid that has it open.
+			auto const maybeOpened = sessionHandler.findOpened(req.fid);
+			auto resized = (node.nLinks == 0 && maybeOpened)
+					? (*maybeOpened)->truncate(req.size)
+					: vfs.open(user, entry.nodeId, kasofs::Permissions::WRITE)
+							.then([&req](kasofs::File&& file) { return file.truncate(req.size); });
 			if (!resized) {
 				return responseNAK(resized.getError());
 			}
 		}
 
 		if (sets(Mask::SET_MODE) || changesTimes) {
-			auto maybeNode = vfs.nodeById(entry.nodeId);  // As it is now: resizing changed it
-			if (!maybeNode) {
-				return responseNAK(GenericError::NOENT, "setattr");
+			auto maybeNow = requiresNode(req.fid, "setattr");  // As it is now: resizing changed it
+			if (!maybeNow) {
+				return responseNAK(maybeNow.getError());
 			}
 
-			auto updated = *maybeNode;
-			auto const now = static_cast<uint32>(time(nullptr));
+			auto updated = std::get<kasofs::INode>(*maybeNow);
+			timespec now;
+			clock_gettime(CLOCK_REALTIME, &now);
 			if (sets(Mask::SET_MODE)) updated.permissions = kasofs::FilePermissions{req.mode & 0777};
 			if (sets(Mask::SET_ATIME)) {
-				updated.atime = sets(Mask::SET_ATIME_SET) ? static_cast<uint32>(req.atime_sec) : now;
+				auto const isGiven = sets(Mask::SET_ATIME_SET);
+				updated.atime = static_cast<uint32>(isGiven ? req.atime_sec : static_cast<uint64>(now.tv_sec));
+				updated.atimeNsec = static_cast<uint32>(isGiven ? req.atime_nsec : static_cast<uint64>(now.tv_nsec));
 			}
 			if (sets(Mask::SET_MTIME)) {
-				updated.mtime = sets(Mask::SET_MTIME_SET) ? static_cast<uint32>(req.mtime_sec) : now;
+				auto const isGiven = sets(Mask::SET_MTIME_SET);
+				updated.mtime = static_cast<uint32>(isGiven ? req.mtime_sec : static_cast<uint64>(now.tv_sec));
+				updated.mtimeNsec = static_cast<uint32>(isGiven ? req.mtime_nsec : static_cast<uint64>(now.tv_nsec));
 			}
 
 			auto result = vfs.updateNode(entry.nodeId, updated);
@@ -1576,11 +1859,11 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 		}
 
-		responseWriter << styxe::_9P2000L::Response::SetAttr{};
+		reply() << styxe::_9P2000L::Response::SetAttr{};
 		return responseOk();
 	}
 
-	/// Directory entries from the offset, which is the index of the next entry, as many as fit into 'count'.
+	/// Directory entries from the offset, which an earlier response gave with an entry, as many as fit into 'count'.
 	MaybeTransition operator()(styxe::_9P2000L::Request::ReadDir const& req) {
 		auto maybeOk = requiresNode(req.fid, "readdir");
 		if (!maybeOk)
@@ -1590,45 +1873,40 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (!kasofs::isDirectory(node)) {
 			return responseNAK(GenericError::NOTDIR, "readdir");
 		}
-
-		auto& vfs = sessionHandler.vfs();
-		auto maybeEntries = vfs.enumerateDirectory(user, entry.nodeId);
-		if (!maybeEntries) {
-			return responseNAK(maybeEntries.getError());
+		if (node.nLinks == 0) {
+			return responseNAK(GenericError::NOENT, "readdir: directory was removed");
 		}
 
+		auto& vfs = sessionHandler.vfs();
 		// Entries are encoded into a buffer that fits the response: the data's count takes 4 bytes.
-		auto const negotiatedPayload = sessionHandler.parser().maxMessageSize() - styxe::headerSize();
 		byte buffer[MaxShortReadSize];
-		auto const limit = std::min<size_t>({sizeof(buffer), req.count, negotiatedPayload - sizeof(uint32)});
+		auto const limit = std::min<size_t>({sizeof(buffer), req.count, maxDataSize()});
 		auto dataWriter = ByteWriter{wrapMemory(buffer, limit)};
 		auto encoder = styxe::Encoder{dataWriter};
 
-		uint64 index = 0;
-		for (auto const dirEntry : *maybeEntries) {
-			index += 1;
-			if (index <= req.offset) {
-				continue;
-			}
-
-			auto const maybeNode = vfs.nodeById(dirEntry.nodeId);
-			if (!maybeNode) {
-				continue;
-			}
-
+		auto isAll = true;
+		auto maybeRead = vfs.readDirectory(user, entry.nodeId, req.offset,
+										   [&](kasofs::Entry const& dirEntry, kasofs::INode const& dirNode, uint64 next) {
 			auto const record = styxe::_9P2000L::DirEntry{
-					nodeToQid(dirEntry.nodeId, *maybeNode),
-					index,  // Offset of the next entry
-					kasofs::isDirectory(*maybeNode) ? Linux::DirectoryType : Linux::RegularType,
+					nodeToQid(dirEntry.nodeId, dirNode),
+					next,
+					static_cast<byte>(Linux::fileType(dirNode.kind) >> 12),  // As IFTODT(3) does
 					dirEntry.name};
 			auto const recordSize = 13 + sizeof(uint64) + sizeof(byte) + sizeof(uint16) + dirEntry.name.size();
-			if (dataWriter.remaining() < recordSize) {
-				break;
+			isAll = (dataWriter.remaining() >= recordSize);
+			if (isAll) {
+				encoder << record;
 			}
-			encoder << record;
+			return isAll;
+		});
+		if (!maybeRead) {
+			return responseNAK(maybeRead.getError());
+		}
+		if (!isAll && dataWriter.position() == 0) {  // No entries at all would mean the end of the directory
+			return responseNAK(GenericError::INVAL, "readdir: count too small for the next entry");
 		}
 
-		responseWriter << styxe::_9P2000L::Response::ReadDir{dataWriter.viewWritten()};
+		reply() << styxe::_9P2000L::Response::ReadDir{dataWriter.viewWritten()};
 		return responseOk();
 	}
 
@@ -1641,19 +1919,45 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		stats.type = Linux::V9fsMagic;
 		stats.bsize = Linux::BlockSize;
 		stats.files = sessionHandler.vfs().size();
+		if (auto const maybeSpace = sessionHandler.vfs().space(std::get<0>(*maybeOk).nodeId)) {
+			auto const& space = *maybeSpace;
+			stats.bsize = narrow_cast<uint32>(space.blockSize);
+			stats.blocks = space.blocks;
+			stats.bfree = space.freeBlocks;
+			stats.bavail = space.availableBlocks;
+			stats.files = space.files;
+			stats.ffree = space.freeFiles;
+		}
 		stats.namelen = Linux::MaxNameLength;
 
-		responseWriter << stats;
+		reply() << stats;
 		return responseOk();
 	}
 
-	/// Data is written through as it is written: there is nothing to sync.
+	/// Make a file's data durable. Only the file's driver can promise that: without its support, this is an error.
 	MaybeTransition operator()(styxe::_9P2000L::Request::FSync const& req) {
-		auto maybeOk = requiresNode(req.fid, "fsync");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
+		auto const maybeOpened = sessionHandler.findOpened(req.fid);
+		if (!maybeOpened) {
+			return responseNAK(GenericError::BADF, "fsync: not opened");
+		}
 
-		responseWriter << styxe::_9P2000L::Response::FSync{};
+		auto& file = *(*maybeOpened);
+		auto maybeContent = shareContent(file, file.mode());
+		if (!maybeContent) {
+			return responseNAK(maybeContent.getError());
+		}
+		if (*maybeContent) {
+			return startWork(FileWork::Reply::FSync, [content = *maybeContent]() {
+				return content->sync().then([]() { return uint64{0}; });
+			});
+		}
+
+		auto synced = file.sync();
+		if (!synced) {
+			return responseNAK(synced.getError());
+		}
+
+		reply() << styxe::_9P2000L::Response::FSync{};
 		return responseOk();
 	}
 
@@ -1684,7 +1988,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(result.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::UnlinkAt{};
+		reply() << styxe::_9P2000L::Response::UnlinkAt{};
 		return responseOk();
 	}
 
@@ -1703,7 +2007,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(result.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::RenameAt{};
+		reply() << styxe::_9P2000L::Response::RenameAt{};
 		return responseOk();
 	}
 
@@ -1730,7 +2034,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(result.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::Rename{};
+		reply() << styxe::_9P2000L::Response::Rename{};
 		return responseOk();
 	}
 
@@ -1748,6 +2052,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (kasofs::isDirectory(targetNode)) {
 			return responseNAK(GenericError::PERM, "link: directory");
 		}
+		if (targetNode.nLinks == 0) {  // Still open, but no longer in the tree
+			return responseNAK(GenericError::NOENT, "link");
+		}
 		if (!isValidName(req.name)) {
 			return responseNAK(GenericError::INVAL, "link: invalid name");
 		}
@@ -1757,39 +2064,146 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(result.getError());
 		}
 
-		responseWriter << styxe::_9P2000L::Response::Link{};
+		reply() << styxe::_9P2000L::Response::Link{};
 		return responseOk();
 	}
 
-	/// Advisory locks: one server holds no locks for its clients, so every lock is granted and none conflicts.
+	/**
+	 * Advisory byte-range locks, @see LockTable. A request never waits: a lock that another process holds is reported
+	 * as blocked, and the client asks again. Locks are released with the fid they were taken through.
+	 */
 	MaybeTransition operator()(styxe::_9P2000L::Request::Lock const& req) {
-		auto maybeOk = requiresNode(req.fid, "lock");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
+		using styxe::_9P2000L::LockStatus;
+		using styxe::_9P2000L::LockType;
 
-		responseWriter << styxe::_9P2000L::Response::Lock{styxe::_9P2000L::LockStatus::SUCCESS};
+		auto maybeLock = lockOf(req, "lock");
+		if (!maybeLock) {
+			return responseNAK(maybeLock.getError());
+		}
+
+		auto& locks = sessionHandler.locks();
+		auto const& lock = *maybeLock;
+		if (req.type == LockType::Unlock) {
+			auto released = locks.release(lock.nodeId, lock.range, lock.owner, config.maxLocks);
+			if (!released) {
+				return responseNAK(released.getError());
+			}
+
+			reply() << styxe::_9P2000L::Response::Lock{LockStatus::SUCCESS};
+			return responseOk();
+		}
+
+		auto const maybeAcquired = locks.acquire(lock, config.maxLocks);
+		if (!maybeAcquired) {
+			return responseNAK(maybeAcquired.getError());
+		}
+
+		reply() << styxe::_9P2000L::Response::Lock{*maybeAcquired ? LockStatus::SUCCESS : LockStatus::BLOCKED};
 		return responseOk();
 	}
 
+	/// Tell which lock, if any, keeps the given one from being taken.
 	MaybeTransition operator()(styxe::_9P2000L::Request::GetLock const& req) {
-		auto maybeOk = requiresNode(req.fid, "getlock");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
+		using styxe::_9P2000L::LockType;
 
-		responseWriter << styxe::_9P2000L::Response::GetLock{styxe::_9P2000L::LockType::Unlock,
-															 req.start, req.length, req.proc_id, req.client_id};
+		auto maybeLock = lockOf(req, "getlock");
+		if (!maybeLock) {
+			return responseNAK(maybeLock.getError());
+		}
+
+		if (auto const* held = sessionHandler.locks().findConflict(*maybeLock)) {
+			auto const range = held->range;
+			auto const isToEndOfFile = (range.last == std::numeric_limits<uint64>::max());
+			auto const& clientId = held->owner.clientId;
+			reply() << styxe::_9P2000L::Response::GetLock{
+					held->isExclusive ? LockType::WriteLock : LockType::ReadLock,
+					range.first,
+					isToEndOfFile ? 0 : range.last - range.first + 1,
+					held->owner.processId,
+					StringView{clientId.data(), static_cast<StringView::size_type>(clientId.size())}};
+			return responseOk();
+		}
+
+		reply() << styxe::_9P2000L::Response::GetLock{LockType::Unlock,
+													  req.start, req.length, req.proc_id, req.client_id};
 		return responseOk();
+	}
+
+	/// The lock that a request is about.
+	template <typename LockRequest>
+	apsio::Result<LockTable::Lock>
+	lockOf(LockRequest const& req, StringLiteral tag) {
+		using styxe::_9P2000L::LockType;
+
+		auto const maybeEntry = sessionHandler.entryByFid(req.fid);
+		if (!maybeEntry || !sessionHandler.findOpened(req.fid)) {
+			return makeError(GenericError::BADF, tag);
+		}
+		if (req.type != LockType::ReadLock && req.type != LockType::WriteLock && req.type != LockType::Unlock) {
+			return makeError(GenericError::INVAL, tag);
+		}
+		if (req.client_id.size() > Linux::MaxNameLength) {  // A host name: the server keeps a copy
+			return makeError(GenericError::INVAL, tag);
+		}
+
+		auto maybeRange = LockTable::makeRange(req.start, req.length);
+		if (!maybeRange) {
+			return maybeRange.moveError();
+		}
+
+		return Ok(LockTable::Lock{
+				(*maybeEntry).nodeId,
+				*maybeRange,
+				req.type == LockType::WriteLock,
+				LockTable::Owner{sessionHandler.lockSession(), req.proc_id,
+								 std::string{req.client_id.data(), req.client_id.size()}},
+				req.fid});
 	}
 
 	// The VFS has no symbolic links, device nodes or extended attributes.
-	MaybeTransition operator()(styxe::_9P2000L::Request::Symlink const&) {
-		return responseNAK(Linux::NotSupported, "symlink: not supported");
+	/// Make a symbolic link, in a mounted tree only. The client resolves links: the server never follows them.
+	MaybeTransition operator()(styxe::_9P2000L::Request::Symlink const& req) {
+		auto maybeOk = requiresNode(req.fid, "symlink");
+		if (!maybeOk)
+			return responseNAK(maybeOk.getError());
+		if (!isValidName(req.name)) {
+			return responseNAK(GenericError::INVAL, "symlink: invalid name");
+		}
+
+		auto& vfs = sessionHandler.vfs();
+		auto const maybeId = vfs.createSymlink(std::get<0>(*maybeOk).nodeId, req.name, req.symtgt, std::get<2>(*maybeOk));
+		if (!maybeId) {
+			return responseNAK(maybeId.getError());
+		}
+		auto const maybeNode = vfs.nodeById(*maybeId);
+		if (!maybeNode) {
+			return responseNAK(GenericError::IO, "symlink");
+		}
+
+		reply() << styxe::_9P2000L::Response::Symlink{nodeToQid(*maybeId, *maybeNode)};
+		return responseOk();
 	}
+
 	MaybeTransition operator()(styxe::_9P2000L::Request::MkNode const&) {
 		return responseNAK(Linux::NotSupported, "mknod: not supported");
 	}
-	MaybeTransition operator()(styxe::_9P2000L::Request::ReadLink const&) {
-		return responseNAK(Linux::NotSupported, "readlink: not supported");
+	MaybeTransition operator()(styxe::_9P2000L::Request::ReadLink const& req) {
+		auto maybeOk = requiresNode(req.fid, "readlink");
+		if (!maybeOk)
+			return responseNAK(maybeOk.getError());
+
+		byte target[Linux::MaxPathLength];
+		auto const maybeLength = sessionHandler.vfs().readSymlink(std::get<0>(*maybeOk).nodeId, wrapMemory(target));
+		if (!maybeLength) {
+			return responseNAK(maybeLength.getError());
+		}
+		if (*maybeLength > maxDataSize()) {
+			return responseNAK(GenericError::RANGE, "readlink: message too small");
+		}
+
+		reply() << styxe::_9P2000L::Response::ReadLink{
+				StringView{reinterpret_cast<char const*>(target), narrow_cast<StringView::size_type>(*maybeLength)}};
+		return responseOk();
 	}
 	MaybeTransition operator()(styxe::_9P2000L::Request::XAttrWalk const&) {
 		return responseNAK(Linux::NotSupported, "xattrwalk: not supported");
@@ -1800,50 +2214,27 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	/**
-	 * Rename a link, replacing a file that has the new name, as rename(2) does. Links can only be renamed within
-	 * their directory: moving a file between directories is EXDEV, which clients handle by copying.
+	 * Rename a link, replacing a file that has the new name, as rename(2) does. In memory, links can only be renamed
+	 * within their directory: moving a file between directories is EXDEV, which clients handle by copying.
 	 */
 	apsio::Result<void>
 	renameLink(kasofs::User user, kasofs::INode::Id oldDirId, StringView oldName,
 			   kasofs::INode::Id newDirId, StringView newName) {
-		if (!(oldDirId == newDirId)) {
-			return makeError(GenericError::XDEV, "rename");
-		}
 		if (!isValidName(newName)) {
 			return makeError(GenericError::INVAL, "rename: invalid name");
 		}
 
 		auto& vfs = sessionHandler.vfs();
-		auto const maybeSource = vfs.lookup(oldDirId, oldName);
-		if (!maybeSource) {
-			return makeError(GenericError::NOENT, "rename");
-		}
-		if (oldName.equals(newName)) {
-			return Ok();
-		}
-
-		if (auto const maybeTarget = vfs.lookup(newDirId, newName)) {
-			auto const maybeSourceNode = vfs.nodeById((*maybeSource).nodeId);
-			auto const maybeTargetNode = vfs.nodeById((*maybeTarget).nodeId);
-			auto const sourceIsDir = maybeSourceNode && kasofs::isDirectory(*maybeSourceNode);
-			auto const targetIsDir = maybeTargetNode && kasofs::isDirectory(*maybeTargetNode);
-			if (targetIsDir && !sourceIsDir) {
-				return makeError(GenericError::ISDIR, "rename");
-			}
-			if (!targetIsDir && sourceIsDir) {
-				return makeError(GenericError::NOTDIR, "rename");
-			}
-
-			auto unlinked = vfs.unlink(user, newDirId, newName);  // A non-empty directory is not replaced
-			if (!unlinked) {
-				return unlinked.moveError();
-			}
-		}
-
-		return vfs.rename(user, oldDirId, oldName, newName);
+		return (oldDirId == newDirId)
+				? vfs.rename(user, oldDirId, oldName, newName, kasofs::Vfs::RenameMode::Replace)
+				: vfs.move(user, oldDirId, oldName, newDirId, newName, kasofs::Vfs::RenameMode::Replace);
 	}
 
 
+	/**
+	 * What a fid names, with the current state of its node. An open fid keeps its file after the last link to it is
+	 * removed; the node then has no links. A fid that is not open needs its node to be in the tree.
+	 */
 	apsio::Result<std::tuple<SessionProtocolHandler::FidEntry, kasofs::INode, kasofs::User>>
 	requiresNode(styxe::Fid fid, StringLiteral tag) {
 		auto maybeEntry = sessionHandler.entryByFid(fid);
@@ -1852,32 +2243,41 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto& entry = *maybeEntry;
+		if (auto const maybeOpened = sessionHandler.findOpened(fid)) {
+			auto maybeStats = (*maybeOpened)->stat();
+			if (!maybeStats) {
+				return maybeStats.moveError();
+			}
+
+			return Ok(std::make_tuple(entry, *maybeStats, sessionHandler.user()));
+		}
+
 		auto maybeNode = sessionHandler.vfs().nodeById(entry.nodeId);
 		if (!maybeNode) {
-			return makeError(GenericError::IO, tag);
+			return makeError(GenericError::NOENT, tag);
 		}
 
 		return Ok(std::make_tuple(entry, *maybeNode, sessionHandler.user()));
 	}
 
 
-	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, kasofs::Vfs& vfs,
-						Optional<Server::NodeKind> fileKind)
-		: UnauthenticatedRequestVisiter{tag, outputStream, handler, vfs}
+	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, Server& server,
+						Server::BaseConfig const& sessionConfig, ClientRecord& client, AsyncSessionBase const& thisSession)
+		: UnauthenticatedRequestVisiter{tag, outputStream, handler, server, sessionConfig, client}
 		, sessionHandler{handler}
-		, newFileKind{fileKind}
+		, session{thisSession}
 	{}
 
 
 	SessionProtocolHandler&		sessionHandler;
-	Optional<Server::NodeKind>	newFileKind;
+	AsyncSessionBase const&		session;
 };
 
 
 struct SessionStateHandler {
 
 	MaybeTransition operator()(UnversionedSessionHandler& handler) {
-		return styxe::parseVersionRequest(messageHeader, payloadStream, handler.maxPayloadSize)
+		return styxe::parseVersionRequest(messageHeader, payloadStream, handler.maxMessageSize)
 				.then([this, &handler](styxe::Request::Version req) {
 					UnversionedRequestVisiter visiter{messageHeader.tag, outputStream, handler, authenticationPolicy};
 					return visiter(req);
@@ -1888,7 +2288,9 @@ struct SessionStateHandler {
 		return handler.parser()
 				.parseRequest(messageHeader, payloadStream)
 				.then([this, &handler](styxe::RequestMessage const& req) {
-					return std::visit(UnauthenticatedRequestVisiter{messageHeader.tag, outputStream, handler, server.vfs()}, req);
+					return std::visit(UnauthenticatedRequestVisiter{messageHeader.tag, outputStream, handler, server,
+																	config, client},
+									  req);
 				});
 	}
 
@@ -1896,8 +2298,8 @@ struct SessionStateHandler {
 		return handler.parser()
 				.parseRequest(messageHeader, payloadStream)
 				.then([this, &handler](styxe::RequestMessage&& req) {
-					return std::visit(StyxeRequestVisiter{messageHeader.tag, outputStream, handler, server.vfs(),
-														  config.newFileKind},
+					return std::visit(StyxeRequestVisiter{messageHeader.tag, outputStream, handler, server, config, client,
+														  session},
 									  req);
 				});
 	}
@@ -1907,13 +2309,17 @@ struct SessionStateHandler {
 						ByteWriter& output,
 						Server& s,
 						std::shared_ptr<Auth::Policy> policy,
-						Server::BaseConfig const& sessionConfig) noexcept
+						Server::BaseConfig const& sessionConfig,
+						ClientRecord& clientRecord,
+						AsyncSessionBase const& thisSession) noexcept
 		: messageHeader{header}
 		, payloadStream{input}
 		, outputStream{output}
 		, server{s}
 		, authenticationPolicy{mv(policy)}
 		, config{sessionConfig}
+		, client{clientRecord}
+		, session{thisSession}
 	{}
 
 	styxe::MessageHeader messageHeader;
@@ -1923,6 +2329,8 @@ struct SessionStateHandler {
 	Server& server;
 	std::shared_ptr<Auth::Policy> authenticationPolicy;
 	Server::BaseConfig const& config;
+	ClientRecord& client;
+	AsyncSessionBase const& session;
 };
 
 
@@ -1954,13 +2362,136 @@ AsyncSessionBase::parseMessageHeader(ByteReader& reader) const {
 }
 
 
+styxe::size_type
+AsyncSessionBase::maxMessageSize() const noexcept {
+	if (auto const* handler = std::get_if<SessionProtocolHandler>(&_protocolHandler)) {
+		return handler->parser().maxMessageSize();
+	}
+	if (auto const* handler = std::get_if<UnauthenticatedSessionHandler>(&_protocolHandler)) {
+		return handler->parser().maxMessageSize();
+	}
+
+	return std::min(_config.maxMessageSize, Server::BaseConfig::InitialMessageSize);
+}
+
+
+apsio::Result<RequestSlot*>
+AsyncSessionBase::findSlot() {
+	auto const isFree = [](std::unique_ptr<RequestSlot> const& slot) { return slot->state == RequestSlot::State::Free; };
+	auto const found = std::find_if(_slots.begin(), _slots.end(), isFree);
+	auto* slot = (found != _slots.end()) ? found->get() : nullptr;
+
+	if (!slot) {
+		if (_slots.size() >= _config.maxRequests) {
+			return apsio::Result<RequestSlot*>{types::okTag, nullptr};
+		}
+
+		try {
+			slot = _slots.emplace_back(std::make_unique<RequestSlot>(MemoryResource{}, MemoryResource{})).get();
+		} catch (std::bad_alloc const&) {
+			return makeError(GenericError::NOMEM, "request");
+		}
+	}
+
+	auto fits = fitBuffers(*slot);
+	if (fits) {
+		return Ok(mv(slot));
+	}
+
+	// Without memory for one more request, there is still the memory of those that are worked on
+	auto const isInUse = [](std::unique_ptr<RequestSlot> const& other) {
+		return other->state != RequestSlot::State::Free;
+	};
+	return std::any_of(_slots.begin(), _slots.end(), isInUse)
+			? apsio::Result<RequestSlot*>{types::okTag, nullptr}
+			: apsio::Result<RequestSlot*>{fits.moveError()};
+}
+
+
+bool
+AsyncSessionBase::isPending(styxe::Tag tag) const noexcept {
+	return std::any_of(_slots.begin(), _slots.end(), [tag](std::unique_ptr<RequestSlot> const& slot) {
+		return slot->isPending() && !slot->isAbandoned && slot->tag == tag;
+	});
+}
+
+
 apsio::Result<void>
-AsyncSessionBase::handleRequest(styxe::MessageHeader header, ByteReader& payloadReader, ByteWriter& responseWriter) {
-	return std::visit(SessionStateHandler{header, payloadReader, responseWriter, server(), authPolicy(), _config},
-					  _protocolHandler)
-			.then([this](SessionStateTransition&& response) {
-				logHeader(response.responseHeader, "←");
-				switchState(mv(response.newHandler));
+AsyncSessionBase::fitBuffers(RequestSlot& slot) {
+	auto const size = maxMessageSize();
+	for (auto* buffer : {&slot.requestBuffer, &slot.responseBuffer}) {
+		if (buffer->view().size() >= size) {
+			continue;
+		}
+
+		auto maybeBuffer = server().memoryManager().allocate(size);
+		if (!maybeBuffer) {
+			return maybeBuffer.moveError();
+		}
+		*buffer = maybeBuffer.moveResult();
+	}
+
+	return Ok();
+}
+
+
+void
+AsyncSessionBase::switchState(SessionHandler&& newHandler) {
+	if (auto* attached = std::get_if<SessionProtocolHandler>(&_protocolHandler)) {
+		attached->clunkAll();
+	}
+
+	_protocolHandler = mv(newHandler);
+}
+
+
+apsio::Result<RequestOutcome>
+AsyncSessionBase::handleRequest(RequestSlot& slot, styxe::MessageHeader header, MemoryView payload) {
+	auto payloadReader = ByteReader{payload};
+	// The size negotiated bounds every response, whatever writes it
+	auto responseWriter = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};
+
+	try {
+		auto maybeTransition = std::visit(SessionStateHandler{header, payloadReader, responseWriter,
+															  server(), authPolicy(), _config, _client, *this},
+										  _protocolHandler);
+		if (!maybeTransition) {
+			return maybeTransition.moveError();
+		}
+
+		auto& transition = *maybeTransition;
+		if (transition.work) {
+			return Ok(RequestOutcome{{}, std::nullopt, mv(transition.work)});
+		}
+
+		logHeader(transition.responseHeader, "←");
+		if (transition.newHandler) {
+			switchState(mv(*transition.newHandler));
+		}
+
+		return Ok(RequestOutcome{transition.response, transition.sendAfter, std::nullopt});
+	} catch (std::bad_alloc const&) {
+		// An operation may have been left half done: end this session, but not the server.
+		return makeError(GenericError::NOMEM, "request");
+	} catch (std::length_error const&) {  // A size that no container can have
+		return makeError(GenericError::NOMEM, "request");
+	}
+}
+
+
+apsio::Result<MemoryView>
+AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome) {
+	auto* const handler = std::get_if<SessionProtocolHandler>(&_protocolHandler);
+	if (!handler) {
+		return makeError(GenericError::PERM, "response");
+	}
+
+	auto writer = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};
+	auto visiter = StyxeRequestVisiter{slot.tag, writer, *handler, server(), _config, _client, *this};
+	return visiter.finish(reply, mv(outcome))
+			.then([this](SessionStateTransition const& transition) {
+				logHeader(transition.responseHeader, "←");
+				return transition.response;
 			});
 }
 
@@ -1979,6 +2510,10 @@ AsyncSessionBase::logError(Error const& ec) const {
 
 void
 AsyncSessionBase::logHeader(styxe::MessageHeader const& header, char const* dirGlyph) const {
+	if (!_config.logsMessages) {
+		return;
+	}
+
 	std::clog << dirGlyph
 			<< " [" << std::setw(5) << header.messageSize << "] "
 			<< std::visit(MessageTypeNamer{header.type}, _protocolHandler) << ' '

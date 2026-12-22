@@ -21,6 +21,8 @@
 #include "apsio/server.hpp"
 
 #include "authFile.hpp"
+#include "ioThreads.hpp"
+#include "lockTable.hpp"
 
 #include <styxe/styxe.hpp>
 #include <kasofs/kasofs.hpp>
@@ -33,12 +35,24 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 
+#include <algorithm>  // std::min, std::max
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <functional>
 #include <memory>  // std::unique_ptr
+#include <optional>
+#include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
+#include <vector>
 
 
 namespace apsio {
@@ -46,10 +60,12 @@ namespace apsio {
 void logConnection(asio::local::stream_protocol::socket const& channel);
 void logConnection(asio::ip::tcp::socket const& channel);
 
+/// What is known about the other end of a connection.
+Auth::Peer peerOf(asio::local::stream_protocol::socket& channel) noexcept;
+Auth::Peer peerOf(asio::ip::tcp::socket& channel) noexcept;
+
 
 namespace impl {
-
-
 
 /// 9P dialect negotiated for a session: the base protocol or one of its extensions.
 enum class Dialect : Solace::byte {
@@ -64,11 +80,12 @@ enum class Dialect : Solace::byte {
  * 9p Message handler until protocol version has been negotiated
  */
 struct UnversionedSessionHandler {
-	constexpr UnversionedSessionHandler(styxe::size_type payloadSize) noexcept
-		: maxPayloadSize{payloadSize}
+	explicit constexpr UnversionedSessionHandler(styxe::size_type messageSize) noexcept
+		: maxMessageSize{messageSize}
 	{}
 
-	styxe::size_type maxPayloadSize;
+	/// Largest message the server is configured for: like every size negotiated by 9P, it includes the header.
+	styxe::size_type maxMessageSize;
 };
 
 
@@ -99,16 +116,25 @@ struct UnauthenticatedSessionHandler : public UnversionedSessionHandler {
 	styxe::RequestParser const&		parser() const noexcept		{ return _parser; }
 	std::shared_ptr<Auth::Policy>	authPolicy() const noexcept	{ return _authPolicy; }
 
-	Auth::Strategy&			findAuthStrategy(Solace::StringView uname,
-											 Solace::Optional<Solace::uint32> uid,
-											 Solace::StringView resource);
-	Result<kasofs::User>	authenticate(styxe::Fid afid,
-										 Solace::StringView name,
-										 Solace::Optional<Solace::uint32> uid,
-										 Solace::StringView resource);
+	Auth::Strategy&
+	findAuthStrategy(Auth::Claim const& claim) const noexcept {
+		return _authPolicy->findAuthStrategyFor({claim.uname, claim.resource});
+	}
 
-	styxe::Qid beginAuth(styxe::Fid fid, AuthFile&& file);
-	Result<AuthFile&>		findAuthForFid(styxe::Fid fid);
+	void beginAuth(styxe::Fid fid, AuthFile&& file) { _fidToAuth.try_emplace(fid, Solace::mv(file)); }
+
+	/// Forget an exchange. False if the fid is not that of one.
+	bool endAuth(styxe::Fid fid) { return _fidToAuth.erase(fid) > 0; }
+
+	/// The exchange that the fid of a Tauth request stands for, or nullptr.
+	AuthFile*
+	findAuth(styxe::Fid fid) noexcept {
+		auto it = _fidToAuth.find(fid);
+		return it == _fidToAuth.end() ? nullptr : &it->second;
+	}
+
+	bool isAuthFid(styxe::Fid fid) const noexcept { return _fidToAuth.find(fid) != _fidToAuth.end(); }
+	size_t authFidCount() const noexcept { return _fidToAuth.size(); }
 
 protected:
 
@@ -132,16 +158,19 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	using size_type = styxe::size_type;
 
 	/**
-	 * What a fid names: a node and the directory it was reached from. The name is not kept: another session may
-	 * rename or remove the link, so the name is looked up in the directory when it is needed, @see linkName.
+	 * What a fid names: a node, the directory it was reached from and the link that was followed, as a directory may
+	 * have several links to a node. The name is not kept: another session may rename or remove the link, so the name
+	 * is looked up in the directory when it is needed, @see linkName.
 	 */
 	struct FidEntry {
 		kasofs::INode::Id	nodeId;
 		kasofs::INode::Id	parentId;
+		kasofs::LinkId		linkId;
 
-		constexpr FidEntry(kasofs::INode::Id id, kasofs::INode::Id pId) noexcept
+		constexpr FidEntry(kasofs::INode::Id id, kasofs::INode::Id pId, kasofs::LinkId link) noexcept
 			: nodeId{id}
 			, parentId{pId}
+			, linkId{link}
 		{}
 
 		/// The root of an attached tree is its own parent.
@@ -150,13 +179,17 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
 						   styxe::Fid fid, kasofs::INode::Id id,
-						   UnauthenticatedSessionHandler&& handler) noexcept
+						   LockTable& locks,
+						   UnauthenticatedSessionHandler&& handler)
 		: UnauthenticatedSessionHandler{Solace::mv(handler)}
 		, _vfs{vfs}
 		, _user{user}
 		, _treeId{id}
+		, _treeHold{vfs.hold(id)}
+		, _locks{locks}
+		, _lockSession{locks.newSession()}
 	{
-		hashFid(fid, FidEntry{id, id});
+		hashFid(fid, FidEntry{id, id, kasofs::NoLink});
 	}
 
 	kasofs::Vfs& vfs() noexcept		{ return _vfs; }
@@ -166,15 +199,43 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	kasofs::INode::Id treeId() const noexcept { return _treeId; }
 
 	bool
-	hashFid(styxe::Fid fid, FidEntry entry) noexcept {
-		return _fidToEntry.try_emplace(fid, entry).second;
+	hashFid(styxe::Fid fid, FidEntry entry) {
+		auto const isNew = _fidToEntry.try_emplace(fid, entry).second;
+		if (isNew) {
+			_holds.insert_or_assign(fid, std::make_pair(vfs().hold(entry.nodeId), vfs().hold(entry.parentId)));
+		}
+		return isNew;
 	}
 
+	/// Whether a fid names a file or an authentication exchange, so that it can not be given another meaning.
+	bool isInUse(styxe::Fid fid) const noexcept { return entryByFid(fid).isSome() || isAuthFid(fid); }
+
+	size_t fidCount() const noexcept { return _fidToEntry.size(); }
+
+	LockTable& locks() noexcept { return _locks; }
+	LockTable::SessionId lockSession() const noexcept { return _lockSession; }
+
+	/// Make a fid mean nothing: its file is closed and the locks taken through it are released.
 	void
-	removeEntryByFid(styxe::Fid fid) {
-		_fidToEntry.erase(fid);
+	forget(styxe::Fid fid) {
+		locks().releaseFid(_lockSession, fid);
+		_openedNodes.erase(fid);
 		_removeOnClunk.erase(fid);
+		_fidToEntry.erase(fid);
+		_holds.erase(fid);
 	}
+
+	/**
+	 * Clunk a fid: forget it, and remove its file if it was opened with ORCLOSE. The fid is clunked even if the file
+	 * can no longer be removed. Every way for a fid to go comes here: a clunk, a new session and a disconnect.
+	 * @return False if the fid is not in use.
+	 */
+	bool
+	clunk(styxe::Fid fid);
+
+	/// Clunk every fid that names a file.
+	void
+	clunkAll();
 
 	/// Remove the file a fid names when the fid is clunked: the fid was opened with ORCLOSE.
 	void
@@ -216,18 +277,20 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		return { &(it->second) };
 	}
 
-	void removeOpened(styxe::Fid fid) {
-		_openedNodes.erase(fid);
-	}
-
 private:
 
 	std::reference_wrapper<kasofs::Vfs>		_vfs;
 	kasofs::User							_user;
 	kasofs::INode::Id						_treeId;
+	kasofs::Vfs::Hold						_treeHold;
+
+	std::reference_wrapper<LockTable>		_locks;
+	LockTable::SessionId					_lockSession;
 
 	// Cache
 	std::unordered_map<styxe::Fid, FidEntry>		_fidToEntry;
+	/// Nodes of a mounted tree, such as files on a disk, are only known to the VFS while something holds them
+	std::unordered_map<styxe::Fid, std::pair<kasofs::Vfs::Hold, kasofs::Vfs::Hold>>	_holds;
 	std::unordered_map<styxe::Fid, kasofs::File>	_openedNodes;
 	std::unordered_set<styxe::Fid>					_removeOnClunk;
 };
@@ -237,12 +300,66 @@ static_assert(std::is_move_assignable_v<SessionProtocolHandler>, "SessionProtoco
 static_assert(std::is_move_constructible_v<SessionProtocolHandler>);
 
 
+/// What is known about a client apart from its session: a client can not get rid of it by starting a new one.
+struct ClientRecord {
+	Auth::Peer		peer{};
+	Solace::uint32	authFailures{0};
+};
+
+
 /// Session handler state
 using SessionHandler = std::variant<UnversionedSessionHandler, UnauthenticatedSessionHandler, SessionProtocolHandler>;
 
 // SessionHandler type requirements
 static_assert(std::is_move_assignable_v<SessionHandler>, "SessionHandler should be movable");
 static_assert(std::is_move_constructible_v<SessionHandler>);
+
+
+/// Work of a request on the content of a file, which can take long. The rest of the request is done before.
+struct FileWork {
+	/// How the result is sent.
+	enum class Reply { Read, Write, FSync };
+
+	using Outcome = Result<Solace::uint64>;
+
+	Reply						reply{Reply::Read};
+	std::function<Outcome()>	run;  //!< Runs on another thread: refers to nothing but the content and the buffers
+};
+
+
+/// What to do about a request that was handled: one of these.
+struct RequestOutcome {
+	Solace::MemoryView			response{};  //!< Response to send: a view into the writer's buffer
+	std::optional<styxe::Tag>	sendAfter{};  //!< Request, still worked on, that has to be answered before this one
+	std::optional<FileWork>		work{};  //!< Work to be done before there is a response
+};
+
+
+/// A request that is worked on, with its response. The buffers are kept for further requests.
+struct RequestSlot {
+	enum class State {
+		Free,
+		Receiving,
+		Working,  //!< On another thread
+		Waiting,  //!< For the answer to another request
+		Sending
+	};
+
+	RequestSlot(Solace::MemoryResource&& inBuffer, Solace::MemoryResource&& outBuffer) noexcept
+		: requestBuffer{Solace::mv(inBuffer)}
+		, responseBuffer{Solace::mv(outBuffer)}
+	{}
+
+	bool isPending() const noexcept { return state == State::Working || state == State::Waiting; }
+
+	Solace::MemoryResource	requestBuffer;
+	Solace::MemoryResource	responseBuffer;
+	State					state{State::Free};
+	styxe::Tag				tag{styxe::kNoTag};
+	styxe::Tag				waitsFor{styxe::kNoTag};
+	Solace::MemoryView		response{};
+	std::atomic<bool>		isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
+};
 
 
 /**
@@ -258,13 +375,12 @@ struct AsyncSessionBase :
 					 Observer& observer,
 					 Server::BaseConfig config,
 					 Solace::MemoryResource&& inBuffer,
-					 Solace::MemoryResource&& outBuffer) noexcept
+					 Solace::MemoryResource&& outBuffer)
 		: Session{server, Solace::mv(authPolicy), observer}
 		, _config{config}
-		, _protocolHandler{UnversionedSessionHandler(config.maxMessageSize - styxe::headerSize())}
-		, _requestBuffer{Solace::mv(inBuffer)}
-		, _responseBuffer{Solace::mv(outBuffer)}
+		, _protocolHandler{UnversionedSessionHandler{config.maxMessageSize}}
 	{
+		_slots.emplace_back(std::make_unique<RequestSlot>(Solace::mv(inBuffer), Solace::mv(outBuffer)));
 	}
 
 	Result<void> terminate() override = 0;
@@ -276,30 +392,61 @@ struct AsyncSessionBase :
 
 	virtual void start();
 
+	/// Whether a request is worked on that was not answered yet.
+	bool
+	isPending(styxe::Tag tag) const noexcept;
+
 protected:
 
 	Result<styxe::MessageHeader>
 	parseMessageHeader(Solace::ByteReader& reader) const;
 
-	Result<void>
-	handleRequest(styxe::MessageHeader header, Solace::ByteReader& payloadReader, Solace::ByteWriter& responseWriter);
+	/**
+	 * Handle a request that was received, except for work on the content of a file.
+	 * @return What to do next, or an error if the request can not be answered and the connection is to be closed.
+	 */
+	Result<RequestOutcome>
+	handleRequest(RequestSlot& slot, styxe::MessageHeader header, Solace::MemoryView payload);
 
+	/// Write the response of a request whose work is done. It is an error if there can not be one.
+	Result<Solace::MemoryView>
+	finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome);
+
+	/// A slot for the next request, or nullptr if one of those in use has to become free first.
+	Result<RequestSlot*>
+	findSlot();
+
+	/// Allocate buffers for the largest message that may be received or sent now, unless they are large enough.
+	Result<void>
+	fitBuffers(RequestSlot& slot);
+
+	/// Size of the largest message that may be received or sent now: what was negotiated, if anything was.
+	styxe::size_type
+	maxMessageSize() const noexcept;
+
+	bool
+	isAttached() const noexcept { return std::holds_alternative<SessionProtocolHandler>(_protocolHandler); }
+
+	/// Enter a new state. The fids of the state that is left are clunked.
 	void
-	switchState(SessionHandler&& newHandler) noexcept {
-		_protocolHandler = Solace::mv(newHandler);
-	}
+	switchState(SessionHandler&& newHandler);
+
+	/// Clunk all fids and drop everything that refers to the VFS or the server, as the session has ended.
+	void
+	resetState() { switchState(UnversionedSessionHandler{_config.maxMessageSize}); }
 
 protected:
 
 	/// Configuration of the listener that accepted this session
 	Server::BaseConfig		_config;
 
+	ClientRecord			_client{};
+
 	/// State of the session:
 	SessionHandler			_protocolHandler;
 
-	// IO Buffers
-	Solace::MemoryResource  _requestBuffer;
-	Solace::MemoryResource  _responseBuffer;
+	/// Requests that are worked on, and free slots. Work refers to a slot, so it does not move.
+	std::vector<std::unique_ptr<RequestSlot>>	_slots;
 
 	/// Storage buffer to read inbound fixed-size message header
 	Solace::byte			_headerStorage[styxe::headerSize()];
@@ -307,12 +454,19 @@ protected:
 
 
 
+/// Whether a connection has to be set up by asyncAccept before it can be used.
+template <typename Socket, typename = void>
+struct HasHandshake : std::false_type {};
+
+template <typename Socket>
+struct HasHandshake<Socket, std::void_t<decltype(&Socket::identifyPeer)>> : std::true_type {};
+
+
 template<typename ProtocolType>
 class AsyncSession final :
 		public AsyncSessionBase
 {
 public:
-	using Endpoint = typename ProtocolType::endpoint;
 	using Socket = typename ProtocolType::socket;
 
 	AsyncSession(AsyncSession const&) = delete;
@@ -323,17 +477,36 @@ public:
 				std::shared_ptr<Auth::Policy> authPolicy,
 				Observer& observer,
 				Server::BaseConfig config,
+				std::shared_ptr<void> connectionToken,
 				Solace::MemoryResource&& in,
 				Solace::MemoryResource&& out)
 		: AsyncSessionBase{server, Solace::mv(authPolicy), observer, config, Solace::mv(in), Solace::mv(out)}
 		, _channel{Solace::mv(channel)}
-		, _remoteEndpoint{_channel.remote_endpoint()}
+		, _receiveDeadline{server.iocontext()}
+		, _sendDeadline{server.iocontext()}
+		, _connectionToken{Solace::mv(connectionToken)}
 	{
+		_client.peer = peerOf(_channel);
 	}
 
 
+	/**
+	 * End the session. Operations in progress are cancelled: their handlers still run, or are destroyed, later on,
+	 * but no longer use the server, its VFS or the observer, which may be gone by then.
+	 */
 	Result<void> terminate() override {
-		notifyObserver();
+		if (_isTerminated) {
+			return Solace::Ok();
+		}
+		_isTerminated = true;
+
+		expectWithin(_receiveDeadline, NoDeadline);
+		expectWithin(_sendDeadline, NoDeadline);
+		abandonWork();
+		_workGuard.reset();
+		resetState();
+		_connectionToken.reset();
+		observer().onSessionTerminated(shared_from_this());
 
 		asio::error_code ec;
 		_channel.close(ec);
@@ -345,16 +518,55 @@ public:
 	}
 
 	void start() override {
-		doRead();
+		if constexpr (HasHandshake<Socket>::value) {
+			doHandshake();
+		} else {
+			doRead();
+		}
+	}
+
+	/// End the session unless its client is accepted with new settings of the listener.
+	template <typename Credentials>
+	void
+	recheckPeer(Credentials const& credentials) {
+		if (!_isTerminated && !_channel.isAcceptedBy(credentials)) {
+			terminate(makeError(Solace::GenericError::ACCES, "certificate"));
+		}
 	}
 
 protected:
 
-	void notifyObserver() {
-		if (!_isTerminated) {
-			_isTerminated = true;
-			observer().onSessionTerminated(shared_from_this());
+	using Timeout = std::chrono::milliseconds;
+	static constexpr Timeout NoDeadline{0};
+
+	/// Ends the session if the peer does not do what is expected in time.
+	struct Deadline {
+		explicit Deadline(asio::io_context& iocontext)
+			: timer{iocontext}
+		{}
+
+		asio::steady_timer	timer;
+		Solace::uint64		id{0};
+	};
+
+	/// End the session unless this is called again, for the same deadline, within the given time.
+	void expectWithin(Deadline& deadline, Timeout timeout) {
+		deadline.id += 1;  // A wait that has expired already, but whose handler has yet to run, does not count
+		if (timeout == NoDeadline) {
+			deadline.timer.cancel();
+			return;
 		}
+
+		deadline.timer.expires_after(timeout);
+		deadline.timer.async_wait([weakSelf = weak_from_this(), this, &deadline, id = deadline.id]
+								  (asio::error_code const& ec) {
+			auto const self = weakSelf.lock();
+			if (!self || ec || _isTerminated || id != deadline.id) {
+				return;
+			}
+
+			terminate(makeError(Solace::SystemErrors::TIMEDOUT, "session"));
+		});
 	}
 
 	void terminate(Error const& ec) {
@@ -363,79 +575,317 @@ protected:
 	}
 
 	void terminate(asio::error_code const& ec) {
-		logError(ec);
+		if (!isUsualEnd(ec)) {
+			logError(ec);
+		}
 		terminate();
 	}
 
+	static bool
+	isUsualEnd(asio::error_code const& ec) noexcept {
+		if constexpr (HasHandshake<Socket>::value) {
+			if (Socket::isEndOfStream(ec)) {
+				return true;
+			}
+		}
+		return ec == asio::error::eof || ec == asio::error::operation_aborted;
+	}
+
+	/// Limit a time to what is left until the client must have attached, however busy it is until then.
+	Timeout
+	untilAttached(Timeout timeout) {
+		if (isAttached()) {
+			_attachBy.reset();
+			return timeout;
+		}
+		if (_config.authTimeout == NoDeadline) {
+			return timeout;
+		}
+
+		auto const now = std::chrono::steady_clock::now();
+		if (!_attachBy) {
+			_attachBy = now + _config.authTimeout;
+		}
+
+		auto const left = std::max(Timeout{1}, std::chrono::ceil<Timeout>(*_attachBy - now));
+		return timeout == NoDeadline ? left : std::min(timeout, left);
+	}
+
+	/// Agree on keys and verify the client. There is no 9P before that.
+	void doHandshake() {
+		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
+		_channel.asyncAccept([self = shared_from_this(), this](asio::error_code const& ec) {
+			if (_isTerminated) {
+				return;
+			}
+			if (ec) {
+				terminate(ec);
+				return;
+			}
+
+			_channel.identifyPeer();
+			_client.peer = peerOf(_channel);
+			doRead();
+		});
+	}
+
+	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
 	void doRead() {
+		if (_isTerminated || _receiving || _whenWorkIsDone) {
+			return;
+		}
+
+		auto maybeSlot = findSlot();
+		if (!maybeSlot) {
+			terminate(maybeSlot.getError());
+			return;
+		}
+		if (!*maybeSlot) {  // Called again when a response is sent
+			return;
+		}
+
+		_isAwaitingRequest = true;
+		limitIdleTime();
+		if (_attachBy && std::chrono::steady_clock::now() >= *_attachBy) {
+			// Do not rely on the timer: a client that keeps sending requests would restart it each time
+			terminate(makeError(Solace::SystemErrors::TIMEDOUT, "attach"));
+			return;
+		}
+
+		_receiving = *maybeSlot;
+		_receiving->state = RequestSlot::State::Receiving;
 		asio::async_read(_channel, asio_buffer(Solace::wrapMemory(_headerStorage)),  // read fixed-size message header
 				[self = shared_from_this(), this] (asio::error_code const& ec, std::size_t bytesRead) {
+					if (_isTerminated) {
+						return;
+					}
 					if (ec) {  // Error, don't schedule more comms. drop session.
 						terminate(ec);
 						return;
 					}
 
+					_isAwaitingRequest = false;
 					auto reader = Solace::ByteReader{Solace::wrapMemory(_headerStorage).slice(0, bytesRead)};
-					parseMessageHeader(reader)
-							.then([this](styxe::MessageHeader&& header) {
-								logHeader(header, "→");
-								readPayload(header);
-							}).orElse([this](Error const& e) {
-								terminate(e);
-							});
+					auto maybeHeader = parseMessageHeader(reader);
+					if (!maybeHeader) {
+						terminate(maybeHeader.getError());
+						return;
+					}
+
+					auto const header = *maybeHeader;
+					if (header.messageSize > maxMessageSize()) {  // Ill-formed: do not wait for the rest of it
+						terminate(makeError(Solace::SystemErrors::MSGSIZE, "request"));
+						return;
+					}
+
+					logHeader(header, "→");
+					readPayload(header);
 				});
 	}
 
+	/// Limit the time until the next request begins. A client that waits for a response is not idle.
+	void limitIdleTime() {
+		if (!_isAwaitingRequest) {
+			return;
+		}
+
+		auto const isIdle = (_workCount == 0 && _responses.empty());
+		expectWithin(_receiveDeadline, untilAttached(!isAttached() ? _config.requestTimeout
+														: isIdle ? _config.idleTimeout : NoDeadline));
+	}
+
 	void readPayload(styxe::MessageHeader header) {
-		asio::async_read(_channel, asio_buffer(_requestBuffer.view().slice(0, header.payloadSize())),
+		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
+		auto const payload = _receiving->requestBuffer.view().slice(0, header.payloadSize());
+		asio::async_read(_channel, asio_buffer(payload),
 			[self = shared_from_this(), this, header] (asio::error_code const& ec, std::size_t bytesRead) {
+				if (_isTerminated) {
+					return;
+				}
 				if (ec) {  // Error, don't schedule more comms. drop session.
 					terminate(ec);
 					return;
 				}
 
-				auto payloadReader  = Solace::ByteReader{_requestBuffer.view().slice(0, bytesRead)};
-				auto responseWriter = Solace::ByteWriter{_responseBuffer};
+				expectWithin(_receiveDeadline, NoDeadline);
+				auto& slot = *Solace::exchange(_receiving, nullptr);
+				if (header.type == static_cast<Solace::byte>(styxe::MessageType::TVersion) && _workCount > 0) {
+					// A new session begins: nothing of the old one may happen after that
+					abandonWork();
+					_whenWorkIsDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
+					return;
+				}
 
-				handleRequest(header, payloadReader, responseWriter)
-					.then([this, &responseWriter]() {
-						writeResponse(responseWriter);
-					}).orElse([this](auto const& er) {
-						terminate(er);
-					});
+				onRequest(slot, header, bytesRead);
 		});
 	}
 
+	void onRequest(RequestSlot& slot, styxe::MessageHeader header, size_t payloadSize) {
+		if (isPending(header.tag)) {  // Ill-formed: which one would a response be for?
+			terminate(makeError(Solace::GenericError::INVAL, "request: tag is in use"));
+			return;
+		}
 
-	void writeResponse(Solace::ByteWriter& responseData) {
-		asio::async_write(_channel, asio_buffer(responseData.viewWritten()),
+		slot.tag = header.tag;
+		auto maybeOutcome = handleRequest(slot, header, slot.requestBuffer.view().slice(0, payloadSize));
+		if (!maybeOutcome) {
+			terminate(maybeOutcome.getError());
+			return;
+		}
+
+		auto& outcome = *maybeOutcome;
+		slot.response = outcome.response;
+		if (outcome.work) {
+			startWork(slot, Solace::mv(*outcome.work));
+			doRead();
+		} else if (outcome.sendAfter) {
+			slot.waitsFor = *outcome.sendAfter;
+			slot.state = RequestSlot::State::Waiting;
+			doRead();
+		} else {
+			sendResponse(slot);  // The next request is read when it is sent
+		}
+	}
+
+	/// Have another thread do the work of a request. The session continues when it is done.
+	void startWork(RequestSlot& slot, FileWork&& work) {
+		slot.state = RequestSlot::State::Working;
+		slot.isAbandoned = false;
+		_workCount += 1;
+		if (!_workGuard) {
+			_workGuard.emplace(server().iocontext().get_executor());
+		}
+
+		auto job = [self = shared_from_this(), this, &slot, work = Solace::mv(work),
+					&iocontext = server().iocontext()]() mutable {
+			auto outcome = FileWork::Outcome{makeError(Solace::GenericError::IO, "file")};
+			if (!slot.isAbandoned) {
+				try {
+					outcome = work.run();
+				} catch (...) {
+					// The driver has failed in a way that it can not explain: that is an I/O error
+				}
+			}
+
+			work.run = nullptr;  // Closes the file before the client learns that the work is done
+			asio::post(iocontext, [self = Solace::mv(self), this, &slot, reply = work.reply,
+								   outcome = Solace::mv(outcome)]() mutable {
+				onWorkDone(slot, reply, Solace::mv(outcome));
+			});
+		};
+
+		try {
+			server().ioThreads().run(Solace::mv(job));
+		} catch (std::exception const&) {
+			terminate(makeError(Solace::GenericError::AGAIN, "no threads for files"));
+		}
+	}
+
+	/// Do not begin work that waits for a thread, nor answer the requests that are worked on.
+	void abandonWork() noexcept {
+		for (auto const& slot : _slots) {
+			if (slot->state == RequestSlot::State::Working) {
+				slot->isAbandoned = true;
+			} else if (slot->state == RequestSlot::State::Waiting) {
+				slot->state = RequestSlot::State::Free;
+			}
+		}
+	}
+
+	void onWorkDone(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome) {
+		if (_isTerminated) {
+			return;
+		}
+
+		_workCount -= 1;
+		if (_workCount == 0) {
+			_workGuard.reset();
+		}
+
+		if (slot.isAbandoned) {
+			slot.state = RequestSlot::State::Free;
+		} else {
+			auto maybeResponse = finishRequest(slot, reply, Solace::mv(outcome));
+			if (!maybeResponse) {
+				terminate(maybeResponse.getError());
+				return;
+			}
+
+			slot.response = *maybeResponse;
+			sendResponse(slot);
+		}
+
+		if (_workCount == 0 && _whenWorkIsDone && !_isTerminated) {
+			auto const next = Solace::exchange(_whenWorkIsDone, nullptr);
+			next();
+		}
+	}
+
+	/// Send a response after those that are to be sent already, and then the ones that wait for it.
+	void sendResponse(RequestSlot& slot) {
+		slot.state = RequestSlot::State::Sending;
+		_responses.push_back(&slot);
+		if (_responses.size() == 1) {
+			writeResponse();
+		}
+
+		for (auto const& other : _slots) {
+			if (other->state == RequestSlot::State::Waiting && other->waitsFor == slot.tag) {
+				sendResponse(*other);
+			}
+		}
+	}
+
+	/// Send the first of the responses, whole, then the next one.
+	void writeResponse() {
+		expectWithin(_sendDeadline, untilAttached(_config.requestTimeout));
+		asio::async_write(_channel, asio_buffer(_responses.front()->response),
 				[self = shared_from_this(), this](asio::error_code const& ec, std::size_t /*bytesWriten*/) {
+					if (_isTerminated) {
+						return;
+					}
 					if (ec) {  // Error, don't schedule more comms. drop session.
 						terminate(ec);
 						return;
 					}
 
-					// TODO(abbyssoul): Do we handle partial writes?
-					// responseData.advance(bytesWriten)
-					// while (responseData.hasRemaining()) {...}
+					expectWithin(_sendDeadline, NoDeadline);
+					_responses.front()->state = RequestSlot::State::Free;
+					_responses.pop_front();
+					if (!_responses.empty()) {
+						writeResponse();
+					}
+
+					limitIdleTime();
 					doRead();
 				});
 	}
 
 private:
 	Socket      _channel;
-	Endpoint    _remoteEndpoint;    // Remote peer endpoint. Save for logging as it may be not avaliable in some cases.
-	bool		_isTerminated{false};
+	Deadline				_receiveDeadline;
+	Deadline				_sendDeadline;
+	RequestSlot*			_receiving{nullptr};  //!< Request that is received now
+	bool					_isAwaitingRequest{false};  //!< Nothing of the next request has arrived
+	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
+	size_t					_workCount{0};  //!< Number of requests worked on by other threads
+	std::function<void()>	_whenWorkIsDone{};  //!< What the next request, if it has been received, waits for
+	/// Keeps the IO context running while there is work, as the session may have nothing else to wait for
+	std::optional<asio::executor_work_guard<asio::io_context::executor_type>>	_workGuard;
+	std::optional<std::chrono::steady_clock::time_point>	_attachBy;  //!< Set as long as the client is not attached
+	std::shared_ptr<void>	_connectionToken;  //!< Counts the session as a connection of its listener
+	bool					_isTerminated{false};
 };
 
 
 template<typename Protocol>
-std::shared_ptr<AsyncSessionBase>
+std::shared_ptr<AsyncSession<Protocol>>
 makeSession(typename Protocol::socket&& channel,
 			Server& server,
 			std::shared_ptr<Auth::Policy> authPolicy,
 			Observer& observer,
 			Server::BaseConfig config,
+			std::shared_ptr<void> connectionToken,
 			Solace::MemoryResource&& inBuf,
 			Solace::MemoryResource&& outBuf) {
 	return std::make_shared<AsyncSession<Protocol>>(Solace::mv(channel),
@@ -443,6 +893,7 @@ makeSession(typename Protocol::socket&& channel,
 												   authPolicy,
 												   observer,
 												   config,
+												   Solace::mv(connectionToken),
 												   Solace::mv(inBuf),
 												   Solace::mv(outBuf));
 }
@@ -452,19 +903,22 @@ makeSession(typename Protocol::socket&& channel,
 
 
 template<typename Protocol>
-Result<std::shared_ptr<impl::AsyncSessionBase>>
+Result<std::shared_ptr<impl::AsyncSession<Protocol>>>
 spawnSession(typename Protocol::socket&& channel,
 			 Server& server,
 			 std::shared_ptr<Auth::Policy> authPolicy,
 			 Observer& observer,
-			 Server::BaseConfig config)
+			 Server::BaseConfig config,
+			 std::shared_ptr<void> connectionToken)
 {
 	logConnection(channel);
 
 	auto& memoryManager = server.memoryManager();
 	// TODO(abbyssoul): Review memory allocation strategy used
-	auto inBuf  = memoryManager.allocate(config.maxMessageSize);
-	auto outBuf = memoryManager.allocate(config.maxMessageSize);
+	// Larger buffers are allocated when a client has negotiated their size, @see AsyncSessionBase::fitBuffers
+	auto const bufferSize = std::min(config.maxMessageSize, Server::BaseConfig::InitialMessageSize);
+	auto inBuf  = memoryManager.allocate(bufferSize);
+	auto outBuf = memoryManager.allocate(bufferSize);
 	if (!inBuf)
 		return inBuf.moveError();
 	if (!outBuf)
@@ -476,6 +930,7 @@ spawnSession(typename Protocol::socket&& channel,
 									   authPolicy,
 									   observer,
 									   config,
+									   Solace::mv(connectionToken),
 									   inBuf.moveResult(),
 									   outBuf.moveResult());
 }

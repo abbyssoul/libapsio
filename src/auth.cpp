@@ -25,8 +25,10 @@ using namespace apsio;
 
 
 const StringLiteral kWildcardMatch{"*"};
-static Auth::Strategy kDenyAll;
+static Auth::DenyAll denyAll;
 
+
+Auth::Exchange::~Exchange() = default;
 
 Auth::Strategy::~Strategy() = default;
 
@@ -36,11 +38,16 @@ namespace  {
 Optional<kasofs::User>
 lookup(StringView uname) {
 	char uNameBuffer[256];
-	char pwdBuffer[256];
+	char pwdBuffer[4096];
 
-	auto unameSize = std::min<StringView::size_type>(sizeof(uNameBuffer) - 1, uname.size());
-	strncpy(uNameBuffer, uname.data(), unameSize);
-	uNameBuffer[unameSize] = 0;
+	// A name must be looked up as it is given: one that is cut short could be the name of another user.
+	auto const nameSize = uname.size();
+	if (nameSize == 0 || nameSize >= sizeof(uNameBuffer) || memchr(uname.data(), 0, nameSize)) {
+		return none;
+	}
+
+	memcpy(uNameBuffer, uname.data(), nameSize);
+	uNameBuffer[nameSize] = 0;
 
 	passwd pass;
 	passwd* result;
@@ -52,6 +59,28 @@ lookup(StringView uname) {
 
 	return kasofs::User{result->pw_uid, result->pw_gid};
 }
+
+/**
+ * The account a client names. If it gives a uid too, that must be the account's. A uid alone is not enough: the rules
+ * of a policy are for names, so one that denies a user would not apply.
+ */
+Optional<kasofs::User>
+lookup(Auth::Claim const& claim) {
+	auto const maybeUser = lookup(claim.uname);
+	if (maybeUser && claim.uid && *claim.uid != (*maybeUser).uid) {
+		return none;
+	}
+
+	return maybeUser;
+}
+
+
+/// An exchange that nobody can complete.
+struct Refusal final : public Auth::Exchange {
+	apsio::Result<size_type> write(MemoryView) override { return makeError(GenericError::ACCES, "auth"); }
+	apsio::Result<size_type> read(MutableMemoryView) override { return makeError(GenericError::ACCES, "auth"); }
+	Optional<kasofs::User> user() const noexcept override { return none; }
+};
 
 }  // namespace
 
@@ -66,13 +95,61 @@ Auth::Match::matches(Match other) const noexcept {
 
 
 apsio::Result<kasofs::User>
-Auth::Strategy::authenticate(StringView uname, Optional<uint32> uid, StringView, MemoryView) {
-	auto maybeUser = lookup(uname);
-	if (!maybeUser) {
-		return makeError(GenericError::PERM, "auth");
+Auth::Strategy::authenticate(Claim const&) {
+	return makeError(GenericError::ACCES, "auth");
+}
+
+
+apsio::Result<std::unique_ptr<Auth::Exchange>>
+Auth::Strategy::begin(Claim const&) {
+	return makeError(SystemErrors::OPNOTSUPP, "auth: no exchange");
+}
+
+
+apsio::Result<std::unique_ptr<Auth::Exchange>>
+Auth::DenyAll::begin(Claim const&) {
+	return apsio::Result<std::unique_ptr<Exchange>>{types::okTag, std::make_unique<Refusal>()};
+}
+
+
+apsio::Result<kasofs::User>
+Auth::PeerCredentials::authenticate(Claim const& claim) {
+	auto const maybeAccount = lookup(claim);
+	auto const& maybePeer = claim.peer.user;
+	if (!maybeAccount || !maybePeer) {
+		return makeError(GenericError::ACCES, "auth");
 	}
 
-	// TODO(abbyssoul): Establish auth FID for aname
+	auto const& peer = *maybePeer;
+	auto const isTrustedRoot = peer.uid == 0 && _root == Root::Anyone;
+	if (peer.uid != (*maybeAccount).uid && !isTrustedRoot) {
+		return makeError(GenericError::ACCES, "auth");
+	}
+
+	return Ok(*maybeAccount);
+}
+
+
+apsio::Result<kasofs::User>
+Auth::CertificateUsers::authenticate(Claim const& claim) {
+	auto const maybeAccount = lookup(claim);
+	if (!maybeAccount || claim.peer.certificateUser.empty() || !(claim.peer.certificateUser == claim.uname)) {
+		return makeError(GenericError::ACCES, "auth");
+	}
+	if ((*maybeAccount).uid == 0 && _root != Root::Allowed) {
+		return makeError(GenericError::ACCES, "auth");
+	}
+
+	return Ok(*maybeAccount);
+}
+
+
+apsio::Result<kasofs::User>
+Auth::TrustedLocalUsers::authenticate(Claim const& claim) {
+	auto maybeUser = lookup(claim);
+	if (!maybeUser) {
+		return makeError(GenericError::ACCES, "auth");
+	}
 
 	return Ok(*maybeUser);
 }
@@ -84,8 +161,8 @@ Auth::Policy::findAuthStrategyFor(Match userReq) const noexcept {
 		return acl.match.matches(userReq);
 	});
 
-	if (it == std::end(_authPolicies)) {
-		return kDenyAll;
+	if (it == std::end(_authPolicies) || !it->strategy) {
+		return denyAll;
 	}
 
 	return *(it->strategy.get());

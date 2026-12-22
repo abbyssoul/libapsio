@@ -25,6 +25,39 @@ using namespace apsio;
 
 
 
+SimpleServer::~SimpleServer() {
+	terminate();
+}
+
+
+void
+SimpleServer::terminate() {
+	for (auto const& weakListener : _listeners) {
+		if (auto const listener = weakListener.lock()) {
+			listener->terminate();
+		}
+	}
+	_listeners.clear();
+
+	auto const sessions = mv(_sessions);  // Terminated sessions are removed from the list
+	_sessions.clear();
+	for (auto const& session : sessions) {
+		session->terminate();
+	}
+}
+
+
+apsio::Result<std::shared_ptr<Server::ConnectionListener>>
+SimpleServer::listen(DialString endpoint, Config&& config) {
+	auto maybeListener = Server::listen(endpoint, mv(config), *this);
+	if (maybeListener) {
+		_listeners.emplace_back(*maybeListener);
+	}
+
+	return maybeListener;
+}
+
+
 void
 SimpleServer::onError(DialString endpoint, Error error) {
 	std::cerr << "Error Server::listen('" << endpoint << "'): " << error << std::endl;

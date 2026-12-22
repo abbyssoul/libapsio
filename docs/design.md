@@ -1,13 +1,202 @@
 # Server design
 
-This library provides IO components to build asynchronious 9p servers.
-That is Server class provides all that is required to listen for connection on a variety of protocols,
-accept a connection, establish a session, authenticate session using configured strategy and serve requiests over 9p2000 protocol.
+libapsio connects three parts: libstyxe parses and writes 9P messages, libkasofs holds the file tree, and Asio does the
+I/O. This document follows a connection from the configuration of the server to its end.
 
-- Server configuration
-- Listening for a connection
-- Starting a session
-- Authentication
-- Processiong request
-- Terminating a session
-- Resource management
+## Execution model
+
+A `Server` runs on one `asio::io_context`, which must be run by **one thread**. The server, its VFS, listeners,
+sessions and observer share state without locks, so use them only from that thread. Drivers and account lookups run
+on it too, except for the content of files: a slow one delays every session.
+
+A session reads a request, handles it, sends the response and reads the next one. If a read, write or `fsync` has to wait
+for a disk, one of the server's I/O threads does that, and the session reads the next request at once:
+
+- **What is handed over:** only `kasofs::SharedContent`, which does not refer to the VFS, and a buffer that nothing else
+  uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
+  has in memory already, as handing it over would take longer than to read it.
+- **Order:** responses are sent as they become ready. A client that needs an order waits for a response first.
+- **`flush`** cancels nothing: it is answered after the request it names, as 9P allows.
+- **`version`** ends the session. Work that has not begun is dropped, the rest is waited for, and nothing but the
+  `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun.
+- **A tag that is in use** makes a request ill-formed.
+- **Limits:** a session works on `maxRequests` at once. The server has 16 I/O threads for all sessions unless its
+  constructor is given another number. They start when they are first needed. With 0, it does everything on one thread.
+
+Everything else that touches a disk still runs on the server's thread: lookups, listings, `open`, `create`, `rename`,
+attributes and truncation. These are short unless the disk is very slow or not reachable.
+
+## Configuration
+
+`Server::Config` is given to `listen`, so each listener of a server has its own.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `authPolicy` | denies everyone | Who can attach, see [Authentication](#authentication) |
+| `newFileKind` | none | Driver and node type of the files clients create. Without it they can create only directories |
+| `maxConnections` | 32 | A connection over the limit is closed at once |
+| `backlog` | 32 | Connections the OS keeps waiting to be accepted |
+| `tls` | none | Certificates of a `tls:` endpoint and of its users, see [TLS](#tls). Only such an endpoint has it |
+| `maxMessageSize` | 1 MiB | Largest message, header included. From `MinMessageSize` (256) to `MaxMessageSize` (16 MiB) |
+| `maxRequests` | 8 | Requests of a session that are worked on at once |
+| `maxFids`, `maxLocks` | 4096, 256 | Per session. See [Files on a disk](#files-on-a-disk) for clients that cache |
+| `maxExchanges` | 8 | Authentication exchanges per session, until they are clunked |
+| `maxExchangeSize` | 16 KiB | Data of one exchange, both directions together |
+| `maxAuthFailures` | 3 | Failed attempts per connection. When it tries again after that, it is closed |
+| `authTimeout` | 60 s | Time to attach, however busy the client is until then, and to complete an exchange |
+| `requestTimeout` | 30 s | Time to send each request until attached, to finish one it began, and to take a response |
+| `idleTimeout` | none | Time an attached session may go without a request |
+| `logsMessages` | off | Write the type, size and tag of each message to `std::clog`, for debugging |
+
+## Listening
+
+`Server::listen` validates the endpoint, binds it and starts to accept connections. A TCP port is a decimal number up
+to 65535, and 0 lets the OS choose. The path of a Unix socket must not exist. The listener removes the socket when it
+ends, after checking that the path still names the socket it made.
+
+An error to accept, such as running out of file descriptors, is reported to `Observer::onError`. The listener tries
+again after a delay that grows from 10 ms to 1 s. It stops only when it is terminated.
+
+TCP connections have `TCP_NODELAY` set. A response is written at once, so delaying it can not save a packet. It only
+makes the client wait.
+
+## TLS
+
+A `tls:` endpoint speaks TLS 1.3 and requires a certificate of the client. The handshake is part of the session: it
+counts towards `maxConnections`, has `requestTimeout` and `authTimeout`, and happens after
+`Observer::onSessionAccepted`. No 9P is read before it succeeds. A client is accepted in one of two ways:
+
+- **Its key is listed** in `TlsConfig::pinnedKeysFile`, with the name of its user. Nothing else in the certificate
+  matters.
+- **An authority in `userAuthoritiesFile` issued its certificate** for the use by clients, it is valid now, and it is
+  not revoked. Its subject alternative names have exactly one email address, `<user>@<userDomain>`. A second address,
+  even in another domain, is refused as ambiguous.
+
+The strategy `CertificateUsers` then compares that user with the name in the `attach`.
+
+`ConnectionListener::reloadCredentials` reads all files again and applies them to new connections. It also verifies the certificates of open
+sessions again, and ends those that would now be refused or belong to another user. If a file can not be used, nothing
+changes. Expired certificates do not end a session by themselves.
+
+There are no session tickets and no resumption: each connection verifies the certificate. It also lets the kernel's 9P
+client take over a connection after the handshake, as it understands no TLS message but data.
+
+## Session states
+
+```
+              version              attach
+Unversioned ----------> Versioned ----------> Attached
+     ^                      |                     |
+     +---- version refused -+------- version -----+
+```
+
+- **Unversioned:** only `version` is accepted, in a message of at most 8 KiB. The size agreed on is the smaller of the
+  client's and the server's, and bounds every message in both directions, header included. A refused proposal is
+  answered "unknown".
+- **Versioned:** `auth` and `attach` are accepted, in the dialect that was negotiated, and `read`, `write` and `clunk`
+  of the `afid` that an `auth` made.
+- **Attached:** the session has one user, one tree and its fids. A `version` ends all of that and negotiates anew.
+  Another `attach` replaces the user and the tree, and clunks every fid but those of `auth`.
+
+A request that the state or the dialect does not allow is ill-formed. The connection is closed without a response. This
+is deliberate: do not replace it with an error message.
+
+A fid names a node together with the directory and the *link* it was reached by. A directory can hold several links to
+one node, and another session can rename them, so the name itself is looked up when it is needed. An open fid keeps its
+file usable after the last link is removed.
+
+## Authentication
+
+`Auth::Policy` finds the first rule that matches the user name and the `aname`, both compared as the client wrote them.
+The rule's `Strategy` turns the name into a `kasofs::User`, whose permissions the VFS then checks. Without a matching
+rule, `DenyAll` refuses. Each decision is logged.
+
+A client can be identified in two ways, and a strategy implements at least one:
+
+- **Without messages.** An `attach` with `NOFID` for its `afid` calls `Strategy::authenticate` with a `Claim`: the
+  names the client gave, and what is known about its connection.
+- **With an exchange.** An `auth` calls `Strategy::begin`, which makes an `Exchange`. It gets what the client writes to
+  the `afid` and produces what the client reads, until it can name the user. An `attach` with that `afid` succeeds only
+  then, and only for the same user name, uid and `aname`. The `afid` stays valid for further attaches until it is
+  clunked. A strategy without an exchange answers `auth` with an error, and the client is to attach with `NOFID`.
+
+An error, too much data or a timeout ends an exchange for good. The client is always told the same, the cause is only
+logged. Failures are counted per connection, and a new `version` does not start the count over. A client can connect
+again, so this slows guessing down but does not stop it.
+
+| Strategy | Accepts |
+| --- | --- |
+| `DenyAll` | Nobody |
+| `PeerCredentials` | A client on this host, as the user its process runs as |
+| `CertificateUsers` | A client of a `tls:` endpoint, as the user of its certificate. Root only if `Root::Allowed` |
+| `TrustedLocalUsers` | Any name that has an account on this host, without a proof |
+
+`PeerCredentials` relies on what the kernel reports for a Unix socket: the user that the process ran as when it
+connected. Some consequences:
+
+- The client must give its user name. Rules match names, so a uid alone is refused.
+- A client in another user namespace, such as a container, may be reported as the overflow user, usually `nobody`.
+- The Linux kernel's 9P client connects as the user who runs `mount`, which is root. Accepting it for other users takes
+  `Root::Anyone`, which trusts every process that runs as root to name any account.
+- A session has one user, so a mount that attaches once per user (`access=user`) does not work: each attach would
+  replace the one before.
+
+`CertificateUsers` needs an account of that name on the host, for its ids and groups. The last point applies to it too.
+
+## Files on a disk
+
+A `kasofs::HostFS`, or any driver that keeps a tree, is mounted in the VFS. What it does and refuses is described in
+[libkasofs](https://github.com/abbyssoul/libkasofs/blob/master/docs/desing.md#mounted-trees). For the server it means:
+
+- **Users.** A `HostFS` lets in the user that the server runs as, and nobody else. Others can attach if the policy says
+  so, but every request for these files fails.
+- **Qids** have the inode number, so a file keeps its qid when the server restarts, and all its names share it. The top
+  bits are a mark and the driver's id, which leaves 56 bits. File systems with larger inode numbers could give two files
+  one qid.
+- **Fids** hold their node and its directory, so the VFS does not forget them.
+- **Descriptors.** Each file that a fid names takes one descriptor of the process, and an open one a second. Raise the
+  limit of open files (`RLIMIT_NOFILE`, usually 1024) to match `maxFids`, as the example does. When it is reached,
+  requests fail with `EMFILE`.
+- **New files** get the permissions the client asks for, less the server's umask. 9P2000 and 9P2000.u also limit them by
+  the permissions of the directory. 9P2000.L does not, as Linux applies the umask of the client.
+
+### Caching by the Linux client
+
+With `cache=none`, the client asks for each part of a path again, and every request takes a round trip. Unpacking an
+archive took 65 requests per file. With `cache=loose` the same kinds of work took from half to a seventh of the time, but the client
+does not notice what others change on the server: use it only for files that nobody else changes. It also keeps a fid,
+and so a descriptor of the server, for every file it has seen. Set `maxFids` higher than that number: past it, the client
+can not reach any other file.
+
+## Processing a request
+
+A request has exactly one response. Handlers write into a buffer limited to the negotiated size, and only a complete
+frame is sent. If a handler fails after it began to write, the partial response is discarded and replaced by an error in
+the format of the dialect.
+
+A handler either completes the response, enters a new session state, or fails in a way that has no response. The last
+closes the connection. So does running out of memory while a request is handled, which ends that session only.
+
+## Terminating a session
+
+A session ends when the client disconnects, sends an ill-formed request or exceeds a deadline, or when `terminate` is
+called. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
+with `ORCLOSE`. Then `Observer::onSessionTerminated` is called and the socket is closed.
+
+Handlers of cancelled operations still run later. They see that the session has ended and touch nothing else.
+
+## Resource management
+
+- **Order of destruction.** Listeners and sessions refer to the server, the VFS and the observer. Terminate them before
+  any of those is destroyed: `SimpleServer::terminate` does it, and so does its destructor. Declare the VFS first. The
+  destructor of the server also waits for reads and writes that have begun.
+- **Message buffers** come from the server's `MemoryManager`, two for each request that a session works on at once. They
+  have up to 8 KiB until the client negotiates more, so that a client has to get past the handshake to make the server use
+  more. A session keeps its buffers until it ends. With the defaults that is 2 MiB, and up to 16 MiB for one that had 8
+  requests at once. If there is no memory for one more request, the session waits for one in progress. If there is none
+  even for the first, it ends. The default manager of `SimpleServer` allows 16 MiB together: give it a larger one to
+  serve more than a few clients. The manager must outlive the `io_context`, as a cancelled operation keeps its buffers
+  until its handler is run or destroyed.
+- **Standard containers** hold fids, open files and locks. They allocate as a client uses more of them, up to the
+  configured limits. The size of the served files is limited by their driver, and the number of files and directories
+  by the `maxNodes` of the VFS. The number of names is not limited: 9P2000.L clients can make many links to one file.

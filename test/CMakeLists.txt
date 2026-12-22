@@ -3,9 +3,15 @@ set(TEST_SOURCE_FILES
         ci/teamcity_gtest.cpp
         main_gtest.cpp
         test_auth.cpp
+        test_lockTable.cpp
+        test_regularFs.cpp
         test_server.cpp
         test_session.cpp
     )
+
+if (APSIO_WITH_TLS)
+  list(APPEND TEST_SOURCE_FILES test_tls.cpp)
+endif()
 
 find_package(GTest REQUIRED)
 
@@ -13,11 +19,14 @@ add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})
 
 # Tests exercise private implementation headers.
 target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+# The filesystem driver of the mock-9p example is tested too.
+target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/examples)
 
 target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}
     GTest::gtest
     $<$<PLATFORM_ID:Linux>:rt>
+    $<$<BOOL:${APSIO_WITH_TLS}>:OpenSSL::SSL>
     )
 
 # Windows has no RPATH: put the library DLL next to the test so the loader finds it.

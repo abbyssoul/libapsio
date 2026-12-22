@@ -21,27 +21,45 @@
 #include <apsio/simpleServer.hpp>    // Class being tested.
 
 #include "asio_utils.hpp"
+#include "asyncServerSession.hpp"
+#include "authFile.hpp"
+#include "tempDirectory.hpp"
 
+#if defined(__linux__)
+#include <kasofs/extras/hostDriver.hpp>
+#endif
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <styxe/styxe.hpp>
 
+#include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>  // std::min
 #include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
-#include <cstdio>  // std::remove
-#include <filesystem>  // temp_directory_path
+#include <memory>
+#include <mutex>
+#include <new>  // std::bad_alloc
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <grp.h>  // getgrgid
 #include <pwd.h>  // getpwuid
-#include <unistd.h>  // getpid
+#include <sys/resource.h>  // setrlimit
+#include <sys/stat.h>  // chmod
+#include <unistd.h>  // dup
 
 
 using namespace Solace;
@@ -49,6 +67,18 @@ using namespace apsio;
 
 
 namespace /*anonymous*/ {
+
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool IsSanitized = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool IsSanitized = true;
+#else
+constexpr bool IsSanitized = false;
+#endif
+#else
+constexpr bool IsSanitized = false;
+#endif
 
 constexpr styxe::Fid RootFid = 1;
 constexpr uint32 DirBit = static_cast<uint32>(styxe::DirMode::DIR);
@@ -61,18 +91,69 @@ kasofs::User const Stranger{3999999, 3999998};  // Ids that no host account is e
 
 /// Users known to the test server, authenticated without an exchange of messages.
 struct TestUsers final : public Auth::Strategy {
-	TestUsers() noexcept {
-		isRequired = false;
-	}
-
 	apsio::Result<kasofs::User>
-	authenticate(StringView uname, Optional<uint32>, StringView, MemoryView) override {
-		if (uname.equals("owner")) return Ok(Owner);
-		if (uname.equals("other")) return Ok(Other);
-		if (uname.equals("stranger")) return Ok(Stranger);
+	authenticate(Auth::Claim const& claim) override {
+		if (claim.uname.equals("owner")) return Ok(Owner);
+		if (claim.uname.equals("other")) return Ok(Other);
+		if (claim.uname.equals("stranger")) return Ok(Stranger);
 
 		return makeError(GenericError::PERM, "auth");
 	}
+};
+
+
+/**
+ * A toy mechanism to test exchanges with: the server sends a challenge, "<number>?", that is different each time, and
+ * the client proves to be "owner" by sending it back after the password. This is not how to do it for real.
+ */
+struct ChallengeUsers final : public Auth::Strategy {
+	struct Challenge final : public Auth::Exchange {
+		Challenge(uint32 number, bool isKnownUser)
+			: _challenge{std::to_string(number) + "?"}
+			, _isKnownUser{isKnownUser}
+		{}
+
+		apsio::Result<size_type>
+		read(MutableMemoryView dest) override {
+			auto const size = std::min<size_type>(dest.size(), _challenge.size() - _sent);
+			EXPECT_TRUE(dest.write(wrapMemory(_challenge.data() + _sent, size)).isOk());
+			_sent += size;
+			return Ok(size_type{size});
+		}
+
+		apsio::Result<size_type>
+		write(MemoryView data) override {
+			_proof.append(static_cast<char const*>(data.dataAddress()), data.size());
+			auto const expected = "password" + _challenge;
+			if (_proof.size() < expected.size()) {
+				return Ok(size_type{data.size()});
+			}
+			if (_proof != expected || !_isKnownUser) {
+				return makeError(GenericError::PERM, "wrong proof");
+			}
+
+			_user = Owner;
+			return Ok(size_type{data.size()});
+		}
+
+		Optional<kasofs::User> user() const noexcept override { return _user; }
+
+	private:
+		std::string				_challenge;
+		std::string				_proof;
+		size_type				_sent{0};
+		bool					_isKnownUser;
+		Optional<kasofs::User>	_user;
+	};
+
+	apsio::Result<std::unique_ptr<Auth::Exchange>>
+	begin(Auth::Claim const& claim) override {
+		std::unique_ptr<Auth::Exchange> exchange = std::make_unique<Challenge>(_next++, claim.uname.equals("owner"));
+		return apsio::Result<std::unique_ptr<Auth::Exchange>>{types::okTag, mv(exchange)};
+	}
+
+private:
+	uint32 _next{1};
 };
 
 
@@ -90,13 +171,42 @@ struct Client {
 	/// Send a request and wait for the server to respond. Views in the response point into this client.
 	template <typename Request>
 	styxe::ResponseMessage call(Request const& request) {
+		auto const tag = post(request);
+		auto response = receive();
+		if (_receivedTag != tag) {
+			throw std::runtime_error("response to another request");
+		}
+		return response;
+	}
+
+	/// Send a request without waiting for the response.
+	/// @return Tag of the request.
+	template <typename Request>
+	styxe::Tag post(Request const& request) {
 		auto requestWriter = ByteWriter{wrapMemory(_requestBuffer)};
 		// A session resumption, like a version request, is sent without a tag
 		constexpr bool hasNoTag = std::is_same_v<Request, styxe::_9P2000E::Request::Session>;
-		auto messageWriter = styxe::RequestWriter{requestWriter, hasNoTag ? styxe::kNoTag : ++_tag};
+		auto const tag = hasNoTag ? styxe::kNoTag : ++_tag;
+		auto messageWriter = styxe::RequestWriter{requestWriter, tag};
 		messageWriter << request;
+		if (!messageWriter.finish()) {
+			throw std::runtime_error("request does not fit into a message");
+		}
 		asio::write(_socket, asio_buffer(requestWriter.viewWritten()));
+		return tag;
+	}
 
+	/// Tag of the response received last.
+	styxe::Tag receivedTag() const noexcept { return _receivedTag; }
+
+	/// Whether the server has sent something.
+	bool hasResponse() const { return _socket.available() > 0; }
+
+	/// Use the tag for the next request.
+	void setNextTag(styxe::Tag tag) noexcept { _tag = tag - 1; }
+
+	/// Wait for a response to any request.
+	styxe::ResponseMessage receive() {
 		// The server runs on this thread: let it work until a response arrives.
 		for (int i = 0; i < 1000 && _socket.available() < styxe::headerSize(); ++i) {
 			_iocontext.run_one_for(std::chrono::milliseconds{5});
@@ -109,6 +219,10 @@ struct Client {
 		asio::read(_socket, asio_buffer(response.slice(0, styxe::headerSize())));
 		auto headerReader = ByteReader{response.slice(0, styxe::headerSize())};
 		auto const header = styxe::parseMessageHeader(headerReader).unwrap();
+		_receivedTag = header.tag;
+		if (header.messageSize > _messageSize) {
+			throw std::runtime_error("response is larger than negotiated");
+		}
 
 		auto const payload = response.slice(styxe::headerSize(), header.messageSize);
 		asio::read(_socket, asio_buffer(payload));
@@ -125,6 +239,16 @@ struct Client {
 		messageWriter << request;
 		asio::write(_socket, asio_buffer(requestWriter.viewWritten()));
 
+		return isClosed();
+	}
+
+	/// Send bytes that are not a whole request.
+	void send(MemoryView data) {
+		asio::write(_socket, asio_buffer(data));
+	}
+
+	/// Wait for the server to close the connection. False if it does not, or if it sends something.
+	bool isClosed() {
 		_socket.non_blocking(true);
 		for (int i = 0; i < 1000; ++i) {
 			_iocontext.run_one_for(std::chrono::milliseconds{5});
@@ -132,7 +256,7 @@ struct Client {
 			asio::error_code ec;
 			byte probe;
 			auto const bytesRead = _socket.read_some(asio::buffer(&probe, 1), ec);
-			if (ec == asio::error::eof) {
+			if (ec == asio::error::eof || ec == asio::error::connection_reset) {
 				return true;  // Closed without a response
 			}
 			if (!ec && bytesRead > 0) {
@@ -144,13 +268,19 @@ struct Client {
 	}
 
 	/// Negotiate the client's protocol version.
-	styxe::ResponseMessage negotiate(StringView version) {
-		return call(styxe::Request::Version{MaxMessageSize, version});
+	styxe::ResponseMessage negotiate(StringView version, styxe::size_type messageSize = MaxMessageSize) {
+		_messageSize = messageSize;
+		auto response = call(styxe::Request::Version{messageSize, version});
+		if (auto const negotiated = std::get_if<styxe::Response::Version>(&response)) {
+			_messageSize = negotiated->msize;
+		}
+
+		return response;
 	}
 
 	/// Negotiate the protocol version and attach RootFid to the tree 'aname' names, as the given user.
-	styxe::ResponseMessage attach(StringView uname, StringView aname = {}) {
-		auto version = negotiate(_version);
+	styxe::ResponseMessage attach(StringView uname, StringView aname = {}, styxe::size_type messageSize = MaxMessageSize) {
+		auto version = negotiate(_version, messageSize);
 		auto const negotiated = std::get_if<styxe::Response::Version>(&version);
 		if (!negotiated || !(negotiated->version == _version)) {
 			throw std::runtime_error("version");
@@ -200,6 +330,8 @@ private:
 	StringView							_version;
 	styxe::ResponseParser				_parser;
 	styxe::Tag							_tag{0};
+	styxe::Tag							_receivedTag{0};
+	styxe::size_type					_messageSize{MaxMessageSize};
 
 	byte _requestBuffer[MaxMessageSize];
 	byte _responseBuffer[MaxMessageSize];
@@ -253,41 +385,226 @@ styxe::Request::WStat wstat(styxe::Fid fid, styxe::Stat stat) {
 }
 
 
+/// Driver of files that can be opened, but not used: reading fails with an error or runs out of memory.
+struct BrokenFs final : public kasofs::Filesystem {
+	static constexpr NodeType FailingRead = 1;
+	static constexpr NodeType ThrowingRead = 2;
+
+	kasofs::FilePermissions defaultFilePermissions(NodeType) const noexcept override { return {0666}; }
+
+	kasofs::Result<kasofs::INode>
+	createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override {
+		return Ok(kasofs::INode{type, owner, perms});
+	}
+	kasofs::Result<void> destroyNode(kasofs::INode&) override { return Ok(); }
+	kasofs::Result<OpenFID> open(kasofs::INode&, kasofs::Permissions) override { return Ok(OpenFID{0}); }
+	kasofs::Result<void> close(OpenFID, kasofs::INode&) override { return Ok(); }
+
+	kasofs::Result<size_type> read(OpenFID, kasofs::INode& node, size_type, MutableMemoryView dest) override {
+		if (node.nodeTypeId == ThrowingRead) {
+			throw std::bad_alloc{};
+		}
+
+		dest.fill(0xAA);  // A driver may use the space before it fails
+		return makeError(GenericError::NOSPC, "broken");
+	}
+	kasofs::Result<size_type> write(OpenFID, kasofs::INode&, size_type, MemoryView) override {
+		return makeError(GenericError::NOSPC, "broken");
+	}
+	kasofs::Result<size_type> seek(OpenFID, kasofs::INode&, size_type offset, SeekDirection) override {
+		return Ok(size_type{offset});
+	}
+};
+
+
+/// Driver of files on a disk that is as slow as a test needs. All I/O waits until the test lets its offset pass.
+struct SlowFs final : public kasofs::Filesystem {
+	static constexpr size_type FailingOffset = 1000;
+	static constexpr size_type ThrowingOffset = 1001;
+
+	/// What happens on the disk. It is used by several threads.
+	struct Disk {
+		void release(std::initializer_list<size_type> offsets) {
+			{
+				auto const lock = std::lock_guard{_mutex};
+				_released.insert(offsets);
+			}
+			_changed.notify_all();
+		}
+
+		void access(size_type offset) {
+			auto lock = std::unique_lock{_mutex};
+			_begun.insert(offset);
+			_changed.notify_all();
+			_changed.wait(lock, [&]() { return _released.count(offset) > 0; });
+		}
+
+		/// Wait for a thread to begin with an access.
+		void waitFor(size_type offset) {
+			auto lock = std::unique_lock{_mutex};
+			ASSERT_TRUE(_changed.wait_for(lock, std::chrono::seconds{10}, [&]() { return _begun.count(offset) > 0; }));
+		}
+
+		bool hasBegun(size_type offset) {
+			auto const lock = std::lock_guard{_mutex};
+			return _begun.count(offset) > 0;
+		}
+
+	private:
+		std::mutex				_mutex;
+		std::condition_variable	_changed;
+		std::set<size_type>		_begun;
+		std::set<size_type>		_released;
+	};
+
+	struct Content final : public kasofs::SharedContent {
+		explicit Content(std::shared_ptr<Disk> slowDisk) : disk{mv(slowDisk)} {}
+
+		kasofs::Result<size_type> read(size_type offset, MutableMemoryView dest) override {
+			disk->access(offset);
+			if (offset == ThrowingOffset) {
+				throw std::runtime_error{"driver"};
+			}
+			if (offset == FailingOffset) {
+				return makeError(GenericError::NOSPC, "slow");
+			}
+			dest.fill(static_cast<byte>('0' + offset));
+			return Ok(size_type{dest.size()});
+		}
+		kasofs::Result<size_type> write(size_type offset, MemoryView src) override {
+			disk->access(offset);
+			return Ok(size_type{src.size()});
+		}
+		kasofs::Result<void> sync() override { return Ok(); }
+
+		std::shared_ptr<Disk>	disk;
+	};
+
+	explicit SlowFs(std::shared_ptr<Disk> slowDisk) : disk{mv(slowDisk)} {}
+
+	kasofs::FilePermissions defaultFilePermissions(NodeType) const noexcept override { return {0666}; }
+	kasofs::Result<kasofs::INode>
+	createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override {
+		return Ok(kasofs::INode{type, owner, perms});
+	}
+	kasofs::Result<void> destroyNode(kasofs::INode&) override { return Ok(); }
+	kasofs::Result<OpenFID> open(kasofs::INode&, kasofs::Permissions) override { return Ok(OpenFID{0}); }
+	kasofs::Result<void> close(OpenFID, kasofs::INode&) override { return Ok(); }
+	kasofs::Result<size_type> seek(OpenFID, kasofs::INode&, size_type offset, SeekDirection) override {
+		return Ok(size_type{offset});
+	}
+	/// What the server's own thread does is told apart by its data.
+	kasofs::Result<size_type> read(OpenFID, kasofs::INode&, size_type, MutableMemoryView dest) override {
+		dest.fill('S');
+		return Ok(size_type{dest.size()});
+	}
+	kasofs::Result<size_type> write(OpenFID, kasofs::INode&, size_type, MemoryView src) override {
+		return Ok(size_type{src.size()});
+	}
+	kasofs::Result<std::shared_ptr<kasofs::SharedContent>> share(OpenFID) override {
+		return kasofs::Result<std::shared_ptr<kasofs::SharedContent>>{types::okTag, std::make_shared<Content>(disk)};
+	}
+
+	std::shared_ptr<Disk>	disk;
+};
+
+
+/// Size of all in-memory files of a test together.
+constexpr uint32 RamFsCapacity = 64 * 1024;
+
+
 struct TestSession : public ::testing::Test {
+	static constexpr uint16 IoThreads = 2;
 
 	void TearDown() override {
-		if (_listener) {
-			_listener->terminate();
-		}
+		_server.terminate();
 		_iocontext.poll();
-		std::remove(_socketPath.c_str());
 	}
 
 	/// Start listening. With 'createsFiles', a 9P create of a regular file makes a RamFS node.
-	void listen(bool createsFiles = true) {
-		auto maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(4096);
+	void listen(bool createsFiles = true) { listen(_server, createsFiles); }
+
+	void listen(SimpleServer& server, bool createsFiles) {
+		auto maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(RamFsCapacity);
 		ASSERT_TRUE(maybeRamFs.isOk());
 
-		_socketPath = (std::filesystem::temp_directory_path() /
-					   ("apsio-session-" + std::to_string(getpid()) + ".sock")).string();
-		std::remove(_socketPath.c_str());
 		auto maybeEndpoint = tryParseDialString(StringView{_dialString.assign("unix:" + _socketPath).c_str()});
 		ASSERT_TRUE(maybeEndpoint.isOk());
 
-		Auth::Policy::ACL acl{{"*", "*"}, std::make_unique<TestUsers>()};
+		Auth::Policy::ACL acl{{StringView{_allowedUser.c_str()}, "*"}, mv(_strategy)};
 		auto maybePolicy = makeArrayOf<Auth::Policy::ACL>(mv(acl));
 		ASSERT_TRUE(maybePolicy.isOk());
 
-		Server::Config config;
+		auto config = mv(_config);
 		config.authPolicy = Auth::Policy{maybePolicy.moveResult()};
 		if (createsFiles) {
 			config.newFileKind = Server::NodeKind{*maybeRamFs, kasofs::RamFS::kNodeType};
 		}
 
-		auto maybeListener = _server.listen(*maybeEndpoint, mv(config));
+		auto maybeListener = server.listen(*maybeEndpoint, mv(config));
 		ASSERT_TRUE(maybeListener.isOk());
-		_listener = *maybeListener;
+		_listener = maybeListener.moveResult();
 	}
+
+	/// Add a directory to the root.
+	void createInVfs(StringView name) { ASSERT_TRUE(_vfs.createDirectory(_vfs.rootId(), name, Owner).isOk()); }
+
+	/// Add a file of BrokenFs to the root.
+	void createBroken(StringView name, kasofs::VfsNodeType type) {
+		auto const maybeFs = _vfs.registerFilesystem<BrokenFs>();
+		ASSERT_TRUE(maybeFs.isOk());
+		ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), name, *maybeFs, type, Owner, kasofs::FilePermissions{0666}).isOk());
+	}
+
+	/// Let the server do what is ready to be done, such as noticing that a client has disconnected.
+	void runServer() {
+		for (int i = 0; i < 10; ++i) {
+			_iocontext.poll();
+		}
+	}
+
+	/// Begin an exchange and return the challenge read from it.
+	static std::string
+	challenge(Client& client, styxe::Fid afid, StringView uname = "owner", StringView aname = {}) {
+		auto const auth = client.call(styxe::Request::Auth{afid, uname, aname});
+		if (!std::holds_alternative<styxe::Response::Auth>(auth)) {
+			throw std::runtime_error("auth");
+		}
+		return readAll(client, afid);
+	}
+
+	/// Read once from a fid. Empty if there is nothing or on error.
+	static std::string
+	readAll(Client& client, styxe::Fid fid, uint32 count = 64) {
+		auto const response = client.call(styxe::Request::Read{fid, 0, count});
+		auto const* read = std::get_if<styxe::Response::Read>(&response);
+		return read
+				? std::string{static_cast<char const*>(read->data.dataAddress()), read->data.size()}
+				: std::string{};
+	}
+
+	/// Write to an exchange. False if it is refused.
+	static bool
+	prove(Client& client, styxe::Fid afid, std::string const& proof, uint64 offset = 0) {
+		auto const response = client.call(styxe::Request::Write{{afid, offset}, wrapMemory(proof.data(), proof.size())});
+		return std::holds_alternative<styxe::Response::Write>(response);
+	}
+
+	static bool
+	attachWith(Client& client, styxe::Fid afid, StringView uname = "owner", StringView aname = {}) {
+		auto const response = client.call(styxe::Request::Attach{RootFid, afid, uname, aname});
+		return std::holds_alternative<styxe::Response::Attach>(response);
+	}
+
+	/// A client that has agreed on a version, but has not attached.
+	Client
+	connectUnattached() {
+		auto client = Client{_iocontext, _socketPath};
+		client.negotiate(styxe::kProtocolVersion);
+		return client;
+	}
+
+	bool exists(StringView name) const { return _vfs.lookup(_vfs.rootId(), name).isSome(); }
 
 	Client connect(StringView uname = "owner", StringView version = styxe::kProtocolVersion) {
 		auto client = Client{_iocontext, _socketPath, version};
@@ -308,11 +625,15 @@ struct TestSession : public ::testing::Test {
 protected:
 	asio::io_context	_iocontext;
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0755}};
-	SimpleServer		_server{_iocontext, _vfs};
+	SimpleServer		_server{_iocontext, _vfs, getSystemHeapMemoryManager(), IoThreads};
+	std::shared_ptr<Server::ConnectionListener>	_listener;
 
-	std::string			_socketPath;
+	TempDirectory		_directory;
+	std::string			_socketPath{_directory.file("socket")};
 	std::string			_dialString;
-	std::shared_ptr<Server::ConnectionListener> _listener;
+	std::unique_ptr<Auth::Strategy>	_strategy{std::make_unique<TestUsers>()};
+	std::string			_allowedUser{"*"};  //!< The one rule of the server's policy is for this user
+	Server::Config		_config;  //!< Configuration to listen with
 };
 
 }  // anonymous namespace
@@ -1160,9 +1481,6 @@ TEST_F(TestSession, linuxUnsupportedOperationsAndStatfs) {
 	ASSERT_TRUE(is<styxe::_9P2000L::Response::StatFS>(stats));
 	EXPECT_EQ(0x01021997U, std::get<styxe::_9P2000L::Response::StatFS>(stats).type);
 
-	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.call(styxe::_9P2000L::Request::FSync{RootFid, 0})));
-	EXPECT_TRUE(is<styxe::_9P2000L::Response::Lock>(client.call(
-					styxe::_9P2000L::Request::Lock{RootFid, styxe::_9P2000L::LockType::WriteLock, 0, 0, 0, 1, "c"})));
 }
 
 
@@ -1203,3 +1521,1454 @@ TEST_F(TestSession, wellFormedErrorsAreAnswered) {
 	EXPECT_TRUE(isError(client.walk(RootFid, 2, "missing")));
 	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
 }
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// One response per request. The client checks the tag and size of every response.
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestSession, failedReadIsAnsweredOnce) {
+	createBroken("broken", BrokenFs::FailingRead);
+	listen();
+
+	for (auto const version : {styxe::kProtocolVersion, styxe::_9P2000U::kProtocolVersion,
+							   styxe::_9P2000E::kProtocolVersion, styxe::_9P2000L::kProtocolVersion}) {
+		auto client = connect("owner", version);
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "broken")));
+		if (version == styxe::_9P2000L::kProtocolVersion) {
+			ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+		} else {
+			ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
+		}
+
+		auto const failed = client.call(styxe::Request::Read{2, 0, 64});
+		EXPECT_FALSE(is<styxe::Response::Read>(failed));
+		if (version == styxe::_9P2000L::kProtocolVersion) {
+			EXPECT_EQ(static_cast<uint32>(GenericError::NOSPC), lerror(failed));
+		}
+
+		// What follows is the response to the next request
+		EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+		EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	}
+}
+
+TEST_F(TestSession, readOfFileOpenForWritingIsAnsweredOnce) {
+	listen();
+	auto client = connect();
+	writeFile(client, "notes", "hello");
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::WRITE})));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Read{2, 0, 64})));
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+}
+
+TEST_F(TestSession, failedRequestsKeepTheSession) {
+	listen();
+	auto client = connect();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+
+	// These used to drop the fids of a session that was attached already
+	EXPECT_TRUE(isError(client.call(styxe::Request::Attach{3, styxe::kNoFID, "nobody", ""})));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Auth{4, "owner", ""})));
+	EXPECT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{2})));
+}
+
+TEST_F(TestSession, runningOutOfMemoryEndsOnlyTheSession) {
+	createBroken("broken", BrokenFs::ThrowingRead);
+	listen();
+	auto client = connect();
+	createInRoot(client, "file");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "broken")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Read{2, 0, 64}));
+
+	auto second = connect();
+	EXPECT_TRUE(is<styxe::Response::Walk>(second.walk(RootFid, 2, "file")));
+}
+
+TEST_F(TestSession, fullStorageIsAnError) {
+	listen();
+	auto client = connect();
+	writeFile(client, "file", "hello");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
+
+	auto stat = dontTouch();
+	for (auto const length : {uint64{RamFsCapacity} + 1, ~uint64{0} - 1}) {  // The last is one no buffer can have
+		stat.length = length;
+		EXPECT_TRUE(isError(client.call(wstat(2, stat))));
+	}
+	auto const text = StringView{"x"};
+	for (auto const offset : {uint64{RamFsCapacity}, ~uint64{0}}) {
+		EXPECT_TRUE(isError(client.call(styxe::Request::Write{{2, offset}, text.view()})));
+	}
+
+	// The file is as it was, and the session goes on
+	EXPECT_EQ(5U, client.stat(2).length);
+	stat.length = RamFsCapacity;
+	EXPECT_TRUE(is<styxe::Response::WStat>(client.call(wstat(2, stat))));
+	EXPECT_EQ(RamFsCapacity, client.stat(2).length);
+}
+
+TEST_F(TestSession, readPastTheEndReturnsNothing) {
+	listen();
+	auto client = connect();
+	writeFile(client, "file", "hello");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
+
+	for (auto const offset : {uint64{5}, uint64{6}, ~uint64{0}}) {
+		auto const read = client.call(styxe::Request::Read{2, offset, 64});
+		ASSERT_TRUE(is<styxe::Response::Read>(read)) << offset;
+		EXPECT_EQ(0U, std::get<styxe::Response::Read>(read).data.size());
+	}
+}
+
+TEST_F(TestSession, recreatedFileHasNewQid) {
+	listen();
+	auto client = connect();
+	writeFile(client, "file", "old");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+	auto const oldQid = client.stat(2).qid;
+	ASSERT_TRUE(is<styxe::Response::Remove>(client.call(styxe::Request::Remove{2})));
+
+	// The VFS uses the place of the old file for the new one, which must not be taken for it
+	writeFile(client, "file", "new");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+	EXPECT_NE(oldQid.path, client.stat(2).qid.path);
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Message size
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestSession, readsFitNegotiatedMessageSize) {
+	listen();
+	auto writer = connect();
+	auto const content = std::string(5000, 'x');
+	writeFile(writer, "big", StringView{content.data(), 5000});
+
+	for (styxe::size_type const messageSize : {256U, 257U, 4200U, MaxMessageSize}) {
+		auto client = Client{_iocontext, _socketPath};
+		ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, messageSize)));
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "big")));
+		ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
+
+		// After the header and the count of the data
+		auto const room = messageSize - 11;
+		auto read = client.call(styxe::Request::Read{2, 0, ~0U});
+		ASSERT_TRUE(is<styxe::Response::Read>(read));
+		EXPECT_EQ(std::min(room, 5000U), std::get<styxe::Response::Read>(read).data.size());
+
+		read = client.call(styxe::Request::Read{2, 0, 100});
+		ASSERT_TRUE(is<styxe::Response::Read>(read));
+		EXPECT_EQ(100U, std::get<styxe::Response::Read>(read).data.size());
+
+		// Everything else fits too
+		EXPECT_TRUE(is<styxe::Response::Read>(client.call(styxe::Request::Read{RootFid, 0, ~0U})));
+		EXPECT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{2})));
+	}
+}
+
+TEST_F(TestSession, shortReadsAndListingsFitNegotiatedMessageSize) {
+	listen();
+	auto writer = connect();
+	auto const content = std::string(500, 'x');
+	writeFile(writer, "fits", StringView{content.data(), 500 - 11});
+	writeFile(writer, "big", StringView{content.data(), 500 - 10});
+
+	auto const shortRead = [this](StringView name) {
+		auto client = Client{_iocontext, _socketPath, styxe::_9P2000E::kProtocolVersion};
+		EXPECT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, 500)));
+		byte pathBuffer[64];
+		auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
+		auto encoder = styxe::Encoder{pathWriter};
+		encoder << name;
+		return is<styxe::_9P2000E::Response::ShortRead>(client.call(
+				styxe::_9P2000E::Request::ShortRead{{RootFid}, styxe::WalkPath{1, pathWriter.viewWritten()}}));
+	};
+	EXPECT_TRUE(shortRead("fits"));
+	EXPECT_FALSE(shortRead("big"));
+
+	for (int i = 0; i < 30; ++i) {
+		createInRoot(writer, StringView{("file-" + std::to_string(i)).c_str()});
+	}
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, 300)));
+	size_t count = 0;
+	uint64 offset = 0;
+	for (;;) {
+		auto listing = client.call(styxe::_9P2000L::Request::ReadDir{RootFid, offset, 8192});
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::ReadDir>(listing));
+		auto const data = std::get<styxe::_9P2000L::Response::ReadDir>(listing).data;
+		if (data.empty()) {
+			break;
+		}
+		for (auto const& entry : styxe::_9P2000L::DirEntryReader{data}) {
+			count += 1;
+			offset = entry.offset;
+		}
+	}
+	EXPECT_EQ(32U, count);
+}
+
+TEST_F(TestSession, listingIntoTooSmallCountIsNotTheEndOfTheDirectory) {
+	listen();
+	auto client = connect();
+	createInRoot(client, "file");
+	EXPECT_TRUE(isError(client.call(styxe::Request::Read{RootFid, 0, 10})));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Read{RootFid, 3, 4096})));  // Not where an entry starts
+
+	auto linuxClient = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	EXPECT_EQ(static_cast<uint32>(GenericError::INVAL),
+			  lerror(linuxClient.call(styxe::_9P2000L::Request::ReadDir{RootFid, 0, 10})));
+}
+
+TEST_F(TestSession, tooSmallMessageSizeIsRefused) {
+	listen();
+
+	auto client = Client{_iocontext, _socketPath};
+	auto const refused = client.negotiate(styxe::kProtocolVersion, 255);
+	ASSERT_TRUE(is<styxe::Response::Version>(refused));
+	EXPECT_EQ(styxe::kUnknownProtocolVersion, std::get<styxe::Response::Version>(refused).version);
+
+	// The client may propose another size
+	EXPECT_TRUE(is<styxe::Response::Attach>(client.attach("owner")));
+
+	// Not even a refusal fits
+	auto tiny = Client{_iocontext, _socketPath};
+	EXPECT_TRUE(tiny.isClosedBy(styxe::Request::Version{10, styxe::kProtocolVersion}));
+}
+
+TEST_F(TestSession, tooLargeRequestClosesConnection) {
+	listen();
+	auto const sendHeader = [](Client& client, uint32 messageSize) {
+		byte buffer[7];
+		auto writer = ByteWriter{wrapMemory(buffer)};
+		auto encoder = styxe::Encoder{writer};
+		encoder << styxe::MessageHeader{messageSize, 116, 1};  // Tread
+		client.send(writer.viewWritten());
+	};
+
+	// Closed because of the header alone: the rest is never sent
+	auto unversioned = Client{_iocontext, _socketPath};
+	sendHeader(unversioned, MaxMessageSize + 1);
+	EXPECT_TRUE(unversioned.isClosed());
+
+	auto client = Client{_iocontext, _socketPath};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, 1024)));
+	sendHeader(client, 1025);
+	EXPECT_TRUE(client.isClosed());
+}
+
+TEST_F(TestSession, newVersionStartsNewSession) {
+	listen();
+	auto client = connect();
+	writeFile(client, "temporary", "hello");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "temporary")));
+	ASSERT_TRUE(is<styxe::Response::Open>(
+					client.call(styxe::Request::Open{2, styxe::OpenMode::READ | styxe::OpenMode::RCLOSE})));
+
+	// All fids are clunked, and a larger message size may be negotiated after a small one
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, 512)));
+	EXPECT_FALSE(exists("temporary"));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Stat{2})));
+
+	auto const again = client.negotiate(styxe::kProtocolVersion, 4096);
+	ASSERT_TRUE(is<styxe::Response::Version>(again));
+	EXPECT_EQ(4096U, std::get<styxe::Response::Version>(again).msize);
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Files with several links, and files without any
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestSession, renamingLinkOntoLinkToSameFileKeepsBoth) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	auto base = connect();
+	createInRoot(base, "a");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "a")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::Link>(client.call(styxe::_9P2000L::Request::Link{RootFid, 2, "b"})));
+
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(
+					client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "a", RootFid, "b"})));
+	EXPECT_TRUE(exists("a"));
+	EXPECT_TRUE(exists("b"));
+}
+
+TEST_F(TestSession, failedRenameKeepsTheTarget) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	auto base = connect();
+	createInRoot(base, "file");
+	createInRoot(base, "dir", DirBit | 0755);
+
+	EXPECT_EQ(static_cast<uint32>(GenericError::ISDIR),
+			  lerror(client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "file", RootFid, "dir"})));
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOTDIR),
+			  lerror(client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "dir", RootFid, "file"})));
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOENT),
+			  lerror(client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "missing", RootFid, "file"})));
+	EXPECT_TRUE(exists("file"));
+	EXPECT_TRUE(exists("dir"));
+}
+
+TEST_F(TestSession, fidNamesTheLinkItFollowed) {
+	listen();
+	auto client = connect();
+	createInRoot(client, "a");
+	auto const nodeId = (*_vfs.lookup(_vfs.rootId(), "a")).nodeId;
+	for (auto const name : {"b", "c", "d", "e"}) {
+		ASSERT_TRUE(_vfs.link(Owner, name, _vfs.rootId(), nodeId).isOk());
+	}
+
+	styxe::Fid fid = 10;
+	for (auto const name : {"a", "b", "c", "d", "e"}) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, fid, name)));
+		EXPECT_EQ(StringView{name}, client.stat(fid).name);
+		fid += 1;
+	}
+
+	// Rename c, remove b, and remove d on close
+	auto stat = dontTouch();
+	stat.name = "renamed";
+	ASSERT_TRUE(is<styxe::Response::WStat>(client.call(wstat(12, stat))));
+	EXPECT_EQ(StringView{"renamed"}, client.stat(12).name);
+	ASSERT_TRUE(is<styxe::Response::Remove>(client.call(styxe::Request::Remove{11})));
+	ASSERT_TRUE(is<styxe::Response::Open>(
+					client.call(styxe::Request::Open{13, styxe::OpenMode::READ | styxe::OpenMode::RCLOSE})));
+	ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{13})));
+
+	EXPECT_TRUE(exists("a"));
+	EXPECT_FALSE(exists("b"));
+	EXPECT_FALSE(exists("c"));
+	EXPECT_TRUE(exists("renamed"));
+	EXPECT_FALSE(exists("d"));
+	EXPECT_TRUE(exists("e"));
+}
+
+TEST_F(TestSession, openFileOutlivesItsLastLink) {
+	listen();
+	auto first = connect();
+	writeFile(first, "notes", "hello");
+	ASSERT_TRUE(is<styxe::Response::Walk>(first.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Open>(first.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
+
+	auto second = connect();
+	ASSERT_TRUE(is<styxe::Response::Walk>(second.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Remove>(second.call(styxe::Request::Remove{2})));
+	ASSERT_FALSE(exists("notes"));
+
+	auto read = first.call(styxe::Request::Read{2, 0, 64});
+	ASSERT_TRUE(is<styxe::Response::Read>(read));
+	EXPECT_EQ(StringView{"hello"}, StringView{std::get<styxe::Response::Read>(read).data});
+	EXPECT_TRUE(is<styxe::Response::Write>(first.call(styxe::Request::Write{{2, 5}, StringView{"!"}.view()})));
+	EXPECT_EQ(6U, first.stat(2).length);
+	EXPECT_TRUE(first.stat(2).name.empty());
+
+	EXPECT_TRUE(is<styxe::Response::Clunk>(first.call(styxe::Request::Clunk{2})));
+	EXPECT_TRUE(isError(first.call(styxe::Request::Read{2, 0, 64})));
+}
+
+TEST_F(TestSession, linuxOpenFileOutlivesItsLastLink) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+					client.call(styxe::_9P2000L::Request::LCreate{2, "notes", LinuxReadWrite, 0644, 0})));
+	ASSERT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 0}, StringView{"hello"}.view()})));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::UnlinkAt>(
+					client.call(styxe::_9P2000L::Request::UnlinkAt{RootFid, "notes", 0})));
+
+	styxe::_9P2000L::Request::SetAttr setattr{};
+	setattr.fid = 2;
+	setattr.valid = styxe::_9P2000L::SetAttributesMaks::SET_SIZE | styxe::_9P2000L::SetAttributesMaks::SET_MODE;
+	setattr.size = 2;
+	setattr.mode = 0600;
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.call(setattr)));
+
+	auto const attr = client.call(styxe::_9P2000L::Request::GetAttr{2, styxe::_9P2000L::AttributesMask::GET_ALL});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(attr));
+	EXPECT_EQ(0U, std::get<styxe::_9P2000L::Response::GetAttr>(attr).nlink);
+	EXPECT_EQ(2U, std::get<styxe::_9P2000L::Response::GetAttr>(attr).size);
+	EXPECT_EQ(0100600U, std::get<styxe::_9P2000L::Response::GetAttr>(attr).mode);
+
+	// It can not be put back into the tree
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOENT),
+			  lerror(client.call(styxe::_9P2000L::Request::Link{RootFid, 2, "back"})));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Syncing and locks
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+using styxe::_9P2000L::LockStatus;
+using styxe::_9P2000L::LockType;
+
+/// Create a file, unless it exists, and open it as fid 2 of a new Linux client.
+void openShared(Client& client) {
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "shared")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(
+					client.call(styxe::_9P2000L::Request::LOpen{2, LinuxReadWrite})));
+}
+
+byte lock(Client& client, byte type, uint64 start = 0, uint64 length = 0) {
+	auto const response = client.call(styxe::_9P2000L::Request::Lock{2, type, 0, start, length, 42, "host"});
+	auto const status = std::get_if<styxe::_9P2000L::Response::Lock>(&response);
+	return status ? status->status : LockStatus::ERROR;
+}
+
+}  // anonymous namespace
+
+
+TEST_F(TestSession, fsyncNeedsDriverSupport) {
+	createBroken("broken", BrokenFs::FailingRead);
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+
+	// RamFS has nothing to sync
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+					client.call(styxe::_9P2000L::Request::LCreate{2, "notes", LinuxReadWrite, 0644, 0})));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.call(styxe::_9P2000L::Request::FSync{2, 0})));
+
+	// A driver that does not promise durability must not seem to
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "broken")));
+	EXPECT_EQ(static_cast<uint32>(GenericError::BADF),
+			  lerror(client.call(styxe::_9P2000L::Request::FSync{3, 0})));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{3, LinuxReadWrite})));
+	EXPECT_EQ(95U, lerror(client.call(styxe::_9P2000L::Request::FSync{3, 0})));
+}
+
+TEST_F(TestSession, locksConflictBetweenSessions) {
+	listen();
+	auto base = connect();
+	createInRoot(base, "shared", 0666);
+	auto first = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	auto second = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	openShared(first);
+	openShared(second);
+
+	// Both clients use the same host name and process id: they are still not the same owner
+	EXPECT_EQ(LockStatus::SUCCESS, lock(first, LockType::WriteLock, 10, 10));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(first, LockType::WriteLock, 10, 10));
+	EXPECT_EQ(LockStatus::BLOCKED, lock(second, LockType::ReadLock, 0, 0));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(second, LockType::WriteLock, 20, 0));
+
+	auto const held = second.call(styxe::_9P2000L::Request::GetLock{2, LockType::WriteLock, 0, 0, 1, "me"});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::GetLock>(held));
+	auto const& holder = std::get<styxe::_9P2000L::Response::GetLock>(held);
+	EXPECT_EQ(LockType::WriteLock, holder.type);
+	EXPECT_EQ(10U, holder.start);
+	EXPECT_EQ(10U, holder.length);
+	EXPECT_EQ(42U, holder.proc_id);
+	EXPECT_EQ(StringView{"host"}, holder.client_id);
+
+	EXPECT_EQ(LockStatus::SUCCESS, lock(first, LockType::Unlock, 10, 10));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(second, LockType::ReadLock, 0, 20));
+	auto const free = second.call(styxe::_9P2000L::Request::GetLock{2, LockType::WriteLock, 0, 0, 42, "host"});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::GetLock>(free));
+	EXPECT_EQ(LockType::Unlock, std::get<styxe::_9P2000L::Response::GetLock>(free).type);
+}
+
+TEST_F(TestSession, locksAreReleasedByClunkAndDisconnect) {
+	listen();
+	auto base = connect();
+	createInRoot(base, "shared", 0666);
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	openShared(client);
+	{
+		auto other = connect("owner", styxe::_9P2000L::kProtocolVersion);
+		openShared(other);
+		ASSERT_EQ(LockStatus::SUCCESS, lock(other, LockType::WriteLock));
+		ASSERT_EQ(LockStatus::BLOCKED, lock(client, LockType::WriteLock));
+
+		ASSERT_TRUE(is<styxe::Response::Clunk>(other.call(styxe::Request::Clunk{2})));
+		EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::WriteLock));
+		EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::Unlock));
+
+		openShared(other);
+		ASSERT_EQ(LockStatus::SUCCESS, lock(other, LockType::WriteLock));
+	}
+	runServer();
+	EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::WriteLock));
+}
+
+TEST_F(TestSession, invalidLockRequestsFail) {
+	_config.maxLocks = 2;
+	listen();
+	auto base = connect();
+	createInRoot(base, "shared", 0666);
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+
+	auto const errorOf = [&client](byte type, uint64 start, uint64 length) {
+		return lerror(client.call(styxe::_9P2000L::Request::Lock{2, type, 0, start, length, 42, "host"}));
+	};
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "shared")));
+	EXPECT_EQ(static_cast<uint32>(GenericError::BADF), errorOf(LockType::WriteLock, 0, 0));  // Not open
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, LinuxReadWrite})));
+	EXPECT_EQ(static_cast<uint32>(GenericError::INVAL), errorOf(7, 0, 0));
+	EXPECT_EQ(static_cast<uint32>(GenericError::INVAL), errorOf(LockType::WriteLock, 2, ~uint64{0}));
+
+	EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::WriteLock, 0, 1));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::WriteLock, 2, 1));
+	EXPECT_EQ(static_cast<uint32>(SystemErrors::NoLock), errorOf(LockType::WriteLock, 4, 1));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Limits and the lifecycle of sessions
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestSession, disconnectRemovesFilesOpenedWithRemoveOnClose) {
+	listen();
+	{
+		auto client = connect();
+		writeFile(client, "temporary", "hello");
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "temporary")));
+		ASSERT_TRUE(is<styxe::Response::Open>(
+						client.call(styxe::Request::Open{2, styxe::OpenMode::READ | styxe::OpenMode::RCLOSE})));
+	}
+	ASSERT_TRUE(exists("temporary"));
+	runServer();
+	EXPECT_FALSE(exists("temporary"));
+}
+
+TEST_F(TestSession, numberOfFidsIsLimited) {
+	_config.maxFids = 3;
+	listen();
+	auto client = connect();
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3)));
+	EXPECT_TRUE(isError(client.walk(RootFid, 4)));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(3, 3)));  // Needs no new fid
+
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 4)));
+	EXPECT_TRUE(isError(client.walk(RootFid, styxe::kNoFID)));
+}
+
+TEST_F(TestSession, numberOfConnectionsIsLimited) {
+	_config.maxConnections = 2;
+	listen();
+	auto first = connect();
+	{
+		auto second = connect();
+		auto third = Client{_iocontext, _socketPath};
+		EXPECT_TRUE(third.isClosed());
+		EXPECT_TRUE(is<styxe::Response::Walk>(second.walk(RootFid, 2)));
+	}
+
+	// A session that has ended makes room for another
+	runServer();
+	auto fourth = connect();
+	EXPECT_TRUE(is<styxe::Response::Walk>(fourth.walk(RootFid, 2)));
+}
+
+TEST_F(TestSession, peersThatStallAreDisconnected) {
+	_config.requestTimeout = std::chrono::milliseconds{50};
+	listen();
+
+	auto silent = Client{_iocontext, _socketPath};
+	EXPECT_TRUE(silent.isClosed());
+
+	// A request that is begun must be completed
+	auto client = connect();
+	byte const header[] = {100, 0, 0, 0, 116, 1, 0};
+	client.send(wrapMemory(header));
+	EXPECT_TRUE(client.isClosed());
+
+	// An attached session may be idle
+	auto idle = connect();
+	_iocontext.run_for(std::chrono::milliseconds{150});
+	EXPECT_TRUE(is<styxe::Response::Walk>(idle.walk(RootFid, 2)));
+}
+
+TEST_F(TestSession, idleSessionsCanBeLimited) {
+	_config.idleTimeout = std::chrono::milliseconds{50};
+	listen();
+	auto client = connect();
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	EXPECT_TRUE(client.isClosed());
+}
+
+TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
+	if (IsSanitized) {
+		GTEST_SKIP() << "sanitizers need file descriptors of their own, and abort without them";
+	}
+
+	/// Takes all file descriptors away, until the server reports that it has none to accept a connection with.
+	struct Exhauster final : public Observer {
+		void exhaust() {
+			ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &original));
+			auto const nextDescriptor = dup(0);
+			ASSERT_GE(nextDescriptor, 0);
+			close(nextDescriptor);
+			auto exhausted = original;
+			exhausted.rlim_cur = nextDescriptor;
+			ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &exhausted));
+		}
+
+		void onError(DialString, Error) override {
+			setrlimit(RLIMIT_NOFILE, &original);
+			errors += 1;
+		}
+		void onSessionAccepted(DialString, std::shared_ptr<Session> newSession) override {
+			sessions.emplace_back(mv(newSession));
+		}
+		void onSessionTerminated(std::shared_ptr<Session>) override {}
+
+		rlimit									original{};
+		int										errors{0};
+		std::vector<std::shared_ptr<Session>>	sessions;
+	};
+
+	Exhauster observer;
+	Server server{_iocontext, _vfs, getSystemHeapMemoryManager()};
+	auto maybeListener = server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}},
+									   Server::Config{}, observer);
+	ASSERT_TRUE(maybeListener.isOk());
+	auto client = Client{_iocontext, _socketPath};
+	observer.exhaust();
+	_iocontext.run_one_for(std::chrono::seconds{1});
+	EXPECT_EQ(1, observer.errors);
+
+	EXPECT_TRUE(is<styxe::Response::Version>(client.negotiate(styxe::kProtocolVersion)));
+	EXPECT_EQ(1U, observer.sessions.size());
+	for (auto const& session : observer.sessions) {
+		session->terminate();
+	}
+	(*maybeListener)->terminate();
+	_iocontext.poll();
+}
+
+TEST_F(TestSession, terminatedServerLetsGoOfVfsAndObserver) {
+	// Cancelled operations are handled after the server and its VFS are gone: they must not use them
+	auto const path = _directory.file("other");
+	std::unique_ptr<Client> client;
+	{
+		kasofs::Vfs vfs{Owner, kasofs::FilePermissions{0755}};
+		auto const maybeRamFs = vfs.registerFilesystem<kasofs::RamFS>(4096);
+		ASSERT_TRUE(maybeRamFs.isOk());
+		SimpleServer server{_iocontext, vfs};
+
+		Auth::Policy::ACL acl{{"*", "*"}, std::make_unique<TestUsers>()};
+		Server::Config config;
+		config.authPolicy = Auth::Policy{makeArrayOf<Auth::Policy::ACL>(mv(acl)).moveResult()};
+		config.newFileKind = Server::NodeKind{*maybeRamFs, kasofs::RamFS::kNodeType};
+		ASSERT_TRUE(server.listen(DialString{kProtocolUnix, StringView{path.c_str()}, {}}, mv(config)).isOk());
+
+		client = std::make_unique<Client>(_iocontext, path);
+		ASSERT_TRUE(is<styxe::Response::Attach>(client->attach("owner")));
+		ASSERT_TRUE(is<styxe::Response::Walk>(client->walk(RootFid, 2)));
+		ASSERT_TRUE(is<styxe::Response::Create>(
+						client->call(styxe::Request::Create{2, "open", 0644, styxe::OpenMode::RDWR})));
+	}
+	EXPECT_TRUE(client->isClosed());
+
+	// Once the cancelled operations are handled, nothing is left to wait for
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::seconds{5});
+	EXPECT_TRUE(_iocontext.stopped());
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Requests that wait for a disk
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct TestSlowDisk : public TestSession {
+	void SetUp() override {
+		auto const maybeFs = _vfs.registerFilesystem<SlowFs>(_disk);
+		ASSERT_TRUE(maybeFs.isOk());
+		ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "slow", *maybeFs, 0, Owner, kasofs::FilePermissions{0666}).isOk());
+	}
+
+	void TearDown() override {
+		_disk->release({1, 2, 3, 4});  // Or the threads of a test that failed would never end
+		TestSession::TearDown();
+	}
+
+	/// A client with the slow file open as fid 2.
+	Client open(StringView version = styxe::kProtocolVersion) {
+		auto client = connect("owner", version);
+		EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "slow")));
+		if (version == styxe::_9P2000L::kProtocolVersion) {
+			EXPECT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 2})));
+		} else {
+			EXPECT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
+		}
+		return client;
+	}
+
+	/// Begin to read at an offset, and wait until a thread does it.
+	styxe::Tag beginRead(Client& client, uint64 offset) {
+		auto const tag = client.post(styxe::Request::Read{2, offset, 4});
+		runServer();
+		_disk->waitFor(offset);
+		return tag;
+	}
+
+	static std::string receiveData(Client& client) {
+		auto const response = client.receive();
+		auto const* const read = std::get_if<styxe::Response::Read>(&response);
+		return read
+				? std::string{static_cast<char const*>(read->data.dataAddress()), read->data.size()}
+				: std::string{"no data"};
+	}
+
+	static bool isAnswering(Client& client) {
+		return is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid}));
+	}
+
+	std::shared_ptr<SlowFs::Disk>	_disk{std::make_shared<SlowFs::Disk>()};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestSlowDisk, delaysNothingElse) {
+	listen();
+	auto client = open();
+	auto other = open();
+	auto const tag = beginRead(client, 1);
+
+	EXPECT_TRUE(isAnswering(client));
+	EXPECT_TRUE(isAnswering(other));
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_EQ(tag, client.receivedTag());
+	EXPECT_TRUE(isAnswering(client));
+}
+
+TEST_F(TestSlowDisk, requestsAreAnsweredAsTheyAreDone) {
+	listen();
+	auto client = open();
+	auto const first = beginRead(client, 1);
+	auto const data = StringView{"some text"};
+	auto const second = client.post(styxe::Request::Write{{2, 2}, data.view()});
+	runServer();
+	_disk->waitFor(2);
+
+	_disk->release({2});
+	auto const written = client.receive();
+	ASSERT_TRUE(is<styxe::Response::Write>(written));
+	EXPECT_EQ(9U, std::get<styxe::Response::Write>(written).count);
+	EXPECT_EQ(second, client.receivedTag());
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_EQ(first, client.receivedTag());
+}
+
+TEST_F(TestSlowDisk, flushIsAnsweredAfterItsRequest) {
+	listen();
+	auto client = open();
+	auto const read = beginRead(client, 1);
+	auto const flush = client.post(styxe::Request::Flush{read});
+	auto const flushOfFlush = client.post(styxe::Request::Flush{flush});
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.call(styxe::Request::Flush{12345})));  // Nothing to wait for
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_EQ(read, client.receivedTag());
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.receive()));
+	EXPECT_EQ(flush, client.receivedTag());
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.receive()));
+	EXPECT_EQ(flushOfFlush, client.receivedTag());
+	EXPECT_TRUE(isAnswering(client));
+}
+
+TEST_F(TestSlowDisk, tagInUseIsIllFormed) {
+	listen();
+	auto client = open();
+	auto const tag = beginRead(client, 1);
+	client.setNextTag(tag);
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Stat{RootFid}));
+}
+
+TEST_F(TestSlowDisk, numberOfRequestsAtOnceIsLimited) {
+	_config.maxRequests = 2;
+	listen();
+	auto client = open();
+	beginRead(client, 1);
+	beginRead(client, 2);
+	client.post(styxe::Request::Stat{RootFid});
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+
+	_disk->release({2});
+	EXPECT_EQ("2222", receiveData(client));
+	EXPECT_TRUE(is<styxe::Response::Stat>(client.receive()));
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+}
+
+TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
+	static auto memory = MemoryManager{3 * MaxMessageSize};  // Two buffers for one request, and half of another
+	SimpleServer server{_iocontext, _vfs, memory};
+	listen(server, true);
+	auto client = open();
+	beginRead(client, 1);
+	client.post(styxe::Request::Stat{RootFid});
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_TRUE(is<styxe::Response::Stat>(client.receive()));
+
+	server.terminate();
+	runServer();
+}
+
+TEST_F(TestSlowDisk, atLeastOneRequestIsNeeded) {
+	_config.maxRequests = 0;
+	EXPECT_TRUE(_server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}}, mv(_config)).isError());
+}
+
+TEST_F(TestSlowDisk, newSessionWaitsForTheOldOne) {
+	listen();
+	auto client = open();
+	auto const first = beginRead(client, 1);
+	beginRead(client, 2);
+	auto const queued = client.post(styxe::Request::Write{{2, 3}, StringView{"late"}.view()});  // All threads are busy
+	client.post(styxe::Request::Flush{first});
+	client.post(styxe::Request::Version{MaxMessageSize, styxe::kProtocolVersion});
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+
+	_disk->release({1, 2, 3});
+	EXPECT_TRUE(is<styxe::Response::Version>(client.receive()));  // And no other response
+	EXPECT_FALSE(_disk->hasBegun(3));
+
+	client.setNextTag(queued);  // Free again
+	EXPECT_TRUE(is<styxe::Response::Attach>(client.attach("owner")));
+	EXPECT_TRUE(isAnswering(client));
+}
+
+TEST_F(TestSlowDisk, disconnectDropsWhatHasNotBegun) {
+	listen();
+	{
+		auto client = open();
+		beginRead(client, 1);
+		beginRead(client, 2);
+		client.post(styxe::Request::Write{{2, 3}, StringView{"late"}.view()});
+		runServer();
+	}
+	runServer();
+
+	_disk->release({1, 2, 3, 4});
+	auto other = open();
+	beginRead(other, 4);  // After the threads got to the write
+	EXPECT_EQ("4444", receiveData(other));
+	EXPECT_FALSE(_disk->hasBegun(3));
+}
+
+TEST_F(TestSlowDisk, serverCanEndDuringWork) {
+	auto client = std::unique_ptr<Client>{};
+	auto release = std::thread{};
+	{
+		SimpleServer server{_iocontext, _vfs};
+		listen(server, true);
+		client = std::make_unique<Client>(open());
+		beginRead(*client, 1);
+		release = std::thread{[this]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds{50});
+			_disk->release({1});
+		}};
+		_listener.reset();
+	}
+	release.join();
+	EXPECT_TRUE(client->isClosed());
+
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::seconds{5});
+	EXPECT_TRUE(_iocontext.stopped());
+}
+
+TEST_F(TestSlowDisk, contextRunsAsLongAsThereIsWork) {
+	_config.maxRequests = 1;  // So the session does not wait for another request
+	listen();
+	auto client = open();
+	beginRead(client, 1);
+	_listener->terminate();
+	_iocontext.restart();
+	_iocontext.poll();
+	EXPECT_FALSE(_iocontext.stopped());
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+}
+
+TEST_F(TestSlowDisk, failuresAreReported) {
+	listen();
+	_disk->release({SlowFs::FailingOffset, SlowFs::ThrowingOffset});
+
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	auto const failed = client.call(styxe::Request::Read{2, SlowFs::FailingOffset, 4});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LError>(failed));
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOSPC), std::get<styxe::_9P2000L::Response::LError>(failed).ecode);
+	auto const thrown = client.call(styxe::Request::Read{2, SlowFs::ThrowingOffset, 4});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LError>(thrown));
+	EXPECT_EQ(static_cast<uint32>(GenericError::IO), std::get<styxe::_9P2000L::Response::LError>(thrown).ecode);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.call(styxe::_9P2000L::Request::FSync{2})));
+}
+
+TEST_F(TestSlowDisk, waitingClientIsNotIdle) {
+	_config.idleTimeout = std::chrono::milliseconds{50};
+	listen();
+	auto client = open();
+	beginRead(client, 1);
+	_iocontext.run_for(std::chrono::milliseconds{150});
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_TRUE(client.isClosed());  // Now it is
+}
+
+TEST_F(TestSlowDisk, withoutThreadsTheServerDoesTheWork) {
+	SimpleServer server{_iocontext, _vfs, getSystemHeapMemoryManager(), 0};
+	listen(server, true);
+	auto client = open();
+	EXPECT_EQ("SSSS", readAll(client, 2, 4));
+	EXPECT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 1}, StringView{"x"}.view()})));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Authentication
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestSession, usersWithoutMatchingRuleAreDenied) {
+	_allowedUser = "owner";
+	listen();
+
+	auto allowed = Client{_iocontext, _socketPath};
+	EXPECT_TRUE(is<styxe::Response::Attach>(allowed.attach("owner")));
+
+	auto denied = Client{_iocontext, _socketPath};
+	EXPECT_TRUE(isError(denied.attach("other")));
+
+	// An authentication exchange does not help, even for a user that has an account on the host
+	EXPECT_TRUE(is<styxe::Response::Auth>(denied.call(styxe::Request::Auth{5, "root", ""})));
+	EXPECT_TRUE(isError(denied.call(styxe::Request::Attach{RootFid, 5, "root", ""})));
+}
+
+TEST_F(TestSession, exchangeProvesTheUser) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+
+	EXPECT_FALSE(attachWith(client, styxe::kNoFID));  // Not without an exchange
+
+	auto const text = challenge(client, 5);
+	EXPECT_EQ("1?", text);
+	EXPECT_EQ("", readAll(client, 5));  // It is the client's turn
+	EXPECT_FALSE(attachWith(client, 5));  // Not complete yet
+
+	// In pieces, and with offsets that count the bytes of both directions
+	EXPECT_TRUE(prove(client, 5, "pass", 2));
+	EXPECT_TRUE(prove(client, 5, "word" + text, 6));
+	EXPECT_TRUE(attachWith(client, 5));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	createInRoot(client, "mine");  // As the owner of the root
+
+	// The fid stays valid for more trees of the same name, until it is clunked
+	EXPECT_TRUE(attachWith(client, 5));
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{5})));
+	EXPECT_FALSE(attachWith(client, 5));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));  // The session goes on
+}
+
+TEST_F(TestSession, wrongProofEndsTheExchange) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+
+	auto const text = challenge(client, 5);
+	EXPECT_FALSE(prove(client, 5, "Password" + text));
+	EXPECT_FALSE(prove(client, 5, "password" + text));  // Too late
+	EXPECT_EQ("", readAll(client, 5));
+	EXPECT_FALSE(attachWith(client, 5));
+
+	// A failed exchange counts once: there are attempts left
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{5})));
+	EXPECT_TRUE(prove(client, 5, "password" + challenge(client, 5)) && attachWith(client, 5));
+}
+
+TEST_F(TestSession, unknownUserFailsLikeWrongProof) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+
+	std::vector<std::string> errors;
+	for (auto const uname : {StringView{"owner"}, StringView{"unknown"}}) {
+		auto client = connectUnattached();
+		auto const text = challenge(client, 5, uname);
+		EXPECT_EQ(2U, text.size());
+		auto const proof = (uname == "owner" ? "Password" : "password") + text;
+		auto const response = client.call(styxe::Request::Write{{5, 0}, wrapMemory(proof.data(), proof.size())});
+		ASSERT_TRUE(isError(response));
+		errors.push_back(asString(std::get<styxe::Response::Error>(response).ename));
+	}
+	EXPECT_EQ(errors[0], errors[1]);
+}
+
+TEST_F(TestSession, recordedProofIsOfNoUse) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+	auto const recorded = "password" + challenge(client, 5);
+	ASSERT_TRUE(prove(client, 5, recorded));
+	ASSERT_TRUE(attachWith(client, 5));
+
+	auto thief = connectUnattached();
+	EXPECT_FALSE(attachWith(thief, 5));  // An exchange belongs to its session
+	challenge(thief, 5);
+	EXPECT_FALSE(prove(thief, 5, recorded));
+	EXPECT_FALSE(attachWith(thief, 5));
+}
+
+TEST_F(TestSession, exchangeIsForTheNamesGiven) {
+	createInVfs("tree");
+	_strategy = std::make_unique<ChallengeUsers>();
+	_config.maxAuthFailures = 0;
+	listen();
+	auto client = connectUnattached();
+	ASSERT_TRUE(prove(client, 5, "password" + challenge(client, 5, "owner", "tree")));
+
+	EXPECT_FALSE(attachWith(client, 5, "other", "tree"));
+	EXPECT_FALSE(attachWith(client, 5, "owner", ""));
+	EXPECT_FALSE(attachWith(client, 5, "owner", "*"));
+	EXPECT_TRUE(attachWith(client, 5, "owner", "tree"));
+
+	// Names come from the client: "*" is not a wildcard, or it would authenticate anyone by the rule for "*"
+	challenge(client, 6, "*", "*");
+	EXPECT_FALSE(attachWith(client, 6, "owner", ""));
+}
+
+TEST_F(TestSession, newSessionEndsExchanges) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+	ASSERT_TRUE(prove(client, 5, "password" + challenge(client, 5)));
+	client.negotiate(styxe::kProtocolVersion);
+	EXPECT_FALSE(attachWith(client, 5));
+}
+
+TEST_F(TestSession, attachedSessionCanAuthenticateAgain) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+	ASSERT_TRUE(prove(client, 5, "password" + challenge(client, 5)));
+	ASSERT_TRUE(attachWith(client, 5));
+
+	auto const text = challenge(client, 6);
+	EXPECT_EQ("2?", text);
+	EXPECT_TRUE(isError(client.call(styxe::Request::Auth{6, "owner", ""})));  // The fid is in use
+	EXPECT_TRUE(isError(client.walk(RootFid, 6)));
+	EXPECT_TRUE(prove(client, 6, "password" + text));
+	EXPECT_TRUE(attachWith(client, 6));
+}
+
+TEST_F(TestSession, anotherAttachReplacesTheUser) {
+	listen();
+	auto client = connect();
+	createInRoot(client, "mine");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "mine")));
+
+	// No fid that the first user got is left for the second
+	constexpr styxe::Fid otherRoot = 9;
+	ASSERT_TRUE(is<styxe::Response::Attach>(
+					client.call(styxe::Request::Attach{otherRoot, styxe::kNoFID, "stranger", ""})));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Stat{2})));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Stat{RootFid})));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(otherRoot, 2, "mine")));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Remove{2})));
+}
+
+TEST_F(TestSession, repeatedFailuresCloseTheConnection) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	_config.maxAuthFailures = 2;
+	listen();
+
+	auto client = connectUnattached();
+	EXPECT_FALSE(prove(client, 5, "Password" + challenge(client, 5)));
+	client.negotiate(styxe::kProtocolVersion);  // A new session does not start the count over
+	EXPECT_FALSE(prove(client, 5, "Password" + challenge(client, 5)));
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Auth{6, "owner", ""}));
+
+	// Not even an exchange that was completed before helps
+	auto second = connectUnattached();
+	ASSERT_TRUE(prove(second, 5, "password" + challenge(second, 5)));
+	EXPECT_FALSE(attachWith(second, styxe::kNoFID));
+	EXPECT_FALSE(attachWith(second, 77));
+	EXPECT_TRUE(second.isClosedBy(styxe::Request::Attach{RootFid, 5, "owner", ""}));
+}
+
+TEST_F(TestSession, exchangesAreLimited) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	_config.maxExchanges = 2;
+	_config.maxExchangeSize = 8;
+	listen();
+	auto client = connectUnattached();
+
+	challenge(client, 5);
+	challenge(client, 6);
+	EXPECT_TRUE(isError(client.call(styxe::Request::Auth{7, "owner", ""})));
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{5})));
+	challenge(client, 7);
+
+	// Two bytes were read, so six are left
+	EXPECT_TRUE(prove(client, 7, "passwo"));
+	EXPECT_FALSE(prove(client, 7, "r"));
+	EXPECT_FALSE(prove(client, 6, "password6?"));
+}
+
+TEST_F(TestSession, clientsMustAttachInTime) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	_config.authTimeout = std::chrono::milliseconds{100};
+	listen();
+
+	// However busy a client is
+	auto busy = connectUnattached();
+	auto const giveUpAt = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+	auto isClosed = false;
+	while (!isClosed && std::chrono::steady_clock::now() < giveUpAt) {
+		try {
+			busy.negotiate(styxe::kProtocolVersion);
+		} catch (std::exception const&) {
+			isClosed = true;
+		}
+	}
+	EXPECT_TRUE(isClosed);
+
+	// An exchange has to be completed in time too, but stays valid after that
+	auto client = connectUnattached();
+	ASSERT_TRUE(prove(client, 5, "password" + challenge(client, 5)));
+	ASSERT_TRUE(attachWith(client, 5));
+	auto const text = challenge(client, 6);
+	_iocontext.run_for(std::chrono::milliseconds{200});
+	EXPECT_FALSE(prove(client, 6, "password" + text));
+	EXPECT_TRUE(attachWith(client, 5));
+}
+
+TEST_F(TestSession, onlyExchangesCanBeClunkedBeforeAttach) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = connectUnattached();
+	challenge(client, 5);
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{5})));
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Clunk{5}));
+}
+
+TEST_F(TestSession, exchangeWorksInOtherDialects) {
+	_strategy = std::make_unique<ChallengeUsers>();
+	listen();
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion};
+	client.negotiate(styxe::_9P2000L::kProtocolVersion);
+
+	ASSERT_TRUE(is<styxe::Response::Auth>(
+					client.call(styxe::_9P2000U::Request::Auth{{5, "owner", ""}, styxe::_9P2000U::kNonUid})));
+	auto const text = readAll(client, 5);
+	EXPECT_TRUE(prove(client, 5, "password" + text));
+
+	// The uid is a part of what is proven
+	EXPECT_FALSE(is<styxe::Response::Attach>(
+					 client.call(styxe::_9P2000U::Request::Attach{{RootFid, 5, "owner", ""}, 1})));
+	EXPECT_TRUE(is<styxe::Response::Attach>(
+					client.call(styxe::_9P2000U::Request::Attach{{RootFid, 5, "owner", ""}, styxe::_9P2000U::kNonUid})));
+}
+
+TEST_F(TestSession, peerCredentialsAreThoseOfTheClient) {
+	auto const* account = getpwuid(getuid());  // NOLINT(runtime/threadsafe_fn): tests run on one thread
+	if (!account || account->pw_uid == 0) {
+		GTEST_SKIP() << "needs to run as a user with an account who is not root";
+	}
+	auto const name = std::string{account->pw_name};
+	auto const uid = account->pw_uid;
+
+	_strategy = std::make_unique<Auth::PeerCredentials>(Auth::PeerCredentials::Root::Anyone);
+	listen();
+	EXPECT_TRUE(is<styxe::Response::Attach>(Client{_iocontext, _socketPath}.attach(StringView{name.c_str()})));
+	EXPECT_TRUE(isError(Client{_iocontext, _socketPath}.attach("root")));
+	EXPECT_TRUE(isError(Client{_iocontext, _socketPath}.attach("")));
+
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000U::kProtocolVersion};
+	client.negotiate(styxe::_9P2000U::kProtocolVersion);
+	auto const attachAs = [&](uint32 id) {
+		return is<styxe::Response::Attach>(client.call(
+					styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, StringView{name.c_str()}, ""}, id}));
+	};
+	EXPECT_FALSE(attachAs(0));
+	EXPECT_TRUE(attachAs(uid));
+}
+
+TEST_F(TestSession, networkPeersHaveNoCredentials) {
+	auto acceptor = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect(acceptor.local_endpoint());
+	auto accepted = acceptor.accept();
+	EXPECT_TRUE(peerOf(accepted).user.isNone());
+}
+
+
+#if defined(__linux__)
+
+//----------------------------------------------------------------------------------------------------------------------
+// Files on a disk: a tree of kasofs::HostFS, mounted as "disk"
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+namespace fs = std::filesystem;
+
+/// The user who runs the tests: HostFS serves nobody else.
+struct CurrentUser final : public Auth::Strategy {
+	apsio::Result<kasofs::User> authenticate(Auth::Claim const&) override {
+		return Ok(kasofs::User{getuid(), getgid()});
+	}
+};
+
+
+struct TestDiskSession : public TestSession {
+
+	void SetUp() override {
+		fs::create_directory(_disk);
+		auto maybeDriver = kasofs::HostFS::make(StringView{_disk.c_str()});
+		ASSERT_TRUE(maybeDriver.isOk());
+		auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
+		ASSERT_TRUE(maybeId.isOk());
+		ASSERT_TRUE(_vfs.mount(_vfs.rootId(), "disk", *maybeId).isOk());
+
+		_strategy = std::make_unique<CurrentUser>();
+		listen(false);
+	}
+
+	/// A client whose root is the disk.
+	Client connectToDisk(StringView version = styxe::_9P2000L::kProtocolVersion) {
+		auto client = Client{_iocontext, _socketPath, version};
+		if (!is<styxe::Response::Attach>(client.attach("me", "/disk"))) {
+			throw std::runtime_error("attach");
+		}
+		return client;
+	}
+
+	void put(char const* name, std::string const& content) const { std::ofstream{_disk / name} << content; }
+
+	std::string get(char const* name) const {
+		std::ostringstream content;
+		content << std::ifstream{_disk / name}.rdbuf();
+		return content.str();
+	}
+
+	static styxe::_9P2000L::Response::GetAttr attributesOf(Client& client, styxe::Fid fid) {
+		auto response = client.call(styxe::_9P2000L::Request::GetAttr{fid, styxe::_9P2000L::AttributesMask::GET_ALL});
+		return std::get<styxe::_9P2000L::Response::GetAttr>(response);
+	}
+
+	fs::path _disk{_directory.file("disk")};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestDiskSession, linuxFilesAreThoseOfTheDisk) {
+	put("notes", "hello");
+	auto client = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, LinuxReadWrite})));
+	EXPECT_EQ("hello", readAll(client, 2));
+	ASSERT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 5}, StringView{" you"}.view()})));
+	EXPECT_EQ("hello you", get("notes"));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.call(styxe::_9P2000L::Request::FSync{2})));
+
+	put("notes", "by others");
+	EXPECT_EQ("by others", readAll(client, 2));
+
+	// Created without write permission, as git does it, and still written
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+					client.call(styxe::_9P2000L::Request::LCreate{3, "object", LinuxReadWrite, 0444, 0})));
+	EXPECT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{3, 0}, StringView{"data"}.view()})));
+	EXPECT_EQ("data", get("object"));
+	EXPECT_EQ(0100444U, attributesOf(client, 3).mode);
+
+	styxe::_9P2000L::Request::SetAttr setattr{};
+	setattr.fid = 3;
+	setattr.valid = styxe::_9P2000L::SetAttributesMaks::SET_MTIME | styxe::_9P2000L::SetAttributesMaks::SET_MTIME_SET;
+	setattr.mtime_sec = 1000000000;
+	setattr.mtime_nsec = 987654321;
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.call(setattr)));
+	EXPECT_EQ(1000000000U, attributesOf(client, 3).mtime_sec);
+	EXPECT_EQ(987654321U, attributesOf(client, 3).mtime_nsec);
+
+	auto const stats = client.call(styxe::_9P2000L::Request::StatFS{RootFid});
+	EXPECT_LT(0U, std::get<styxe::_9P2000L::Response::StatFS>(stats).blocks);
+}
+
+TEST_F(TestDiskSession, qidsBelongToTheFiles) {
+	put("a", "1");
+	put("b", "1");
+	auto client = connectToDisk();
+	auto const pathOf = [&](StringView name) {
+		auto const walked = client.walk(RootFid, 2, name);
+		client.call(styxe::Request::Clunk{2});
+		return std::get<styxe::Response::Walk>(walked).qids[0].path;
+	};
+
+	auto const a = pathOf("a");
+	EXPECT_NE(a, pathOf("b"));
+	for (int i = 0; i < 300; ++i) {  // Until the VFS has forgotten about the file
+		auto const name = "file" + std::to_string(i);
+		put(name.c_str(), "");
+		pathOf(StringView{name.c_str()});
+	}
+	EXPECT_EQ(a, pathOf("a"));
+
+	fs::rename(_disk / "a", _disk / "c");
+	EXPECT_EQ(a, pathOf("c"));
+}
+
+TEST_F(TestDiskSession, fidsKeepTheirFiles) {
+	put("notes", "text");
+	fs::create_directories(_disk / "dir" / "sub");
+	auto client = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walkPath(RootFid, 3, {"dir", "sub"})));
+	for (int i = 0; i < 300; ++i) {
+		auto const name = "file" + std::to_string(i);
+		put(name.c_str(), "");
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 4, StringView{name.c_str()})));
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{4})));
+	}
+	EXPECT_EQ(4U, attributesOf(client, 2).size);
+
+	// '..' leads up, but not out of the attached tree
+	auto const root = attributesOf(client, RootFid).qid.path;
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walkPath(3, 5, {"..", ".."})));
+	EXPECT_EQ(root, attributesOf(client, 5).qid.path);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walkPath(3, 6, {"..", "..", "..", ".."})));
+	EXPECT_EQ(root, attributesOf(client, 6).qid.path);
+
+	// The name now belongs to another file: do not remove that one
+	fs::rename(_disk / "notes", _disk / "moved");
+	put("notes", "another");
+	EXPECT_NE(0U, lerror(client.call(styxe::Request::Remove{2})));
+	EXPECT_EQ("another", get("notes"));
+	EXPECT_EQ("text", get("moved"));
+}
+
+TEST_F(TestDiskSession, linuxMovesBetweenDirectories) {
+	put("a", "1");
+	put("b", "2");
+	fs::create_directory(_disk / "dir");
+	put("dir/b", "3");
+	auto client = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "dir")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(
+					client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "b", 2, "b"})));
+	EXPECT_EQ("2", get("dir/b"));
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "a")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::Rename>(client.call(styxe::_9P2000L::Request::Rename{3, 2, "c"})));
+	EXPECT_EQ("1", get("dir/c"));
+
+	EXPECT_EQ(static_cast<uint32>(GenericError::INVAL),
+			  lerror(client.call(styxe::_9P2000L::Request::RenameAt{2, "c", RootFid, "../escaped"})));
+	EXPECT_FALSE(fs::exists(_disk.parent_path() / "escaped"));
+}
+
+TEST_F(TestDiskSession, linuxSymbolicLinksAreTextOnly) {
+	std::ofstream{_directory.file("secret")} << "secret";
+	auto client = connectToDisk();
+	auto const made = client.call(styxe::_9P2000L::Request::Symlink{RootFid, "link", "../secret", 0});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::Symlink>(made));
+	EXPECT_EQ(static_cast<byte>(styxe::QidType::LINK), std::get<styxe::_9P2000L::Response::Symlink>(made).qid.type);
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "link")));
+	EXPECT_EQ(0120000U, attributesOf(client, 2).mode & 0170000U);
+	auto const target = client.call(styxe::_9P2000L::Request::ReadLink{2});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::ReadLink>(target));
+	EXPECT_EQ("../secret", asString(std::get<styxe::_9P2000L::Response::ReadLink>(target).target));
+	EXPECT_NE(0U, lerror(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+	EXPECT_NE(0U, lerror(client.call(styxe::_9P2000L::Request::ReadLink{RootFid})));
+	EXPECT_NE(0U, lerror(client.call(styxe::_9P2000L::Request::Symlink{RootFid, "../out", "x", 0})));
+}
+
+TEST_F(TestDiskSession, linuxListingGoesOnWhileFilesAreRemoved) {
+	constexpr size_t Count = 1000;
+	for (size_t i = 0; i < Count; ++i) {
+		put(("file" + std::to_string(i)).c_str(), "");
+	}
+	fs::create_directory(_disk / "dir");
+
+	auto client = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+	size_t removed = 0;
+	for (uint64 offset = 0;;) {
+		std::vector<std::string> names;
+		auto const listing = client.call(styxe::_9P2000L::Request::ReadDir{2, offset, 1000});
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::ReadDir>(listing));
+		auto const data = std::get<styxe::_9P2000L::Response::ReadDir>(listing).data;
+		if (data.empty()) {
+			break;
+		}
+		for (auto const& entry : styxe::_9P2000L::DirEntryReader{data}) {
+			offset = entry.offset;
+			auto const isDir = entry.qid.type == static_cast<byte>(styxe::QidType::DIR);
+			EXPECT_EQ(isDir ? 4 : 8, entry.type);
+			if (!isDir) {
+				names.push_back(asString(entry.name));
+			}
+		}
+		for (auto const& name : names) {
+			ASSERT_TRUE(is<styxe::_9P2000L::Response::UnlinkAt>(
+							client.call(styxe::_9P2000L::Request::UnlinkAt{RootFid, StringView{name.c_str()}, 0})));
+			removed += 1;
+		}
+	}
+	EXPECT_EQ(Count, removed);
+}
+
+TEST_F(TestDiskSession, baseProtocolServesTheDisk) {
+	ASSERT_EQ(0, chmod(_disk.c_str(), 0750));
+	put("notes", "text");
+	auto client = connectToDisk(styxe::kProtocolVersion);
+
+	// Without a umask of their own, clients rely on the directory to limit the permissions
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::Response::Create>(
+					client.call(styxe::Request::Create{2, "new", 0666, styxe::OpenMode::RDWR})));
+	EXPECT_EQ(fs::perms::none, fs::status(_disk / "new").permissions() & fs::perms::others_all);
+	EXPECT_EQ("new", asString(client.stat(2).name));
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3)));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{3, styxe::OpenMode::READ})));
+	auto const listing = readAll(client, 3, 4096);
+	EXPECT_NE(std::string::npos, listing.find("notes"));
+	EXPECT_NE(std::string::npos, listing.find("new"));
+
+	auto stat = dontTouch();
+	stat.name = "renamed";
+	stat.length = 2;
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 4, "notes")));
+	ASSERT_TRUE(is<styxe::Response::WStat>(client.call(wstat(4, stat))));
+	EXPECT_EQ("te", get("renamed"));
+	EXPECT_EQ("renamed", asString(client.stat(4).name));
+	ASSERT_TRUE(is<styxe::Response::Remove>(client.call(styxe::Request::Remove{4})));
+	EXPECT_FALSE(fs::exists(_disk / "renamed"));
+}
+
+#endif  // __linux__

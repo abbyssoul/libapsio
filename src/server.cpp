@@ -29,12 +29,34 @@ Session::~Session() = default;
 Server::ConnectionListener::~ConnectionListener() = default;
 
 
+apsio::Result<void>
+Server::ConnectionListener::reloadCredentials() {
+	return Ok();
+}
+
+
 static_assert(std::is_move_assignable_v<Server::Config>);
 static_assert(std::is_move_constructible_v<Server::Config>);
 
 
+Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, uint16 ioThreads)
+	: _iocontext{iocontext}
+	, _memManager{memManager}
+	, _vfs{vfs}
+	, _locks{std::make_shared<impl::LockTable>()}
+	, _ioThreads{std::make_shared<impl::IoThreads>(ioThreads)}
+{}
+
+
 apsio::Result<std::shared_ptr<Server::ConnectionListener>>
 Server::listen(DialString endpoint, Config&& config, Observer& sessionObserver) {
+	if (config.maxMessageSize < BaseConfig::MinMessageSize || config.maxMessageSize > BaseConfig::MaxMessageSize) {
+		return makeError(GenericError::INVAL, "listen: maxMessageSize");
+	}
+	if (config.maxRequests == 0) {
+		return makeError(GenericError::INVAL, "listen: maxRequests");
+	}
+
 	auto maybeServer = createServer(endpoint.protocol, *this, sessionObserver, mv(config));
 	if (!maybeServer) {
 		return maybeServer.moveError();

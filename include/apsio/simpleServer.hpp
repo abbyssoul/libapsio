@@ -19,6 +19,9 @@
 
 #include "server.hpp"
 
+#include <memory>
+#include <vector>
+
 namespace apsio {
 
 /**
@@ -32,9 +35,22 @@ struct SimpleServer final :
 
 	SimpleServer(asio::io_context& iocontext,
 				 kasofs::Vfs& vfs,
-				 Solace::MemoryManager& memManager = Solace::getSystemHeapMemoryManager()) noexcept
-		: Server{iocontext, vfs, memManager}
+				 Solace::MemoryManager& memManager = Solace::getSystemHeapMemoryManager(),
+				 Solace::uint16 ioThreads = DefaultIoThreads)
+		: Server{iocontext, vfs, memManager, ioThreads}
 	{}
+
+	/// Terminates the server, @see terminate
+	~SimpleServer() override;
+
+	SimpleServer(SimpleServer const&) = delete;
+	SimpleServer& operator= (SimpleServer const&) = delete;
+
+	/**
+	 * Stop listening and end all sessions. Files opened by the sessions are closed before this returns, so the VFS can
+	 * be destroyed after it. Nothing of this server keeps the IO context busy any more: its run() can return.
+	 */
+	void terminate();
 
 
 	// Connection listeners signals:
@@ -51,12 +67,11 @@ struct SimpleServer final :
 	 * @return A new state of the server
 	 */
 	Result<std::shared_ptr<ConnectionListener>>
-	listen(Solace::DialString endpoint, Config&& config) {
-		return Server::listen(endpoint, Solace::mv(config), *this);
-	}
+	listen(Solace::DialString endpoint, Config&& config);
 
 private:
 	std::vector<std::shared_ptr<Session>> _sessions;
+	std::vector<std::weak_ptr<ConnectionListener>> _listeners;
 };
 
 }  // end of namespace apsio

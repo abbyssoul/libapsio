@@ -30,10 +30,12 @@ class LibapsioConan(ConanFile):
     options = {
         "shared": [True, False],
         "fPIC": [True, False],
+        "with_tls": [True, False],
     }
     default_options = {
         "shared": False,
         "fPIC": True,
+        "with_tls": True,
     }
 
     exports_sources = (
@@ -88,10 +90,13 @@ class LibapsioConan(ConanFile):
         cmake_layout(self)
 
     def requirements(self):
-        self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True)
-        self.requires("libstyxe/[>=0.7 <1, include_prerelease]", transitive_headers=True)
-        self.requires("libkasofs/[>=0.4 <1, include_prerelease]", transitive_headers=True)
+        # Inline code in the public headers uses these libraries, so consumers link them even if libapsio is shared.
+        self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
+        self.requires("libstyxe/[>=0.7 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
+        self.requires("libkasofs/[>=0.4 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
         self.requires("asio/1.38.2", transitive_headers=True)
+        if self.options.with_tls:
+            self.requires("openssl/[>=3.0 <4]")
 
     def validate(self):
         check_min_cppstd(self, self._min_cppstd)
@@ -110,7 +115,10 @@ class LibapsioConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["PKG_CONFIG"] = False
         tc.cache_variables["APSIO_BUILD_TESTS"] = self._with_tests
+        tc.variables["APSIO_BUILD_TESTS"] = self._with_tests
         tc.cache_variables["APSIO_BUILD_EXAMPLES"] = False
+        # In the toolchain, not only in a preset: the Makefile uses no presets
+        tc.variables["APSIO_WITH_TLS"] = bool(self.options.with_tls)
         tc.generate()
 
         CMakeDeps(self).generate()
