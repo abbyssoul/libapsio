@@ -3,8 +3,7 @@
 A `tls:` endpoint encrypts connections and lets in only clients that have a certificate. This guide makes the
 certificates with OpenSSL 3 and serves files to one user. The program is [examples/tls-9p.cpp](../examples/tls-9p.cpp).
 
-There is no program to mount from such a server yet: it is the next step of the
-[plan](proposals/remote-authentication.md#plan).
+Linux mounts from it with `mount.9ps`, a program of the project 9p-serial. See [Mount](#mount).
 
 ## Certificates
 
@@ -42,6 +41,9 @@ has `users-ca.key` can attach as any user but root.
 
 ## Serve
 
+[apsiod](https://github.com/abbyssoul/apsiod) is the daemon to use: it has a configuration file and a systemd service. The example
+program here needs no installation.
+
 ```shell
 make examples
 build/Release/bin/tls-9p tls:127.0.0.1:5640 <directory of the certificates> example.org
@@ -63,6 +65,25 @@ openssl s_client -connect 127.0.0.1:5640 -CAfile servers-ca.crt -verify_return_e
 
 It prints `Verification: OK` and waits for 9P. TLS 1.3 tells a client only after its own handshake if the server refuses
 its certificate, so look at the server's log too.
+
+## Mount
+
+`mount.9ps` does what the Linux kernel can not: it verifies the server, shows the certificate, and encrypts. Build it in
+a checkout of 9p-serial with `make`, and install it with `sudo make -C mount-helper install`. First check that the server
+lets you in. This does not need root, and says what is wrong if something is:
+
+```shell
+mount.9ps localhost:/files /mnt -o cert=user.crt,key=user.key,ca=servers-ca.crt -f
+```
+
+Then mount. Only you can use the mount, unless you add the option `access=any`:
+
+```shell
+sudo mount -t 9ps localhost:/files /mnt -o cert=$PWD/user.crt,key=$PWD/user.key,ca=$PWD/servers-ca.crt
+```
+
+If the connection is lost, unmount and mount again: the kernel does not reconnect. The manual page `mount.9ps(8)` has
+the other options and an example for `/etc/fstab`.
 
 ## Users without an authority
 

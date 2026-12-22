@@ -23,11 +23,16 @@
 #include "asyncConnectionListener.hpp"
 #include "tempDirectory.hpp"
 
+#include <asio/local/datagram_protocol.hpp>
+#include <asio/read.hpp>
+
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace Solace;
 using namespace apsio;
@@ -123,6 +128,33 @@ TEST_F(TestServer, existingFileIsNotRemoved) {
 }
 
 
+TEST_F(TestServer, portOfStoppedServerCanBeUsedAgain) {
+	auto const localhost = asio::ip::address_v4::loopback();
+	uint16 port = 0;
+	{
+		asio::ip::tcp::acceptor stopped{_iocontext, {localhost, 0}};
+		port = stopped.local_endpoint().port();
+		asio::ip::tcp::socket client{_iocontext};
+		client.connect({localhost, port});
+		stopped.accept().close();  // Closing first makes the system remember the connection for a while
+
+		char data;
+		asio::error_code ec;
+		client.read_some(asio::buffer(&data, 1), ec);
+		ASSERT_EQ(asio::error::eof, ec);
+	}
+
+	auto const service = std::to_string(uint32{port});
+	auto const endpoint = DialString{kProtocolTCP, "127.0.0.1", StringView{service.c_str()}};
+	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto maybeListener = server.listen(endpoint, Server::Config{});
+	EXPECT_TRUE(maybeListener.isOk());
+
+	// It is not shared with another server
+	EXPECT_TRUE(server.listen(endpoint, Server::Config{}).isError());
+}
+
+
 TEST_F(TestServer, terminatedListenerRemovesItsSocket) {
 	auto const path = _directory.file("socket");
 	auto server = SimpleServer{_iocontext, _vfs, _memManager};
@@ -141,6 +173,60 @@ TEST_F(TestServer, terminatedListenerRemovesItsSocket) {
 	std::ofstream{path} << "data";
 	EXPECT_TRUE((*maybeListener)->terminate().isOk());
 	EXPECT_TRUE(std::filesystem::exists(path));
+}
+
+
+TEST_F(TestServer, inheritedSocketIsUsed) {
+	auto const path = _directory.file("inherited");
+	auto inherited = asio::local::stream_protocol::acceptor{_iocontext, {path}};
+	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	Server::Config config;
+	config.inheritedSocket = inherited.native_handle();
+	auto maybeListener = server.listen(unixEndpoint("inherited"), mv(config));
+	ASSERT_TRUE(maybeListener.isOk());
+
+	std::vector<char> data;
+	asio::local::stream_protocol::socket client{_iocontext};
+	client.connect({path});
+	client.shutdown(asio::socket_base::shutdown_send);  // The server closes the connection in return
+	auto isEnded = false;
+	asio::async_read(client, asio::dynamic_buffer(data), [&](asio::error_code const& ec, size_t) {
+		isEnded = (ec == asio::error::eof);
+	});
+	_iocontext.restart();
+	for (int i = 0; i < 100 && !isEnded; ++i) {
+		_iocontext.run_one_for(std::chrono::milliseconds{10});
+	}
+	EXPECT_TRUE(isEnded);
+
+	// The socket belongs to someone else, who can go on using it
+	EXPECT_TRUE((*maybeListener)->terminate().isOk());
+	EXPECT_TRUE(std::filesystem::exists(path));
+	asio::error_code ec;
+	asio::local::stream_protocol::socket{_iocontext}.connect({path}, ec);
+	EXPECT_FALSE(ec) << ec.message();
+}
+
+TEST_F(TestServer, inheritedSocketHasToListen) {
+	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto const isListening = [&](AtomValue protocol, int descriptor) {
+		Server::Config config;
+		config.inheritedSocket = descriptor;
+		return server.listen(DialString{protocol, "127.0.0.1", "0"}, mv(config)).isOk();
+	};
+
+	asio::ip::tcp::acceptor tcp{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+	asio::local::stream_protocol::acceptor listening{_iocontext, {_directory.file("listening")}};
+	asio::local::stream_protocol::acceptor bound{_iocontext, asio::local::stream_protocol{}};
+	bound.bind({_directory.file("bound")});
+	asio::local::datagram_protocol::socket datagram{_iocontext, {_directory.file("datagram")}};
+
+	EXPECT_TRUE(isListening(kProtocolUnix, listening.native_handle()));
+	EXPECT_FALSE(isListening(kProtocolUnix, bound.native_handle()));
+	EXPECT_FALSE(isListening(kProtocolUnix, datagram.native_handle()));
+	EXPECT_FALSE(isListening(kProtocolUnix, tcp.native_handle()));
+	EXPECT_FALSE(isListening(kProtocolTCP, tcp.native_handle()));  // Not supported
+	EXPECT_FALSE(isListening(kProtocolUnix, -1));
 }
 
 

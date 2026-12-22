@@ -238,6 +238,13 @@ struct Server {
 		/// Time an attached session may go without a request before its connection is closed. Zero means no limit.
 		std::chrono::milliseconds	idleTimeout{0};
 
+		/**
+		 * A Unix socket that listens already, to be used by a "unix" endpoint instead of making one, such as a socket
+		 * that systemd passes to a service. The listener uses a duplicate of the descriptor. It does not remove the
+		 * file, and other holders of the socket can go on accepting after the listener is terminated.
+		 */
+		Solace::Optional<int>	inheritedSocket{};
+
 		/// Write the type, size and tag of every message to std::clog. This is for debugging: it takes time.
 		bool				logsMessages{false};
 	};
@@ -249,6 +256,18 @@ struct Server {
 
 		/// Required for a "tls" endpoint, and an error for any other.
 		Solace::Optional<TlsConfig>	tls{};
+
+		/**
+		 * Directory of Unix sockets, or empty. If set, a "tls" endpoint does not serve clients itself. It verifies the
+		 * certificate of a client, connects to the socket that has the name of its user, and copies everything
+		 * between them. A server that runs as that user can listen there, so that a single port serves many users
+		 * without a process that has the rights of all of them.
+		 *
+		 * Neither the VFS nor the authentication policy is used then. The other server sees the user that this
+		 * process runs as on its socket: it has to trust that one to have verified the client. Only the administrator
+		 * may be able to change the directory: whoever puts a socket there receives the connections of its user.
+		 */
+		std::string			forwardTo{};
 	};
 
 

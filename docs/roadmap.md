@@ -5,8 +5,9 @@ The next items, in order. Both are needed before libapsio can serve remote clien
 ## 1. Authentication of remote clients
 
 Clients on the same host are verified by what the kernel reports, and clients of a `tls:` endpoint by their
-certificates. See [Authentication](design.md#authentication) and [TLS](design.md#tls). What is missing is a program that
-mounts from such an endpoint, and mounts that several users share.
+certificates. See [Authentication](design.md#authentication) and [TLS](design.md#tls). Linux mounts from the latter with
+`mount.9ps`, see [Mount](tls.md#mount). A server for several users has a process for each. What is missing is mounts
+that several users share.
 
 The [accepted proposal](proposals/remote-authentication.md) has the plan: TLS with client certificates as the main
 mechanism, PAM to check accounts, and dp9ik as an option for Plan 9 networks. It also lists what is needed to be as fast
@@ -14,10 +15,11 @@ as SFTP and NFS.
 
 ### Work items
 
-1. **`mount.9ps` and `apsiod`:** the helper that mounts from a `tls:` endpoint, and a server with a configuration file,
-   in a repository of its own.
-2. **Files of several users.** `kasofs::HostFS` serves the user that the server runs as. A server for more of them needs
-   a process per user, or to change its identity for each request, as NFS servers do.
+1. **`apsiod` and `mount.9ps`** are built: a [daemon](https://github.com/abbyssoul/apsiod) with a configuration file and a
+   systemd service, and the program that mounts from it, in 9p-serial.
+2. **Files of several users** are served by a process for each, behind one port, see
+   [Forwarding](design.md#forwarding). What is left is to avoid the copy, by passing on a connection that the kernel
+   encrypts.
 3. **Guessing across connections.** Failures are counted per connection only. Slow down or lock out an address or a user
    name that keeps failing, without letting an attacker lock out others.
 4. **Several users on one connection.** An `attach` replaces the session's user and tree. 9P allows several at once, one
@@ -27,7 +29,7 @@ as SFTP and NFS.
 ### Done when
 
 - A client that can not prove its identity can not attach over TCP either.
-- CI mounts from a `tls:` endpoint with the Linux kernel's client.
+- CI mounts from a `tls:` endpoint with the Linux kernel's client. `tests/vm` in 9p-serial does it in a virtual machine.
 - A person who knows TLS has reviewed the rules for certificates.
 
 ### Open questions
@@ -38,8 +40,12 @@ None: see the [decisions](proposals/remote-authentication.md#decisions) of the p
 
 Files on disk are served since `kasofs::HostFS`, and several requests at once. What is left to be faster than NFS:
 
-- **Measure NFS** on the same machines, with one and several programs, large and small files. There is no comparison yet.
-- **Fewer requests for small files.** The Linux client asks one thing at a time. See
+- **NFS was measured** in a virtual machine, see apsiod's
+  [comparison](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md). Several readers of large files
+  are about as fast, and small files take 4 to 40 times as long. Two real machines are still to be tried.
+- **Fewer requests for small files.** This matters most. The Linux client asks one thing at a time, 7 for the attributes
+  of one file. A client that does not wait could be as fast as NFS, see the
+  [proposal](proposals/fewer-round-trips.md). For the kernel's client, see
   [caching](design.md#caching-by-the-linux-client) for what it can be told to keep.
 - **Lookups and attributes off the server's thread**, so that a disk that hangs does not stop other clients.
 

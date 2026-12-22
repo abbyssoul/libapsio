@@ -35,8 +35,8 @@ belong to the *connection*, not to the 9P session.
 | Only the certificate's user gets in | Same | `access=<uid>`: other users and root are refused. `uname=root` can not mount. The default mode refuses everyone, as it sends no names |
 | A mount survives a lost connection | Same, restarting the server | **No**: I/O errors until it is mounted anew |
 
-**Not checked:** a mount between two machines, long use of a mount, macOS, Windows, NFS for comparison, and dp9ik
-against 9front.
+**Not checked:** a mount between two machines, long use of a mount, macOS, Windows, and dp9ik against 9front.
+NFS was compared since, see [apsiod](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md).
 
 ## Requirements
 
@@ -110,7 +110,7 @@ server.listen("dp9ik:[::]:17020", config);  // dp9ik, then TLS with the key it g
 ```
 
 A server program reads the same settings from a file. libapsio has no such program today, only examples: customers need
-one, with a name such as `apsiod`. libkvic can parse its file, for example:
+one, with a name such as `apsiod`. libkvic can parse its file, for example (`apsiod.conf(5)` has what was built):
 
 ```
 listen: tls:[::]:5640
@@ -144,6 +144,10 @@ account: pam
 [rfc9289]: https://www.rfc-editor.org/rfc/rfc9289.html
 
 ### Mounting from Linux
+
+*Built since*, in the project 9p-serial, with both ways below. The relay is the default. With libapsio on the same
+machine it was faster for large files (319 MB/s written and 366 read, against 229 and 266 with kTLS), and kTLS for small
+requests (237 µs for a `stat`, against 436). These are single runs in a virtual machine.
 
 A helper `mount.9ps` is needed: it connects, verifies the server, does the handshake, and gives the connection to the
 kernel with `trans=fd`. [tlsclient][tlsclient] does something similar for 9front with `mount.9ptls`. Two ways:
@@ -313,10 +317,10 @@ Each step can be released by itself.
 
 1. **Try it for real.** Done, see [What was checked](#what-was-checked).
 2. **mTLS for users:** the `tls:` endpoint, user certificates, pinned keys, revocation, `TCP_NODELAY`, and messages of 1
-   MiB. Built, see [Serving over TLS](../tls.md). Linux 6.17 can mount from it with a prototype of the helper. A maximum
+   MiB. Built, see [Serving over TLS](../tls.md). Linux 6.17 can mount from it. A maximum
    age of sessions is not included. *Done when* tests cover: no, expired, revoked and foreign certificates, two names, a
    wrong user, plain text sent to a TLS port, a stalled handshake, and the `openssl` client as a second implementation.
-3. **`mount.9ps` and `apsiod`** with its configuration file. *Done when* CI mounts and uses a tree as one user.
+3. **`mount.9ps`**, built, see [Mounting from Linux](#mounting-from-linux), **and `apsiod`** with its configuration file, [built](https://github.com/abbyssoul/apsiod), with a daemon for each user behind one port. *Done when* CI mounts and uses a tree as one user.
 4. **A user per fid, uid lookup, host certificates.** *Done when* two users share a mount and can not use each other's
    files.
 5. **Later answers and the PAM account check.** *Done when* a slow PAM module does not delay other clients.
@@ -354,7 +358,7 @@ person who knows TLS should look at the certificate rules before step 2 is relea
 | Its example accepted dp9ik on the TLS 1.3 endpoint | That needs TLS 1.2 there, and would weaken it. Now an endpoint of its own |
 | A user certificate for `root` was not mentioned | A CA could make anyone root. Refused, unless a rule names it |
 | A shared mount attaches as `nobody` first, which no rule allowed | Documented with the mounts |
-| A server that enables both TLS and `tcp:` is as weak as `tcp:` | Accepted. A rule can require encryption. `apsiod` refuses `tcp:` other than on loopback, unless told otherwise |
+| A server that enables both TLS and `tcp:` is as weak as `tcp:` | Accepted. A rule can require encryption. `apsiod` always refuses `tcp:` |
 | A host certificate is one stolen file away from every user's data | True, as with NFS `sec=sys`. Hence separate CAs, listed users and no uid 0. Must be stated in the documentation |
 | A rule for a name can be avoided by sending only a uid | Real: this is how Linux sends it. Names are looked up first. Until then such claims are refused, as now |
 | PAM in a thread is simpler than a helper process | True, but needs a privileged file server and loads modules into it. Rejected |

@@ -15,7 +15,9 @@ for a disk, one of the server's I/O threads does that, and the session reads the
 - **What is handed over:** only `kasofs::SharedContent`, which does not refer to the VFS, and a buffer that nothing else
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
   has in memory already, as handing it over would take longer than to read it.
-- **Order:** responses are sent as they become ready. A client that needs an order waits for a response first.
+- **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for a
+  response first. Everything else takes effect in the order of arrival, so a client can send `walk`, `open`, `read` and
+  `clunk` of a new fid together, in one round trip.
 - **`flush`** cancels nothing: it is answered after the request it names, as 9P allows.
 - **`version`** ends the session. Work that has not begun is dropped, the rest is waited for, and nothing but the
   `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun.
@@ -54,6 +56,11 @@ attributes and truncation. These are short unless the disk is very slow or not r
 to 65535, and 0 lets the OS choose. The path of a Unix socket must not exist. The listener removes the socket when it
 ends, after checking that the path still names the socket it made.
 
+A Unix endpoint can use a socket that exists already, such as one that systemd passes to a service, with
+`inheritedSocket`. Then the listener leaves its file alone.
+
+A TCP port can be used again at once after a server has stopped (`SO_REUSEADDR`), but not while one listens on it.
+
 An error to accept, such as running out of file descriptors, is reported to `Observer::onError`. The listener tries
 again after a delay that grows from 10 ms to 1 s. It stops only when it is terminated.
 
@@ -80,6 +87,21 @@ changes. Expired certificates do not end a session by themselves.
 
 There are no session tickets and no resumption: each connection verifies the certificate. It also lets the kernel's 9P
 client take over a connection after the handshake, as it understands no TLS message but data.
+
+### Forwarding
+
+A server can only use the files of a disk as the user it runs as. With `Config::forwardTo`, one port can still serve
+many users: the listener does the handshake, and then a `ForwardedSession` connects to the Unix socket that has the name
+of the certificate's user, in the given directory. From then on it copies bytes, and does not read the 9P. The server of
+that user listens there, and does everything else as if the client was local.
+
+- **Trust.** That server sees the forwarding process as its peer. It has to accept that account, for its own user only.
+  Whoever controls the forwarding process can act as any user with a socket, so it should have no other rights.
+- **Names.** A user whose name is not that of a single visible file, or who has no socket, gets no session.
+- **Limits.** `requestTimeout` applies to the handshake, to connecting, and to a client that does not take its
+  responses. Everything else, such as the time to attach, is limited by the server of the user.
+- **Reload** ends connections of certificates that are not accepted any more, as for other TLS sessions.
+- **Cost.** In a virtual machine reads were about 20% slower than without it, and a `stat` took 1.5 times as long.
 
 ## Session states
 

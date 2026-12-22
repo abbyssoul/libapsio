@@ -303,15 +303,13 @@ struct Client {
 
 	styxe::ResponseMessage walkPath(styxe::Fid fid, styxe::Fid newFid, std::initializer_list<StringView> names) {
 		byte pathBuffer[512];
-		auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
-		auto encoder = styxe::Encoder{pathWriter};
-		for (auto name : names) {
-			encoder << name;
-		}
+		return call(walkRequest(pathBuffer, fid, newFid, names));
+	}
 
-		auto const nSegments = static_cast<styxe::WalkPath::size_type>(names.size());
-		auto const path = styxe::WalkPath{nSegments, pathWriter.viewWritten()};
-		return call(styxe::Request::Walk{{fid, newFid}, path});
+	/// Send a walk without waiting for the response.
+	styxe::Tag postWalk(styxe::Fid fid, styxe::Fid newFid, std::initializer_list<StringView> names) {
+		byte pathBuffer[512];
+		return post(walkRequest(pathBuffer, fid, newFid, names));
 	}
 
 	/// Stat of the file that 'fid' names.
@@ -325,6 +323,20 @@ struct Client {
 	}
 
 private:
+	/// A walk whose path is kept in 'pathBuffer'.
+	template <size_t N>
+	static styxe::Request::Walk
+	walkRequest(byte (&pathBuffer)[N], styxe::Fid fid, styxe::Fid newFid, std::initializer_list<StringView> names) {
+		auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
+		auto encoder = styxe::Encoder{pathWriter};
+		for (auto name : names) {
+			encoder << name;
+		}
+
+		auto const nSegments = static_cast<styxe::WalkPath::size_type>(names.size());
+		return styxe::Request::Walk{{fid, newFid}, styxe::WalkPath{nSegments, pathWriter.viewWritten()}};
+	}
+
 	asio::io_context&					_iocontext;
 	asio::local::stream_protocol::socket	_socket;
 	StringView							_version;
@@ -1400,6 +1412,90 @@ TEST_F(TestSession, linuxFileLifecycle) {
 	EXPECT_EQ(static_cast<uint32>(GenericError::NOENT), lerror(client.walk(RootFid, 3, "renamed")));
 }
 
+// Clients can save round trips by sending requests that depend on each other without waiting. They choose the fids, so
+// they can name in advance what a walk is going to find.
+TEST_F(TestSession, requestsSentTogetherTakeEffectInOrder) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	createInVfs("dir");
+
+	client.postWalk(RootFid, 2, {"dir"});
+	client.post(styxe::_9P2000L::Request::LCreate{2, "notes", LinuxReadWrite, 0644, 0});
+	client.post(styxe::Request::Write{{2, 0}, StringView{"hello"}.view()});
+	client.post(styxe::Request::Clunk{2});
+	client.post(styxe::_9P2000L::Request::RenameAt{RootFid, "dir", RootFid, "renamed"});
+	client.postWalk(RootFid, 2, {"renamed", "notes"});  // The same fid again
+	client.post(styxe::_9P2000L::Request::GetAttr{2, styxe::_9P2000L::AttributesMask::GET_ALL});
+	client.post(styxe::_9P2000L::Request::LOpen{2, 0});
+	client.post(styxe::Request::Read{2, 0, 64});
+	auto const last = client.post(styxe::Request::Clunk{2});
+
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LCreate>(client.receive()));
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(client.receive()));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.receive()));
+	auto const attributes = client.receive();
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(attributes));
+	EXPECT_EQ(5U, std::get<styxe::_9P2000L::Response::GetAttr>(attributes).size);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.receive()));
+	auto const read = client.receive();
+	ASSERT_TRUE(is<styxe::Response::Read>(read));
+	EXPECT_EQ(StringView{"hello"}.view(), std::get<styxe::Response::Read>(read).data);
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.receive()));
+	EXPECT_EQ(last, client.receivedTag());
+}
+
+TEST_F(TestSession, requestsThatFollowAFailedWalkAreErrors) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	createInVfs("dir");
+
+	auto const sendTheRest = [&client]() {
+		client.post(styxe::_9P2000L::Request::GetAttr{2, styxe::_9P2000L::AttributesMask::GET_ALL});
+		client.post(styxe::_9P2000L::Request::LOpen{2, 0});
+		client.post(styxe::Request::Read{2, 0, 64});
+		client.post(styxe::Request::Clunk{2});
+	};
+
+	client.postWalk(RootFid, 2, {"missing"});
+	sendTheRest();
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOENT), lerror(client.receive()));
+	for (int i = 0; i < 4; ++i) {
+		EXPECT_NE(0U, lerror(client.receive())) << i;
+	}
+
+	// This walk finds only the first name, which is not an error in 9P, but gives no fid either
+	client.postWalk(RootFid, 2, {"dir", "missing"});
+	sendTheRest();
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.receive()));
+	for (int i = 0; i < 4; ++i) {
+		EXPECT_NE(0U, lerror(client.receive())) << i;
+	}
+
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "dir")));
+}
+
+TEST_F(TestSession, moreRequestsCanBeSentTogetherThanAreWorkedOn) {
+	_config.maxRequests = 2;
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	createInVfs("dir");
+
+	constexpr int Count = 100;
+	for (styxe::Fid fid = 10; fid < 10 + Count; ++fid) {
+		client.postWalk(RootFid, fid, {"dir"});
+		client.post(styxe::_9P2000L::Request::GetAttr{fid, styxe::_9P2000L::AttributesMask::GET_ALL});
+		client.post(styxe::Request::Clunk{fid});
+	}
+	for (int i = 0; i < Count; ++i) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.receive())) << i;
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive())) << i;
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.receive())) << i;
+	}
+}
+
 TEST_F(TestSession, linuxDirectories) {
 	listen();
 	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
@@ -2270,6 +2366,20 @@ TEST_F(TestSlowDisk, requestsAreAnsweredAsTheyAreDone) {
 	_disk->release({1});
 	EXPECT_EQ("1111", receiveData(client));
 	EXPECT_EQ(first, client.receivedTag());
+}
+
+TEST_F(TestSlowDisk, clunkDoesNotBreakAnEarlierRead) {
+	listen();
+	createInVfs("dir");
+	auto client = open();
+	auto const read = beginRead(client, 1);
+
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "dir")));  // The fid can be used for another file
+
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_EQ(read, client.receivedTag());
 }
 
 TEST_F(TestSlowDisk, flushIsAnsweredAfterItsRequest) {

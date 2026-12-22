@@ -98,6 +98,14 @@ startAcceptor(asio::local::stream_protocol::acceptor& acceptor, Solace::DialStri
 Solace::Result<SocketFile, asio::error_code>
 startAcceptor(asio::ip::tcp::acceptor& acceptor, Solace::DialString const& endpoint, int backlog);
 
+/// Accept connections of a Unix socket that listens already. The descriptor stays the caller's.
+asio::error_code
+adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int descriptor);
+
+/// Not supported: an error.
+asio::error_code
+adoptSocket(asio::ip::tcp::acceptor& acceptor, int descriptor);
+
 
 /// Send small messages at once instead of waiting for more: a client may wait for them before it sends anything.
 void sendWithoutDelay(asio::ip::tcp::socket& connection) noexcept;
@@ -108,8 +116,14 @@ inline void sendWithoutDelay(asio::local::stream_protocol::socket&) noexcept {}
 template<typename ProtocolType>
 struct Transport {
 	using Accepted = typename ProtocolType::socket;
+	using SessionType = AsyncSession<ProtocolType>;
 
-	Accepted wrap(Accepted&& connection) { return Solace::mv(connection); }
+	Result<std::shared_ptr<SessionType>>
+	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
+		return spawnSession<ProtocolType>(Solace::mv(connection), server, Solace::mv(authPolicy), observer, config,
+										  Solace::mv(connectionToken));
+	}
 
 	/// Read the settings again and apply them to sessions.
 	template <typename Sessions>
@@ -126,6 +140,7 @@ struct AsyncServer final :
 {
 	using Acceptor = typename ProtocolType::acceptor;
 	using Accepted = typename Transport<ProtocolType>::Accepted;
+	using SessionType = typename Transport<ProtocolType>::SessionType;
 
 	// Non copy-constructable
 	AsyncServer(AsyncServer const&) = delete;
@@ -143,14 +158,11 @@ struct AsyncServer final :
 
 	Result<void>
 	listen(Solace::DialString ds) override {
-		auto startResult = startAcceptor(_acceptor, ds, _config.backlog);
-		if (!startResult) {
+		if (auto const ec = openAcceptor(ds)) {
 			asio::error_code ignored;
 			_acceptor.close(ignored);
-			return fromAsioError(startResult.getError());
+			return fromAsioError(ec);
 		}
-
-		_socketFile = startResult.moveResult();
 
 		// The text of the endpoint is the caller's: keep a copy for the observer
 		_address.assign(ds.address.data(), ds.address.size());
@@ -178,7 +190,7 @@ struct AsyncServer final :
 
 	Result<void>
 	reloadCredentials() override {
-		std::vector<std::shared_ptr<AsyncSession<ProtocolType>>> sessions;
+		std::vector<std::shared_ptr<SessionType>> sessions;
 		for (auto const& weakSession : _sessions) {
 			if (auto session = weakSession.lock()) {
 				sessions.push_back(Solace::mv(session));
@@ -189,6 +201,20 @@ struct AsyncServer final :
 	}
 
 protected:
+
+	asio::error_code openAcceptor(Solace::DialString const& ds) {
+		if (_config.inheritedSocket) {
+			return adoptSocket(_acceptor, *_config.inheritedSocket);
+		}
+
+		auto startResult = startAcceptor(_acceptor, ds, _config.backlog);
+		if (!startResult) {
+			return startResult.getError();
+		}
+
+		_socketFile = startResult.moveResult();
+		return {};
+	}
 
 	void doAccept() {
 		_acceptor.async_accept([self = shared_from_this(), this] (asio::error_code const& ec, Accepted&& peer) {
@@ -225,8 +251,7 @@ protected:
 		}
 
 		sendWithoutDelay(peer);
-		auto session = spawnSession<ProtocolType>(_transport.wrap(Solace::mv(peer)), server(), authPolicy(), observer(),
-												  _config, _connectionToken);
+		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, _connectionToken);
 		if (!session) {
 			observer().onError(_boundTo, session.getError());
 			return;
@@ -261,7 +286,7 @@ private:
 
 	asio::steady_timer			_retryTimer;
 	Delay						_retryDelay{MinRetryDelay};
-	std::vector<std::weak_ptr<AsyncSession<ProtocolType>>>	_sessions;
+	std::vector<std::weak_ptr<SessionType>>	_sessions;
 	std::shared_ptr<void>		_connectionToken{std::make_shared<char>()};
 
 	std::string					_address;

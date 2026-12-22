@@ -18,6 +18,7 @@ libapsio puts the family together: [libstyxe](https://github.com/abbyssoul/libst
 [Asio](https://think-async.com/Asio/) does the asynchronous network I/O. An application builds a `kasofs::Vfs`, hands it
 to an `apsio::SimpleServer` and listens on a dial string such as `tcp:127.0.0.1:5640`. See [Quickstart](#quickstart) for
 a complete program, and [docs/design.md](docs/design.md) for how the server works.
+[apsiod](https://github.com/abbyssoul/apsiod) is a daemon built with it, to share files with other computers.
 
 - **Protocols.** Each connection negotiates 9P2000 or one of its extensions; an unknown "9P2000.x" proposal falls
   back to 9P2000. Errors are reported the way the dialect expects: a message, an errno code, or both.
@@ -87,8 +88,9 @@ a complete program, and [docs/design.md](docs/design.md) for how the server work
   understand an error, and a fuzzer or an attacker should not get server resources or feedback. A well-formed
   request that fails, such as a walk to a missing file, is answered with an error and the session goes on.
 
-Not implemented yet: moving files between directories in memory, and session resumption for 9P2000.e. A program to mount from a
-`tls:` endpoint, several users on one connection and full IPv6 support come next: see the [roadmap](docs/roadmap.md).
+Not implemented yet: moving files between directories in memory, and session resumption for 9P2000.e. A server
+with a configuration file, several users on one connection and full IPv6 support come next: see the
+[roadmap](docs/roadmap.md). Linux mounts from a `tls:` endpoint with [`mount.9ps`](docs/tls.md#mount).
 
 ## Quickstart
 

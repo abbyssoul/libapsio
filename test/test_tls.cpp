@@ -21,6 +21,7 @@
 #include <apsio/simpleServer.hpp>    // Class being tested.
 
 #include "asio_utils.hpp"
+#include "forwardedSession.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
 
@@ -35,6 +36,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -235,6 +237,7 @@ struct TestTls : public ::testing::Test {
 		static_cast<Server::BaseConfig&>(config) = _config;
 		config.authPolicy = Auth::Policy{maybeRules.moveResult()};
 		config.tls = TlsConfig{_tls};
+		config.forwardTo = _forwardTo;
 		return _apsio.listen(DialString{kProtocolTLS, "127.0.0.1", port}, mv(config));
 	}
 
@@ -273,6 +276,8 @@ struct TestTls : public ::testing::Test {
 
 	std::string file(char const* name) const { return _directory.file(name); }
 
+	void expectLargeMessagesAreServed();
+
 	static pki::Identity makeAuthority(char const* name) {
 		auto spec = pki::Spec{};
 		spec.commonName = name;
@@ -298,6 +303,7 @@ struct TestTls : public ::testing::Test {
 	SimpleServer		_apsio{_iocontext, _vfs};
 
 	TlsConfig							_tls;
+	std::string							_forwardTo;
 	Server::BaseConfig					_config;
 	std::unique_ptr<Auth::Strategy>		_strategy{std::make_unique<Auth::CertificateUsers>()};
 	std::shared_ptr<Server::ConnectionListener>	_listener;
@@ -606,14 +612,14 @@ TEST_F(TestTls, memoryForLargeMessagesIsTakenWhenNegotiated) {
 	EXPECT_GE(memory.size() - before, 2 * LargeMessage);
 }
 
-TEST_F(TestTls, largeMessagesAreServed) {
+void
+TestTls::expectLargeMessagesAreServed() {
 	auto const maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(4 * LargeMessage);
 	ASSERT_TRUE(maybeRamFs.isOk());
 	auto const root = kasofs::User{0, 0};
 	auto const maybeFile = _vfs.mknode(_vfs.rootId(), "large", *maybeRamFs, kasofs::RamFS::kNodeType, root,
 									   kasofs::FilePermissions{0666});
 	ASSERT_TRUE(maybeFile.isOk());
-	listen();
 
 	auto const mine = issueFor(_me);
 	auto client = connect(&mine);
@@ -636,6 +642,161 @@ TEST_F(TestTls, largeMessagesAreServed) {
 	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client.call(styxe::Request::Read{2, 0, LargeMessage}));
 	ASSERT_EQ(content.size() + sizeof(uint32), client.payloadSize);
 	EXPECT_EQ(0, memcmp(content.data(), client.payload() + sizeof(uint32), content.size()));
+}
+
+TEST_F(TestTls, largeMessagesAreServed) {
+	listen();
+	expectLargeMessagesAreServed();
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Forwarding
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A TLS endpoint that passes connections on, and the server of one user.
+struct TestForwarding : public TestTls {
+	void SetUp() override {
+		TestTls::SetUp();
+		_forwardTo = file("sockets");
+		std::filesystem::create_directory(_forwardTo);
+		_strategy = std::make_unique<Auth::DenyAll>();  // It has no say
+	}
+
+	/// Listen as the server of a user.
+	void serve(std::string const& user) {
+		auto maybeRules = makeArrayOf<Auth::Policy::ACL>(
+			Auth::Policy::ACL{{"*", "*"}, std::make_unique<Auth::PeerCredentials>()});
+		auto config = Server::Config{};
+		config.authPolicy = Auth::Policy{maybeRules.moveResult()};
+		auto const path = _forwardTo + '/' + user;
+		auto maybeListener = _apsio.listen(DialString{kProtocolUnix, asView(path), {}}, mv(config));
+		ASSERT_TRUE(maybeListener.isOk());
+		_backend = maybeListener.moveResult();
+	}
+
+	std::shared_ptr<Server::ConnectionListener>	_backend;
+};
+
+}  // namespace
+
+
+TEST_F(TestForwarding, userReachesTheirServerOnly) {
+	serve(_me);
+	listen();
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+	EXPECT_EQ(Outcome::Refused, attachWith(issueFor(_me), "root"));  // By the server of the user
+
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("other"), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("../sockets/" + _me), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("./" + _me), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(std::string(150, 'x')), _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));  // Signed by itself
+	EXPECT_EQ(Outcome::NoSession, connect(nullptr).attach(_me));
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+}
+
+TEST_F(TestForwarding, nameOfSocketIsOneFile) {
+	for (auto const* const name : {"alice", "a.b", "a-b_c", "ALICE", "a\\b", "\xc3\xa9"}) {
+		EXPECT_TRUE(impl::isSocketName(name)) << name;
+	}
+	for (auto const* const name : {"", ".", "..", ".hidden", "a/b", "/a", "a/", "a\nb", "\x1b[2J", "a\x7f"}) {
+		EXPECT_FALSE(impl::isSocketName(name)) << name;
+	}
+}
+
+TEST_F(TestForwarding, largeMessagesAreForwarded) {
+	serve(_me);
+	listen();
+	expectLargeMessagesAreServed();
+}
+
+TEST_F(TestForwarding, eachSideNoticesTheEndOfTheOther) {
+	_config.maxConnections = 1;
+	serve(_me);
+	listen();
+	auto const mine = issueFor(_me);
+	auto const& memory = getSystemHeapMemoryManager();
+	auto const before = memory.size();
+	{
+		auto client = connect(&mine);
+		ASSERT_EQ(Outcome::Attached, client.attach(_me));
+		EXPECT_GT(memory.size(), before);
+	}
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() == before; }));  // Both sessions have ended
+
+	auto client = connect(&mine);  // The only place is free again
+	ASSERT_EQ(Outcome::Attached, client.attach(_me));
+	EXPECT_EQ(0, client.call(styxe::Request::Version{16, styxe::kProtocolVersion}));  // Ends the session of the user
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() == before; }));
+}
+
+TEST_F(TestForwarding, reloadEndsSessionsOfRevokedCertificates) {
+	auto const revoked = issueFor(_me);
+	auto const good = issueFor(_me);
+	pki::writeRevoked(file("revoked"), _authority, {});
+	_tls.revocationListFile = file("revoked");
+	serve(_me);
+	listen();
+
+	auto first = connect(&revoked);
+	auto second = connect(&good);
+	ASSERT_EQ(Outcome::Attached, first.attach(_me));
+	ASSERT_EQ(Outcome::Attached, second.attach(_me));
+
+	std::remove(file("revoked").c_str());
+	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
+	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	EXPECT_FALSE(first.isAlive());
+	EXPECT_TRUE(second.isAlive());
+}
+
+TEST_F(TestForwarding, stalledHandshakeIsEnded) {
+	_config.requestTimeout = std::chrono::milliseconds{300};
+	_config.maxConnections = 1;
+	serve(_me);
+	listen();
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect({asio::ip::address_v4::loopback(), _port});
+
+	char buffer;
+	auto const end = outcomeOf(_iocontext, [&](auto handler) {
+		client.async_read_some(asio::buffer(&buffer, 1), handler);
+	});
+	ASSERT_TRUE(end);
+	EXPECT_TRUE(*end);
+
+	auto const mine = issueFor(_me);
+	auto idle = connect(&mine);
+	ASSERT_EQ(Outcome::Attached, idle.attach(_me));
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{500});
+	EXPECT_TRUE(idle.isAlive());  // Only the server of the user limits how long it can be idle
+}
+
+TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
+	_config.requestTimeout = std::chrono::milliseconds{300};
+	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}};
+	listen();
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+	auto connection = asio::local::stream_protocol::socket{_iocontext};
+	ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
+
+	// Send for as long as somebody takes it
+	auto const content = std::vector<char>(64 * 1024 * 1024);
+	auto const end = outcomeOf(_iocontext, [&](auto handler) {
+		asio::async_write(connection, asio::buffer(content), handler);
+	});
+	ASSERT_TRUE(end);
+	EXPECT_TRUE(*end);
+}
+
+TEST_F(TestForwarding, needsTls) {
+	auto config = Server::Config{};
+	config.forwardTo = _forwardTo;
+	EXPECT_TRUE(_apsio.listen(DialString{kProtocolTCP, "127.0.0.1", "0"}, mv(config)).isError());
 }
 
 

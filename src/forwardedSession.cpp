@@ -1,0 +1,253 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+#include "forwardedSession.hpp"
+
+#include "asio_utils.hpp"
+
+#include <solace/output_utils.hpp>
+
+#include <asio/write.hpp>
+
+#include <sys/un.h>  // sockaddr_un
+
+#include <algorithm>
+#include <iostream>
+
+using namespace Solace;
+using namespace apsio;
+using namespace apsio::impl;
+
+
+bool
+impl::isSocketName(std::string const& user) noexcept {
+	return !user.empty() && user.front() != '.' &&
+		   std::none_of(user.begin(), user.end(), [](char c) {
+			   return c == '/' || static_cast<unsigned char>(c) < ' ' || c == '\x7f';
+		   });
+}
+
+
+ForwardedSession::ForwardedSession(TlsSocket&& client,
+								   std::string directory,
+								   Server& server,
+								   std::shared_ptr<Auth::Policy> authPolicy,
+								   Observer& observer,
+								   std::chrono::milliseconds timeout,
+								   std::shared_ptr<void> connectionToken,
+								   MemoryResource&& requests,
+								   MemoryResource&& responses)
+	: Session{server, mv(authPolicy), observer}
+	, _client{mv(client)}
+	, _backend{server.iocontext()}
+	, _deadline{server.iocontext()}
+	, _timeout{timeout}
+	, _directory{mv(directory)}
+	, _connectionToken{mv(connectionToken)}
+	, _requests{mv(requests)}
+	, _responses{mv(responses)}
+{}
+
+
+apsio::Result<std::shared_ptr<ForwardedSession>>
+ForwardedSession::make(TlsSocket&& client,
+					   std::string directory,
+					   Server& server,
+					   std::shared_ptr<Auth::Policy> authPolicy,
+					   Observer& observer,
+					   Server::BaseConfig const& config,
+					   std::shared_ptr<void> connectionToken) {
+	auto requests = server.memoryManager().allocate(BufferSize);
+	if (!requests) {
+		return requests.moveError();
+	}
+	auto responses = server.memoryManager().allocate(BufferSize);
+	if (!responses) {
+		return responses.moveError();
+	}
+
+	auto session = std::make_shared<ForwardedSession>(mv(client), mv(directory), server, mv(authPolicy), observer,
+													  config.requestTimeout, mv(connectionToken),
+													  requests.moveResult(), responses.moveResult());
+	return apsio::Result<std::shared_ptr<ForwardedSession>>{types::okTag, mv(session)};
+}
+
+
+void
+ForwardedSession::start() {
+	expectProgress();
+	_client.asyncAccept([self = shared_from_this(), this](asio::error_code const& ec) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec) {
+			terminate("handshake", ec);
+			return;
+		}
+
+		_client.identifyPeer();
+		connect();
+	});
+}
+
+
+void
+ForwardedSession::connect() {
+	auto const& user = _client.user();
+	auto const path = _directory + '/' + user;
+	if (!isSocketName(user) || path.size() >= sizeof(sockaddr_un::sun_path)) {
+		std::clog << "Forwarding refused: a user can not have this name" << std::endl;
+		terminate();
+		return;
+	}
+
+	expectProgress();
+	_backend.async_connect(asio::local::stream_protocol::endpoint{path},
+						   [self = shared_from_this(), this, path](asio::error_code const& ec) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec) {
+			std::clog << "Forwarding refused: user '" << _client.user() << "' has no server at '" << path << "': "
+					  << ec.message() << std::endl;
+			terminate();
+			return;
+		}
+
+		std::clog << "Forwarding user '" << _client.user() << "' to '" << path << '\'' << std::endl;
+		cancelDeadline();
+		copyRequests();
+		copyResponses();
+	});
+}
+
+
+void
+ForwardedSession::copyRequests() {
+	_client.async_read_some(asio_buffer(_requests.view()),
+							[self = shared_from_this(), this](asio::error_code const& ec, std::size_t size) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec) {
+			terminate("client", ec);
+			return;
+		}
+
+		// There is no time limit: the other server takes no more requests while it is busy, and has limits of its own
+		asio::async_write(_backend, asio::buffer(_requests.view().dataAddress(), size),
+						  [self, this](asio::error_code const& writeError, std::size_t) {
+			// If the other server has closed the connection, its last responses still have to reach the client
+			if (!_isTerminated && !writeError) {
+				copyRequests();
+			}
+		});
+	});
+}
+
+
+void
+ForwardedSession::copyResponses() {
+	_backend.async_read_some(asio_buffer(_responses.view()),
+							 [self = shared_from_this(), this](asio::error_code const& ec, std::size_t size) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec) {
+			terminate("server of the user", ec);
+			return;
+		}
+
+		expectProgress();
+		asio::async_write(_client, asio::buffer(_responses.view().dataAddress(), size),
+						  [self, this](asio::error_code const& writeError, std::size_t) {
+			if (_isTerminated) {
+				return;
+			}
+			if (writeError) {
+				terminate("client", writeError);
+				return;
+			}
+
+			cancelDeadline();
+			copyResponses();
+		});
+	});
+}
+
+
+void
+ForwardedSession::expectProgress() {
+	_deadlineId += 1;  // A wait that has expired already, but whose handler has yet to run, does not count
+	if (_timeout.count() == 0) {
+		return;
+	}
+
+	_deadline.expires_after(_timeout);
+	_deadline.async_wait([weakSelf = weak_from_this(), this, id = _deadlineId](asio::error_code const& ec) {
+		auto const self = weakSelf.lock();
+		if (self && !ec && !_isTerminated && id == _deadlineId) {
+			terminate("client", asio::error::timed_out);
+		}
+	});
+}
+
+
+void
+ForwardedSession::cancelDeadline() {
+	_deadlineId += 1;
+	_deadline.cancel();
+}
+
+
+void
+ForwardedSession::recheckPeer(TlsContext const& credentials) {
+	if (!_isTerminated && !_client.isAcceptedBy(credentials)) {
+		std::clog << "Forwarding ended: the certificate of '" << _client.user() << "' is not accepted any more"
+				  << std::endl;
+		terminate();
+	}
+}
+
+
+void
+ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
+	if (ec != asio::error::eof && ec != asio::error::operation_aborted && !TlsSocket::isEndOfStream(ec)) {
+		std::clog << "Forwarding ended: " << activity << ": " << ec.message() << std::endl;
+	}
+	terminate();
+}
+
+
+apsio::Result<void>
+ForwardedSession::terminate() {
+	if (_isTerminated) {
+		return Ok();
+	}
+	_isTerminated = true;
+
+	cancelDeadline();
+	_connectionToken.reset();
+	observer().onSessionTerminated(shared_from_this());
+
+	asio::error_code ec;
+	_backend.close(ec);
+	_client.close(ec);
+	if (ec) {
+		return fromAsioError(ec);
+	}
+
+	return Ok();
+}
