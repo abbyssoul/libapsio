@@ -359,6 +359,9 @@ struct RequestSlot {
 	styxe::Tag				waitsFor{styxe::kNoTag};
 	Solace::MemoryView		response{};
 	std::atomic<bool>		isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
+	bool					isWriting{false};  //!< What it works on is a write
+	std::optional<FileWork>	heldWork{};  //!< Work that has to wait for the writes in heldBy
+	std::vector<RequestSlot const*>	heldBy{};
 };
 
 
@@ -736,7 +739,7 @@ protected:
 		auto& outcome = *maybeOutcome;
 		slot.response = outcome.response;
 		if (outcome.work) {
-			startWork(slot, Solace::mv(*outcome.work));
+			startWorkInOrder(slot, Solace::mv(*outcome.work));
 			doRead();
 		} else if (outcome.sendAfter) {
 			slot.waitsFor = *outcome.sendAfter;
@@ -744,6 +747,44 @@ protected:
 			doRead();
 		} else {
 			sendResponse(slot);  // The next request is read when it is sent
+		}
+	}
+
+	/// Start work, or hold it back: fsync covers the writes that arrived before it, so clients need not wait for those.
+	void startWorkInOrder(RequestSlot& slot, FileWork&& work) {
+		slot.isWriting = (work.reply == FileWork::Reply::Write);
+		slot.heldBy.clear();
+		if (work.reply == FileWork::Reply::FSync) {
+			for (auto const& other : _slots) {
+				if (other->state == RequestSlot::State::Working && other->isWriting) {
+					slot.heldBy.push_back(other.get());
+				}
+			}
+		}
+
+		if (slot.heldBy.empty()) {
+			startWork(slot, Solace::mv(work));
+		} else {
+			slot.state = RequestSlot::State::Working;
+			slot.heldWork = Solace::mv(work);
+		}
+	}
+
+	/// Start what was held back only by a write that is done now.
+	void startWorkHeldBy(RequestSlot const& written) {
+		for (auto const& slot : _slots) {
+			auto& writes = slot->heldBy;
+			auto const found = std::find(writes.begin(), writes.end(), &written);
+			if (!slot->heldWork || found == writes.end()) {
+				continue;
+			}
+
+			writes.erase(found);
+			if (writes.empty()) {
+				auto work = Solace::mv(*slot->heldWork);
+				slot->heldWork.reset();
+				startWork(*slot, Solace::mv(work));
+			}
 		}
 	}
 
@@ -784,7 +825,10 @@ protected:
 	/// Do not begin work that waits for a thread, nor answer the requests that are worked on.
 	void abandonWork() noexcept {
 		for (auto const& slot : _slots) {
-			if (slot->state == RequestSlot::State::Working) {
+			if (slot->heldWork) {
+				slot->heldWork.reset();
+				slot->state = RequestSlot::State::Free;
+			} else if (slot->state == RequestSlot::State::Working) {
 				slot->isAbandoned = true;
 			} else if (slot->state == RequestSlot::State::Waiting) {
 				slot->state = RequestSlot::State::Free;
@@ -815,6 +859,7 @@ protected:
 			sendResponse(slot);
 		}
 
+		startWorkHeldBy(slot);
 		if (_workCount == 0 && _whenWorkIsDone && !_isTerminated) {
 			auto const next = Solace::exchange(_whenWorkIsDone, nullptr);
 			next();

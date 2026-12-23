@@ -1,6 +1,6 @@
 # Proposal: a client that does not wait
 
-**Status:** for discussion, December 2026. Nothing is built. The measurements below are of existing code.
+**Status:** accepted as an experiment, December 2026. Steps 1 and 2 of the plan are done, see [Results](#results).
 
 ## The problem
 
@@ -80,16 +80,43 @@ For the server, two promises would become part of its interface, with tests:
 - A request for a fid that does not exist gets an error and does not end the session, as the client could not know. This
   differs from ill-formed requests, which still close the connection.
 
+A third was added after the trial: `fsync` waits for the writes that arrived before it on the same connection, so a client
+can send it right behind them. 9P does not ask for this, so a client must not rely on it with an unknown server.
+
 `maxRequests` is 8 for each session. The trial worked with 600 waiting in the socket, but a client needs to know how
 much it may send. Until then it has to keep reading replies while it writes.
+
+## Results
+
+The [client](https://github.com/abbyssoul/apsiod/blob/master/experiments/fuse/README.md) exists, and writes too. It speaks
+9P2000.L as it is. The [figures](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#a-client-that-does-not-wait)
+are from one virtual machine, with files in memory.
+
+- **The limit of step 2 is met.** With 0.7 ms, opening and reading a small file takes 0.5 times as long as with encrypted
+  NFS, listing a tree 0.5 times, and one reader gets 104%.
+- **The wire format was not the problem.** Sending together was enough, with the server as it was.
+- **What a server promises matters next.** With the promise about `fsync`, a new file that is on the disk when it is
+  closed costs the same as with NFS, one round trip less than before.
+
+### Next experiments, the most promising first
+
+1. **`Tsetattr` after the writes before it.** `tar` and `cp -p` set the time before they close a file. The client waits
+   for the writes first, one round trip for each file, and is slower than NFS there when it syncs. Holding back a
+   `Tsetattr` must not let a later `Tgetattr` pass it, so this is more than what was done for `fsync`.
+2. **Announce the promises**, in the version string for example. Without it, a client loses data if it trusts the wrong
+   server. This is the first departure from strict 9P2000.L, and clients that do not know it are not affected.
+3. **Hear about changes.** A `Tread` on a special file that is answered when something changes lets a client remember
+   for longer than 3 seconds, and be more correct than NFS at the same time.
+4. **Less work for each operation** on fast networks: FUSE over io_uring, several connections.
+5. **QUIC**, now that a client sends several requests at once. For networks that lose packets.
 
 ## Plan
 
 Each step can end the plan, and costs less than what follows.
 
-1. **Fix the promises.** Tests in `test_session.cpp` for requests sent together, with 9P2000.L: success, a walk that
+1. **Fix the promises** (done). Tests in `test_session.cpp` for requests sent together, with 9P2000.L: success, a walk that
    fails halfway, a read followed by `Tclunk`, more requests than `maxRequests`.
-2. **A trial of FUSE**, thrown away afterwards: read-only, `lookup`, `getattr`, `readdirplus`, `open` and `read`, over TLS.
+2. **A trial of FUSE** (done), thrown away afterwards: read-only, `lookup`, `getattr`, `readdirplus`, `open` and `read`, over TLS.
    Measure with `apsiod/test/speed` beside NFS. *Go on if*, on the 0.7 ms network, opening and reading a small file and
    listing a tree take at most 1.5 times as long as with encrypted NFS, and one reader gets at least 90%. *Otherwise*
    stop, and choose between B and D.
@@ -99,8 +126,11 @@ Each step can end the plan, and costs less than what follows.
 5. **Connecting again** after a lost connection.
 6. **Real computers:** two machines, and disks. Then the claim "faster than NFS" can be made or dropped.
 
-## Decisions needed
+## Decisions
 
-1. Is an own client acceptable, so that the kernel's 9P client becomes the simple option instead of the main one?
-2. Are the rules of NFS, close to open with a few seconds of delay, right as the default?
-3. Is the limit in step 2 the right one to stop at?
+By the maintainer, December 2026:
+
+1. An own client is acceptable. Prove with FUSE that the protocol, and changes to it, work. Offer it to the kernel after.
+2. The rules of NFS, close to open with a few seconds of delay, are the default.
+3. NFS is the baseline to report against, as everybody knows it, not a limit to stop at. A complete 9P2000 server was the
+   main goal and exists. Experiments may leave strict 9P2000 where that makes it faster.

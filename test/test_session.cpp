@@ -433,6 +433,7 @@ struct BrokenFs final : public kasofs::Filesystem {
 struct SlowFs final : public kasofs::Filesystem {
 	static constexpr size_type FailingOffset = 1000;
 	static constexpr size_type ThrowingOffset = 1001;
+	static constexpr size_type SyncOffset = 1002;  //!< Stands for a sync in what happens on the disk
 
 	/// What happens on the disk. It is used by several threads.
 	struct Disk {
@@ -487,7 +488,10 @@ struct SlowFs final : public kasofs::Filesystem {
 			disk->access(offset);
 			return Ok(size_type{src.size()});
 		}
-		kasofs::Result<void> sync() override { return Ok(); }
+		kasofs::Result<void> sync() override {
+			disk->access(SyncOffset);
+			return Ok();
+		}
 
 		std::shared_ptr<Disk>	disk;
 	};
@@ -1483,7 +1487,7 @@ TEST_F(TestSession, moreRequestsCanBeSentTogetherThanAreWorkedOn) {
 	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
 	createInVfs("dir");
 
-	constexpr int Count = 100;
+	constexpr int Count = 30;  // Few enough for the socket: the server only works once this waits for a response
 	for (styxe::Fid fid = 10; fid < 10 + Count; ++fid) {
 		client.postWalk(RootFid, fid, {"dir"});
 		client.post(styxe::_9P2000L::Request::GetAttr{fid, styxe::_9P2000L::AttributesMask::GET_ALL});
@@ -2291,7 +2295,7 @@ struct TestSlowDisk : public TestSession {
 	}
 
 	void TearDown() override {
-		_disk->release({1, 2, 3, 4});  // Or the threads of a test that failed would never end
+		_disk->release({1, 2, 3, 4, SlowFs::SyncOffset});  // Or the threads of a test that failed would never end
 		TestSession::TearDown();
 	}
 
@@ -2380,6 +2384,51 @@ TEST_F(TestSlowDisk, clunkDoesNotBreakAnEarlierRead) {
 	_disk->release({1});
 	EXPECT_EQ("1111", receiveData(client));
 	EXPECT_EQ(read, client.receivedTag());
+}
+
+TEST_F(TestSlowDisk, syncCoversWritesThatArrivedBefore) {
+	_disk->release({SlowFs::SyncOffset});
+	listen();
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	auto const data = StringView{"text"};
+	auto const first = client.post(styxe::Request::Write{{2, 1}, data.view()});
+	auto const second = client.post(styxe::Request::Write{{2, 2}, data.view()});
+	auto const sync = client.post(styxe::_9P2000L::Request::FSync{2, 0});
+	client.post(styxe::_9P2000L::Request::GetAttr{RootFid, styxe::_9P2000L::AttributesMask::GET_ALL});
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive()));  // Nothing else waits
+	_disk->waitFor(1);
+	_disk->waitFor(2);
+
+	_disk->release({2});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_EQ(second, client.receivedTag());
+	runServer();
+	EXPECT_FALSE(_disk->hasBegun(SlowFs::SyncOffset));
+
+	_disk->release({1});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_EQ(first, client.receivedTag());
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
+	EXPECT_EQ(sync, client.receivedTag());
+	EXPECT_TRUE(_disk->hasBegun(SlowFs::SyncOffset));
+}
+
+TEST_F(TestSlowDisk, newSessionDropsASyncThatWaits) {
+	_disk->release({SlowFs::SyncOffset});
+	listen();
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	client.post(styxe::Request::Write{{2, 1}, StringView{"text"}.view()});
+	client.post(styxe::_9P2000L::Request::FSync{2, 0});
+	runServer();
+	_disk->waitFor(1);
+	client.post(styxe::Request::Version{MaxMessageSize, styxe::_9P2000L::kProtocolVersion});
+	runServer();
+
+	_disk->release({1});
+	EXPECT_TRUE(is<styxe::Response::Version>(client.receive()));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+	EXPECT_FALSE(_disk->hasBegun(SlowFs::SyncOffset));
 }
 
 TEST_F(TestSlowDisk, flushIsAnsweredAfterItsRequest) {
@@ -2524,7 +2573,7 @@ TEST_F(TestSlowDisk, contextRunsAsLongAsThereIsWork) {
 
 TEST_F(TestSlowDisk, failuresAreReported) {
 	listen();
-	_disk->release({SlowFs::FailingOffset, SlowFs::ThrowingOffset});
+	_disk->release({SlowFs::FailingOffset, SlowFs::ThrowingOffset, SlowFs::SyncOffset});
 
 	auto client = open(styxe::_9P2000L::kProtocolVersion);
 	auto const failed = client.call(styxe::Request::Read{2, SlowFs::FailingOffset, 4});

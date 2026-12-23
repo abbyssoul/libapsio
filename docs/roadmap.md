@@ -44,8 +44,8 @@ Files on disk are served since `kasofs::HostFS`, and several requests at once. W
   [comparison](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md). Several readers of large files
   are about as fast, and small files take 4 to 40 times as long. Two real machines are still to be tried.
 - **Fewer requests for small files.** This matters most. The Linux client asks one thing at a time, 7 for the attributes
-  of one file. A client that does not wait could be as fast as NFS, see the
-  [proposal](proposals/fewer-round-trips.md). For the kernel's client, see
+  of one file. An experimental client that does not wait is as fast as encrypted NFS or faster in most tests on a 1 Gb/s
+  network, see the [results and next experiments](proposals/fewer-round-trips.md#results). For the kernel's client, see
   [caching](design.md#caching-by-the-linux-client) for what it can be told to keep.
 - **Lookups and attributes off the server's thread**, so that a disk that hangs does not stop other clients.
 
