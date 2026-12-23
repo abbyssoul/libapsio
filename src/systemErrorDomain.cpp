@@ -24,11 +24,6 @@ using namespace Solace;
 using namespace apsio::impl;
 
 
-AtomValue const apsio::impl::kCustomErrorCatergory        = atom("custom");
-AtomValue const apsio::impl::kGenericErrorCatergory       = atom("generic");
-AtomValue const apsio::impl::kSystemErrorCatergory        = atom("sys");
-AtomValue const apsio::impl::kAsioSystemErrorCatergory    = atom("asio");
-
 namespace /*anonimous*/ {
 
 struct GenericErrorDomain final : public ErrorDomain {

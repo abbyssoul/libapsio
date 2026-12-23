@@ -29,10 +29,10 @@
 namespace apsio::impl {
 
 
-extern const Solace::AtomValue kCustomErrorCatergory;
-extern const Solace::AtomValue kGenericErrorCatergory;
-extern const Solace::AtomValue kSystemErrorCatergory;
-extern const Solace::AtomValue kAsioSystemErrorCatergory;
+inline constexpr Solace::AtomValue kCustomErrorCatergory = Solace::atom("custom");
+inline constexpr Solace::AtomValue kGenericErrorCatergory = Solace::atom("generic");
+inline constexpr Solace::AtomValue kSystemErrorCatergory = Solace::atom("sys");
+inline constexpr Solace::AtomValue kAsioSystemErrorCatergory = Solace::atom("asio");
 
 
 [[nodiscard]]
