@@ -17,10 +17,12 @@
 #ifndef APSIO_TEST_TEMPDIRECTORY_HPP
 #define APSIO_TEST_TEMPDIRECTORY_HPP
 
-#include <cstdlib>  // mkdtemp
+#include <cstdlib>  // mkdtemp on Linux
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+
+#include <unistd.h>  // mkdtemp on macOS
 
 
 /// A new directory for the files of one test, so that tests can run side by side. Removed with its content.
