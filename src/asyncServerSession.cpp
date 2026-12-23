@@ -324,7 +324,19 @@ constexpr size_t MaxShortReadSize = 8192;
 struct NegotiatedVersion {
 	StringView	version;
 	Dialect		dialect{Dialect::Base};
+	StringView	announced{version};  //!< What the client is told: the version, and promises that it has asked for
 };
+
+/// Version of a client that wants to know whether requests are ordered as docs/ordered-requests.md says.
+constexpr StringLiteral OrderedVersion{"9P2000.L+ordered"};
+
+/// Tell whether a client asks for a promise: "9P2000.L+a+b" asks for 'a' and 'b'.
+bool
+asksForPromise(StringView requestedVersion, StringView promise) noexcept {
+	auto isAsked = false;
+	requestedVersion.split('+', [&](StringView part) { isAsked = isAsked || part == promise; });
+	return isAsked;
+}
 
 /**
  * Select the version to speak for a client's proposal. An extension that is proposed and served is selected;
@@ -340,6 +352,11 @@ selectProtocol(StringView requestedVersion) noexcept {
 	}
 	if (requestedVersion == styxe::_9P2000L::kProtocolVersion) {
 		return NegotiatedVersion{styxe::_9P2000L::kProtocolVersion, Dialect::Linux};
+	}
+	if (requestedVersion.startsWith("9P2000.L+")) {  // Promises that are not known are left out of the answer
+		auto const version = StringView{styxe::_9P2000L::kProtocolVersion};
+		return NegotiatedVersion{version, Dialect::Linux,
+								 asksForPromise(requestedVersion, "ordered") ? StringView{OrderedVersion} : version};
 	}
 	if (requestedVersion.startsWith(styxe::kProtocolVersion)) {
 		return NegotiatedVersion{styxe::kProtocolVersion, Dialect::Base};
@@ -526,14 +543,14 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 			return refuseVersion(messageSize);
 		}
 
-		auto const [version, sessionDialect] = *negotiated;
+		auto const [version, sessionDialect, announced] = *negotiated;
 		auto versionedParser = styxe::createRequestParser(version, messageSize - styxe::headerSize());
 		if (!versionedParser) {
 			return refuseVersion(messageSize);
 		}
 
 		// Propose selected version and switch parser for a versioned one.
-		reply() << styxe::Response::Version{messageSize, version};
+		reply() << styxe::Response::Version{messageSize, announced};
 		return transitTo<UnauthenticatedSessionHandler>(versionedParser.moveResult(), authPolicy,
 														UnversionedSessionHandler{unversionedHandler.maxMessageSize},
 														sessionDialect);

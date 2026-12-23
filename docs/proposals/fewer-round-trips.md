@@ -81,7 +81,8 @@ For the server, two promises would become part of its interface, with tests:
   differs from ill-formed requests, which still close the connection.
 
 A third was added after the trial: `fsync`, and the requests that change attributes, wait for the writes that arrived
-before them on the same connection, so a client can send them right behind. 9P does not ask for this, so a client must not rely on it with an unknown server.
+before them on the same connection, so a client can send them right behind. 9P does not ask for this, so a client has to
+[ask](../ordered-requests.md) before it relies on it.
 
 `maxRequests` is 8 for each session. The trial worked with 600 waiting in the socket, but a client needs to know how
 much it may send. Until then it has to keep reading replies while it writes.
@@ -99,15 +100,15 @@ are from one virtual machine, with files in memory.
   closed costs the same as with NFS, one round trip less than before. The same goes for unpacking with `tar`, which sets
   the time of each file before it closes it: 38 ms for each file instead of 48, and 39 with NFS, with a round trip of
   10 ms. Without a sync for each file it is 25 ms.
+- **The promises are announced**, as [`9P2000.L+ordered`](../ordered-requests.md). The client asks for them, and without
+  them sends one request at a time, which takes about twice as long as NFS or more for small files.
 
 ### Next experiments, the most promising first
 
-1. **Announce the promises**, in the version string for example. Without it, a client loses data if it trusts the wrong
-   server. This is the first departure from strict 9P2000.L, and clients that do not know it are not affected.
-2. **Hear about changes.** A `Tread` on a special file that is answered when something changes lets a client remember
+1. **Hear about changes.** A `Tread` on a special file that is answered when something changes lets a client remember
    for longer than 3 seconds, and be more correct than NFS at the same time.
-3. **Less work for each operation** on fast networks: FUSE over io_uring, several connections.
-4. **QUIC**, now that a client sends several requests at once. For networks that lose packets.
+2. **Less work for each operation** on fast networks: FUSE over io_uring, several connections.
+3. **QUIC**, now that a client sends several requests at once. For networks that lose packets.
 
 ## Plan
 

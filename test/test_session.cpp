@@ -157,13 +157,20 @@ private:
 };
 
 
+/// Version without the promises that a client asks for with it.
+StringView dialectOf(StringView version) {
+	auto const maybePromises = version.indexOf('+');
+	return maybePromises ? version.substring(0, *maybePromises) : version;
+}
+
+
 /// A 9P client that speaks to the test server over a Unix socket, one request at a time.
 struct Client {
 	Client(asio::io_context& iocontext, std::string const& socketPath, StringView version = styxe::kProtocolVersion)
 		: _iocontext{iocontext}
 		, _socket{iocontext}
 		, _version{version}
-		, _parser{styxe::createResponseParser(version, MaxMessageSize - styxe::headerSize()).moveResult()}
+		, _parser{styxe::createResponseParser(dialectOf(version), MaxMessageSize - styxe::headerSize()).moveResult()}
 	{
 		_socket.connect(asio::local::stream_protocol::endpoint{socketPath});
 	}
@@ -287,7 +294,7 @@ struct Client {
 		}
 
 		// 9P2000.u and 9P2000.L attach with a numeric user id too
-		if (_version == styxe::_9P2000U::kProtocolVersion || _version == styxe::_9P2000L::kProtocolVersion) {
+		if (_version == styxe::_9P2000U::kProtocolVersion || _version.startsWith(styxe::_9P2000L::kProtocolVersion)) {
 			return call(styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, uname, aname},
 														 styxe::_9P2000U::kNonUid});
 		}
@@ -1262,6 +1269,35 @@ TEST_F(TestSession, negotiatesExtensions) {
 	auto refused = unknown.negotiate("NotNine");
 	ASSERT_TRUE(is<styxe::Response::Version>(refused));
 	EXPECT_EQ(styxe::kUnknownProtocolVersion, std::get<styxe::Response::Version>(refused).version);
+}
+
+TEST_F(TestSession, announcesPromisesThatAreAskedFor) {
+	listen();
+
+	struct Example {
+		StringView proposed;
+		StringView answer;
+	};
+	for (auto const& [proposed, answer] : {Example{"9P2000.L+ordered", "9P2000.L+ordered"},
+										   Example{"9P2000.L+later+ordered+ordered", "9P2000.L+ordered"},
+										   Example{"9P2000.L+later", "9P2000.L"},
+										   Example{"9P2000.L+", "9P2000.L"},
+										   Example{"9P2000.L+orderedx", "9P2000.L"},
+										   Example{"9P2000.L", "9P2000.L"},
+										   Example{"9P2000.Lordered", "9P2000"},
+										   Example{"9P2000.u+ordered", "9P2000"}}) {
+		auto client = Client{_iocontext, _socketPath};
+		auto const response = client.negotiate(proposed);
+		ASSERT_TRUE(is<styxe::Response::Version>(response));
+		EXPECT_EQ(answer, std::get<styxe::Response::Version>(response).version);
+	}
+}
+
+TEST_F(TestSession, promisesDoNotChangeTheDialect) {
+	listen();
+	auto client = connect("owner", "9P2000.L+ordered");
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(
+			client.call(styxe::_9P2000L::Request::GetAttr{RootFid, styxe::_9P2000L::AttributesMask::GET_ALL})));
 }
 
 
