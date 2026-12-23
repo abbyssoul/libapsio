@@ -16,8 +16,9 @@ for a disk, one of the server's I/O threads does that, and the session reads the
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
   has in memory already, as handing it over would take longer than to read it.
 - **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for a
-  response first. `fsync` waits for the writes of the session that arrived before it. Everything else takes effect in the
-  order of arrival, so a client can send `walk`, `open`, `read` and `clunk` of a new fid together, in one round trip.
+  response first. `fsync` waits for the writes of the session that arrived before it. So do requests that change attributes, as a late write would
+  change the time again, and until then nothing after them is read: one slow write can hold up the session this way, but
+  only for clients that did not wait for it. Everything else takes effect in the order of arrival, so a client can send `walk`, `open`, `read` and `clunk` of a new fid together, in one round trip.
 - **`flush`** cancels nothing: it is answered after the request it names, as 9P allows.
 - **`version`** ends the session. Work that has not begun is dropped, the rest is waited for, and nothing but the
   `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun.

@@ -27,8 +27,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
   it into `Rerror` replies.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
-- Keep requests in their order of arrival, except reads, writes and `fsync`, and
-  `fsync` after the writes before it: clients rely on both. An unknown fid is an error reply, not
-  ill-formed: a client that sends `walk` and what follows together can not know that the walk fails.
+- Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after
+  the writes before them. Clients rely on all of this. An unknown fid is an error reply, not ill-formed: a client that
+  sends `walk` and what follows together can not know that the walk fails.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

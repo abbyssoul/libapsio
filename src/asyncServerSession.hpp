@@ -40,7 +40,7 @@
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 
-#include <algorithm>  // std::min, std::max
+#include <algorithm>  // std::any_of, std::find, std::min, std::max
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -634,7 +634,7 @@ protected:
 
 	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
 	void doRead() {
-		if (_isTerminated || _receiving || _whenWorkIsDone) {
+		if (_isTerminated || _receiving || _whenWorkIsDone || _whenWritesAreDone) {
 			return;
 		}
 
@@ -718,8 +718,25 @@ protected:
 					_whenWorkIsDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
 					return;
 				}
+				if (changesAttributes(header) && isWriting()) {
+					// It applies to the file as earlier writes leave it. Nothing after it may overtake it, so do not read on
+					_whenWritesAreDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
+					return;
+				}
 
 				onRequest(slot, header, bytesRead);
+		});
+	}
+
+	/// Whether a write would undo a part of the request, such as the time of modification, if it was done later.
+	static constexpr bool changesAttributes(styxe::MessageHeader header) noexcept {
+		return header.type == styxe::messageCodeOf<styxe::_9P2000L::Request::SetAttr>()
+				|| header.type == styxe::messageCodeOf<styxe::Request::WStat>();
+	}
+
+	bool isWriting() const noexcept {
+		return std::any_of(_slots.begin(), _slots.end(), [](std::unique_ptr<RequestSlot> const& slot) {
+			return slot->state == RequestSlot::State::Working && slot->isWriting;
 		});
 	}
 
@@ -864,6 +881,10 @@ protected:
 			auto const next = Solace::exchange(_whenWorkIsDone, nullptr);
 			next();
 		}
+		if (_whenWritesAreDone && !_isTerminated && !isWriting()) {
+			auto const next = Solace::exchange(_whenWritesAreDone, nullptr);
+			next();
+		}
 	}
 
 	/// Send a response after those that are to be sent already, and then the ones that wait for it.
@@ -915,6 +936,7 @@ private:
 	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	std::function<void()>	_whenWorkIsDone{};  //!< What the next request, if it has been received, waits for
+	std::function<void()>	_whenWritesAreDone{};  //!< The same, but it only waits for writes
 	/// Keeps the IO context running while there is work, as the session may have nothing else to wait for
 	std::optional<asio::executor_work_guard<asio::io_context::executor_type>>	_workGuard;
 	std::optional<std::chrono::steady_clock::time_point>	_attachBy;  //!< Set as long as the client is not attached

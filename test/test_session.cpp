@@ -2331,6 +2331,16 @@ struct TestSlowDisk : public TestSession {
 		return is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid}));
 	}
 
+	/// Set the time of modification of the slow file.
+	static styxe::_9P2000L::Request::SetAttr setTime(uint64 seconds) {
+		styxe::_9P2000L::Request::SetAttr setattr{};
+		setattr.fid = 2;
+		setattr.valid = styxe::_9P2000L::SetAttributesMaks::SET_MTIME
+				| styxe::_9P2000L::SetAttributesMaks::SET_MTIME_SET;
+		setattr.mtime_sec = seconds;
+		return setattr;
+	}
+
 	std::shared_ptr<SlowFs::Disk>	_disk{std::make_shared<SlowFs::Disk>()};
 };
 
@@ -2411,6 +2421,57 @@ TEST_F(TestSlowDisk, syncCoversWritesThatArrivedBefore) {
 	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
 	EXPECT_EQ(sync, client.receivedTag());
 	EXPECT_TRUE(_disk->hasBegun(SlowFs::SyncOffset));
+}
+
+TEST_F(TestSlowDisk, attributesChangeAfterWritesThatArrivedBefore) {
+	_disk->release({SlowFs::SyncOffset});
+	listen();
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	auto const data = StringView{"text"};
+	auto const allAttributes = styxe::_9P2000L::AttributesMask::GET_ALL;
+	client.post(styxe::Request::Write{{2, 1}, data.view()});
+	client.post(styxe::Request::Write{{2, 2}, data.view()});
+	client.post(setTime(1234));
+	client.post(styxe::_9P2000L::Request::GetAttr{2, allAttributes});
+	client.post(styxe::_9P2000L::Request::FSync{2, 0});
+	runServer();
+	_disk->waitFor(1);
+	_disk->waitFor(2);
+
+	_disk->release({1});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());  // Neither the change, nor what would show that it is missing
+
+	_disk->release({2});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.receive()));
+	auto const attributes = client.receive();
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(attributes));
+	EXPECT_EQ(1234U, std::get<styxe::_9P2000L::Response::GetAttr>(attributes).mtime_sec);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
+}
+
+TEST_F(TestSlowDisk, attributesDoNotWaitForReads) {
+	listen();
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	beginRead(client, 1);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.call(setTime(1234))));
+	_disk->release({1});
+	EXPECT_EQ("1111", receiveData(client));
+}
+
+TEST_F(TestSlowDisk, sessionCanEndWhileAttributesWait) {
+	listen();
+	auto client = open(styxe::_9P2000L::kProtocolVersion);
+	client.post(styxe::Request::Write{{2, 1}, StringView{"text"}.view()});
+	client.post(setTime(1234));
+	runServer();
+	_disk->waitFor(1);
+	_server.terminate();
+	_disk->release({1});
+	runServer();
+	EXPECT_TRUE(client.isClosed());
 }
 
 TEST_F(TestSlowDisk, newSessionDropsASyncThatWaits) {
