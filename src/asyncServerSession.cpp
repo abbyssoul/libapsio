@@ -287,6 +287,9 @@ openModeOf(uint32 flags) noexcept {
 /// Largest file a 9P2000.e short read returns. Larger files are read with walk, open and read.
 constexpr size_t MaxShortReadSize = 8192;
 
+/// Largest part of a directory that a 9P2000.L readdir returns. More takes longer to make, and others wait for that.
+constexpr size_t MaxListingSize = 64 * 1024;
+
 
 /// A version the server speaks: one of the 9P2000 dialects.
 struct NegotiatedVersion {
@@ -2016,16 +2019,19 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 		auto& vfs = sessionHandler.vfs();
 		// Entries are encoded into a buffer that fits the response: the data's count takes 4 bytes.
-		byte buffer[MaxShortReadSize];
+		byte buffer[MaxListingSize];
 		auto const limit = std::min<size_t>({sizeof(buffer), req.count, maxDataSize()});
 		auto dataWriter = ByteWriter{wrapMemory(buffer, limit)};
 		auto encoder = styxe::Encoder{dataWriter};
 
+		// The kind and the identity of a file are enough: only the version in its qid would need more
 		auto isAll = true;
 		auto maybeRead = vfs.readDirectory(user, entry.nodeId, req.offset,
 										   [&](kasofs::Entry const& dirEntry, kasofs::INode const& dirNode, uint64 next) {
+			auto qid = nodeToQid(dirEntry.nodeId, dirNode);
+			qid.version = 0;
 			auto const record = styxe::_9P2000L::DirEntry{
-					nodeToQid(dirEntry.nodeId, dirNode),
+					qid,
 					next,
 					static_cast<byte>(Linux::fileType(dirNode.kind) >> 12),  // As IFTODT(3) does
 					dirEntry.name};
@@ -2035,7 +2041,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				encoder << record;
 			}
 			return isAll;
-		});
+		}, kasofs::EntryDetail::Kind);
 		if (!maybeRead) {
 			return responseNAK(maybeRead.getError());
 		}

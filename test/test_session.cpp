@@ -3845,6 +3845,33 @@ TEST_F(TestDiskSession, linuxListingGoesOnWhileFilesAreRemoved) {
 	EXPECT_EQ(Count, removed);
 }
 
+TEST_F(TestDiskSession, linuxListingFillsLargeReplies) {
+	constexpr size_t Count = 1000;
+	for (size_t i = 0; i < Count; ++i) {
+		put(("file" + std::to_string(i)).c_str(), "");
+	}
+
+	constexpr styxe::size_type LargeMessage = 256 * 1024;
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion, LargeMessage};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("me", "/disk", LargeMessage)));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+	auto const listing = client.call(styxe::_9P2000L::Request::ReadDir{2, 0, LargeMessage});
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::ReadDir>(listing));
+	auto const data = std::get<styxe::_9P2000L::Response::ReadDir>(listing).data;
+	EXPECT_LT(8192U, data.size());
+
+	std::set<std::string> names;
+	std::set<uint64> ids;
+	for (auto const& entry : styxe::_9P2000L::DirEntryReader{data}) {
+		names.insert(asString(entry.name));
+		ids.insert(entry.qid.path);
+		EXPECT_EQ(0U, entry.qid.version);  // Not known here: only the path and the type tell something
+	}
+	EXPECT_EQ(names.size(), ids.size());
+	EXPECT_EQ(Count, names.size());
+}
+
 TEST_F(TestDiskSession, baseProtocolServesTheDisk) {
 	ASSERT_EQ(0, chmod(_disk.c_str(), 0750));
 	put("notes", "text");

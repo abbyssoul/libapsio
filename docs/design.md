@@ -208,6 +208,8 @@ A `kasofs::HostFS`, or any driver that keeps a tree, is mounted in the VFS. What
 - **Qids** have the inode number, so a file keeps its qid when the server restarts, and all its names share it. The top
   bits are a mark and the driver's id, which leaves 56 bits. File systems with larger inode numbers could give two files
   one qid.
+- **Listings** of 9P2000.L do not look at each file, which makes them several times faster. So the version in their
+  qids is always 0: `walk` and `getattr` tell it. A reply has at most 64 KiB, as others wait while it is made.
 - **Fids** hold their node and its directory, so the VFS does not forget them.
 - **Descriptors.** Each file that a fid names takes one descriptor of the process, and an open one a second. Raise the
   limit of open files (`RLIMIT_NOFILE`, usually 1024) to match `maxFids`, as the example does. When it is reached,

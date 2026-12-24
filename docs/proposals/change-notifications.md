@@ -1,7 +1,8 @@
 # Proposal: tell clients what has changed
 
-**Status:** accepted, December 2026. Steps 1 to 3 of the [plan](#plan) are done: libapsio tells clients that ask for it,
-see [News about changes](../change-news.md) for the protocol as it was built. No client asks yet.
+**Status:** accepted, December 2026. Steps 1 to 4 of the [plan](#plan) are done, and step 5 in the virtual machine:
+libapsio tells clients that ask for it, see [News about changes](../change-news.md) for the protocol as it was built,
+and the FUSE client of apsiod asks. See the [results](#results). Two real computers were not tried yet.
 
 It is the first of the next experiments in [a client that does not
 wait](fewer-round-trips.md#next-experiments-the-most-promising-first).
@@ -64,8 +65,41 @@ that does not.
   changes would win both, `git status` by about 5 to 7 times.
 - **That `open` asks costs little** for `git status` and `make`.
 - **It must not cost a second round trip for reading.** The trial took two for each file, and was slower than today's
-  client. Probably the reason is that a file is opened ahead only when its name is looked up, and a remembered name is
-  not. This was not looked into yet. The real client has to open and read together.
+  client. The real client takes one: it opens and reads together, and answers the kernel's question about the attributes
+  after that from memory.
+
+## Results
+
+The client of step 4, measured like the table above: microseconds for each file or name, 35 seconds after the first
+time. With 0.7 ms, the average of two rounds. With 10 ms, one round without news and two with them, while other work ran
+on the computer. The figures of NFS with 10 ms are those from above.
+
+| Round trip 0.7 ms | NFS | Without news | With news |
+| --- | --- | --- | --- |
+| Attributes | 932 | 154 | 10 |
+| Read small files | 1711 | 924 | 821 |
+| `git status` | 1017 | 1115 | 78 |
+| Names that do not exist | 15 | 766 | 18 |
+| `make` with nothing to do | 1702 | 1506 | 62 |
+
+| Round trip 10 ms | NFS | Without news | With news |
+| --- | --- | --- | --- |
+| Attributes | 14410 | 5728 | 20 |
+| Read small files | 23498 | 12837 | 10681 |
+| `git status` | 16219 | 27513 | 1982 |
+| Names that do not exist | 327 | 10618 | 40 |
+| `make` with nothing to do | 23822 | 22286 | 399 |
+
+- **Work that is repeated became 14 to 290 times as fast with 10 ms**, except reading. `git status` is 8 times as fast
+  as with NFS, and `make` 60 times. NFS stays equal at names that do not exist with 0.7 ms.
+- **Reading small files gained only 10 to 20%**, as each `open` asks the server, which is [decided](#decisions). One
+  round trip for each file is the least that is possible with that.
+- **Work done for the first time sends the same messages as before.** The processor time grows, as the server has to
+  watch each file, and is told by the kernel of its own changes too. For each file, that is at most 7 µs to create, read
+  or list it, 13 µs to remove it, and 19 µs to unpack it. That is 1 to 3% of the time that these take with 0.7 ms, and up
+  to 19% if there is no network in between.
+- **No old data was found** in an hour of random changes by two mounts and a program on the server, with ten different
+  seeds. In half of the rounds, both mounts were read during the changes.
 
 ## The rules
 
@@ -180,13 +214,16 @@ changes](https://github.com/abbyssoul/libkasofs/blob/master/docs/desing.md#news-
 - It does not count for `idleTimeout`, and does not keep a session alive.
 - The list of waiting changes has a limit (1024). Past it, it becomes "everything".
 
-**The client.** It keeps listings and missing names, and tells the kernel to forget with
-`fuse_lowlevel_notify_inval_inode` and `_inval_entry`.
+**The client** (done), in `apsiod/experiments/fuse`. It differs from the plan: **the client remembers, and not the
+kernel**, which may use an answer for one second only.
 
-- These calls can wait for an operation that itself waits for an answer. So **a thread of their own** has to make them,
-  not the one that reads answers. Otherwise the mount can hang.
-- Names have to be forgotten one by one, or all at once with the "epoch" of recent kernels, which has to be checked.
-- The `Tread` that waits must not count as work in progress, or the client would stop
+- The plan was to have the kernel remember, and to tell it to forget with `fuse_lowlevel_notify_inval_inode` and
+  `_inval_entry`. These calls can wait for an operation that itself waits for an answer, and then the mount hangs. Now
+  they are not needed.
+- The price is that a change by others can be seen up to a second later, except by opening the file. This time is a
+  setting. With 0.1 seconds, repeated work was as fast with 0.7 ms, and `make` slower with 10 ms, 679 µs. With 60
+  seconds, it gained almost nothing.
+- The `Tread` that waits does not count as work in progress, or the client would stop
   [watching for answers](fewer-round-trips.md#results), or watch for ever.
 
 **Security.** A client is told only about files it has a fid for, and could have asked for at any time. The names in a
@@ -213,12 +250,13 @@ Each step can end the plan.
 3. **libapsio** (done): the promise, the bit and the `Tread`, with the session tests. *Stop if* watching makes looking
    up files more than 5% slower. It takes the server 4.5 µs more for each file. That is about 1.5% of the 297 µs that a
    file takes with a round trip of 0.7 ms. This is calculated: only the client of step 4 can show it.
-4. **The client:** forgetting first, then remembering listings and missing names, then 60 seconds. *Go on if* the test
-   with two mounts finds nothing in an hour.
-5. **Measure** in the virtual machine and between two real computers, the first run of all work too. *Keep it if*
-   repeated work takes at most a third of today's time with 10 ms, and nothing else is more than 5% slower.
-
-Steps 1 and 2 do not touch the client. Step 4 has to wait until the changes of large writes in it are committed.
+4. **The client** (done): forgetting first, then remembering listings and missing names, then 60 seconds. *Go on if* the
+   test with two mounts finds nothing in an hour. It found nothing.
+5. **Measure** in the virtual machine (done) and between two real computers (open), the first run of all work too. *Keep
+   it if* repeated work takes at most a third of today's time with 10 ms, and nothing else is more than 5% slower. The
+   first is met, except for reading small files. The second is met with a network of 0.7 ms or more, by calculation from
+   exact figures without a network: the virtual machine's own figures vary by more than that. It is not met without a
+   network.
 
 ## Decisions
 
