@@ -104,9 +104,12 @@ It needs all of these, and otherwise OpenSSL goes on to encrypt, which the log s
 - **An OpenSSL built for it.** The recipe of ConanCenter has no option for that yet, so `ci/export-openssl.sh` exports
   one that has. Conan ignores the option with other recipes.
 
-The gain is in reads without copies. For small messages it makes no difference. `asio::ssl::stream` can not be used for
-this, as it encrypts in memory. So `TlsStream` lets OpenSSL use the socket itself, and waits with Asio until that is
-ready.
+The gain is in reads without copies. For small messages it makes no difference. From Linux 7.2 on, the kernel also
+decrypts large writes straight into the buffer of the request, which saves a copy. Older kernels could be told to, with
+`TLS_RX_EXPECT_NO_PAD`, but a client that pads its messages then gets wrong data into the buffer. So they are not.
+
+`asio::ssl::stream` can not be used for this, as it encrypts in memory. So `TlsStream` lets OpenSSL use the socket
+itself, and waits with Asio until that is ready.
 
 ### Forwarding
 
@@ -225,7 +228,9 @@ with `splice`, and the server's thread sends the first bytes of the response, an
   one, data is copied. A pipe that still has data when its session ends is closed, never used again.
 - **Changes:** the data is that of the file at the time of sending, not of reading. If somebody writes to the file
   meanwhile, a client can get some of the new data, as with NFS.
-- **Writes** are copied. In a trial, `splice` from the socket to a file gained 7 to 26% at best.
+- **Writes** are copied. `splice` from the socket to a file saved 15% of the processor time without encryption, but
+  took 29% more with it: Linux still copies the data into its memory for files, and hands over one TLS record at a time.
+  `O_DIRECT` and writing to a mapped file did not take less either.
 
 ### Caching by the Linux client
 

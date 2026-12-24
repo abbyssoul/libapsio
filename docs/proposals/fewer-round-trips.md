@@ -119,6 +119,7 @@ are from one virtual machine, with files in memory, and from
 
 1. **Hear about changes.** A `Tread` on a special file that is answered when something changes lets a client remember
    for longer than 3 seconds, and be more correct than NFS at the same time.
+   There is a [proposal](change-notifications.md).
 2. **Less work for each operation** on fast networks: FUSE over io_uring, several connections.
 3. **QUIC**, now that a client sends several requests at once. For networks that lose packets.
 

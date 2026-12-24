@@ -41,6 +41,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>  // memcpy
 #include <filesystem>
@@ -184,13 +185,14 @@ succeeds(asio::io_context& iocontext, Operation&& start) {
 /// A 9P client over TLS, on the thread of the server.
 struct TlsClient {
 	TlsClient(asio::io_context& iocontext, uint16 port, std::string const& authorities, pki::Identity const* identity,
-			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION)
+			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION, size_t padding = 0)
 		: _iocontext{iocontext}
 		, _context{asio::ssl::context::tls_client}
 	{
 		_context.load_verify_file(authorities);
 		_context.set_verify_mode(asio::ssl::verify_peer);
 		SSL_CTX_set_max_proto_version(_context.native_handle(), maxVersion);
+		SSL_CTX_set_block_padding(_context.native_handle(), padding);
 		if (identity) {
 			SSL_CTX_use_certificate(_context.native_handle(), identity->certificate.get());
 			SSL_CTX_use_PrivateKey(_context.native_handle(), identity->key.get());
@@ -218,10 +220,15 @@ struct TlsClient {
 		auto writer = ByteWriter{wrapMemory(_buffer.data(), _buffer.size())};
 		auto messageWriter = styxe::RequestWriter{writer, 1};
 		messageWriter << request;
-		auto const isSent = succeeds(_iocontext, [&](auto handler) {
-			asio::async_write(*_stream, asio_buffer(writer.viewWritten()), handler);
-		});
-		if (!isSent || !receive(styxe::headerSize())) {
+		auto rest = writer.viewWritten();
+		while (!rest.empty()) {
+			auto const part = rest.slice(0, std::min(rest.size(), recordSize));
+			if (!send(part)) {
+				return 0;
+			}
+			rest = rest.slice(part.size(), rest.size());
+		}
+		if (!receive(styxe::headerSize())) {
 			return 0;
 		}
 
@@ -246,14 +253,14 @@ struct TlsClient {
 	}
 
 	/// Open a file of the root as fid 2.
-	bool open(StringView name) {
+	bool open(StringView name, styxe::OpenMode mode = styxe::OpenMode::READ) {
 		byte pathBuffer[64];
 		auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
 		auto encoder = styxe::Encoder{pathWriter};
 		encoder << name;
 		auto const path = styxe::WalkPath{1, pathWriter.viewWritten()};
 		return call(styxe::Request::Walk{{RootFid, 2}, path}) == styxe::messageCodeOf<styxe::Response::Walk>() &&
-			   call(styxe::Request::Open{2, styxe::OpenMode::READ}) == styxe::messageCodeOf<styxe::Response::Open>();
+			   call(styxe::Request::Open{2, mode}) == styxe::messageCodeOf<styxe::Response::Open>();
 	}
 
 	/// Send bytes as they are.
@@ -271,6 +278,7 @@ struct TlsClient {
 	byte const* payload() const { return _buffer.data(); }
 
 	styxe::size_type payloadSize{0};
+	MemoryView::size_type recordSize{16 * 1024};  //!< Of data in each TLS record of a request, without padding
 
 private:
 	bool receive(size_t size) {
@@ -779,14 +787,15 @@ struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<bool>
 	};
 
 	/// A client that has opened the file.
-	std::unique_ptr<TlsClient> openFile() {
+	std::unique_ptr<TlsClient> openFile(styxe::OpenMode mode = styxe::OpenMode::READ, size_t padding = 0) {
 		auto const mine = issueFor(_me);
-		auto client = std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine);
+		auto client = std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine, nullptr,
+												  TLS1_3_VERSION, padding);
 		auto const version = client->call(styxe::Request::Version{LargeMessage, styxe::kProtocolVersion});
 		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), version);
 		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Attach>(),
 				  client->call(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(_me), "/disk"}));
-		EXPECT_TRUE(client->open("large"));
+		EXPECT_TRUE(client->open("large", mode));
 		return client;
 	}
 
@@ -815,6 +824,25 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 #else
 	EXPECT_EQ(0U, _apsio.pipes().idleCount());
 #endif
+}
+
+TEST_P(TestTlsFiles, writesArriveAsTheyAre) {
+	// The server may have the kernel expect no padding, which is only a guess
+	for (size_t const padding : {0, 4096}) {
+		auto client = openFile(styxe::OpenMode::WRITE, padding);
+		client->recordSize = (padding > 0) ? 5000 : 16 * 1024;  // Full records have no room for padding
+		for (auto const offset : {size_t{0}, size_t{1234567}}) {
+			std::reverse(_content.begin(), _content.end());
+			auto const data = wrapMemory(_content.data() + offset, LargeMessage - 23);
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(),
+					  client->call(styxe::Request::Write{2, offset, data}));
+			auto stored = std::string(data.size(), '\0');
+			auto disk = std::ifstream{file("disk/large"), std::ios::binary};
+			disk.seekg(static_cast<std::streamoff>(offset));
+			disk.read(stored.data(), static_cast<std::streamsize>(stored.size()));
+			EXPECT_EQ(0, memcmp(stored.data(), data.dataAddress(), stored.size())) << padding << " at " << offset;
+		}
+	}
 }
 
 TEST_P(TestTlsFiles, clientCanLeaveInTheMiddle) {

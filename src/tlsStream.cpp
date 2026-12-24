@@ -21,15 +21,51 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 
+#include <linux/tls.h>  // TLS_RX_EXPECT_NO_PAD
 #include <sys/socket.h>
+#include <sys/utsname.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>  // std::sscanf
 #include <new>  // std::bad_alloc
 
 
 using namespace Solace;
 using namespace apsio::impl;
+
+
+namespace {
+
+/// Whether the running kernel is at least of this version. False if it does not tell.
+[[maybe_unused]] bool
+isKernelSince(int major, int minor) noexcept {
+	utsname system{};
+	int found[2] = {0, 0};
+	return uname(&system) == 0 && std::sscanf(system.release, "%d.%d", &found[0], &found[1]) == 2 &&
+			(found[0] > major || (found[0] == major && found[1] >= minor));
+}
+
+/**
+ * Let the kernel decrypt straight into the buffer of the reader. With TLS 1.3 it only does that if it is told that
+ * records have no padding, as it can not know before. This is a hint: if there is padding, it decrypts once more.
+ *
+ * Before Linux 7.2 it then puts the data in the wrong place of the buffer, which any client can bring about: see commit
+ * 1c8629651cb5 of Linux. Other kernels may have got the correction too, but there is no way to know. They copy instead.
+ * With TLS 1.2 there is no need for this, so it does not matter if it fails.
+ */
+void
+expectNoPadding([[maybe_unused]] int socket) noexcept {
+#if defined(TLS_RX_EXPECT_NO_PAD)
+	if (isKernelSince(7, 2)) {
+		constexpr int TlsLevel = 282;  // SOL_TLS, which not every C library has
+		int const isExpected = 1;
+		setsockopt(socket, TlsLevel, TLS_RX_EXPECT_NO_PAD, &isExpected, sizeof(isExpected));
+	}
+#endif
+}
+
+}  // anonymous namespace
 
 
 TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context)
@@ -93,7 +129,9 @@ TlsStream::handshake(asio::ssl::stream_base::handshake_type type, asio::error_co
 	if (next == Next::Done && !ec) {
 		_sendsInKernel = BIO_get_ktls_send(SSL_get_wbio(_ssl.get())) != 0;
 		_receivesInKernel = BIO_get_ktls_recv(SSL_get_rbio(_ssl.get())) != 0;
-		if (!_receivesInKernel) {
+		if (_receivesInKernel) {
+			expectNoPadding(_socket.native_handle());
+		} else {
 			SSL_set_read_ahead(_ssl.get(), 1);  // Otherwise each record takes two reads: its size, and the rest
 		}
 	}

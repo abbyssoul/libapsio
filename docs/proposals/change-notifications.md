@@ -1,0 +1,200 @@
+# Proposal: tell clients what has changed
+
+**Status:** proposed, December 2026. Nothing is built. The [decisions](#decisions) are open.
+
+It is the first of the next experiments in [a client that does not
+wait](fewer-round-trips.md#next-experiments-the-most-promising-first).
+
+## In short
+
+The client forgets names and attributes after 3 seconds, as it can not know what others did. If the server tells it, it
+can remember for up to a minute, and still see a change by others after milliseconds instead of seconds.
+
+- **Gain:** work that is repeated after a pause. In a trial, `git status` took 0.13 s instead of 2.5 s with a round trip
+  of 10 ms. The first time stays as it is.
+- **How:** a `Tread` that the server answers when something has changed. There is no new message.
+- **Where the server gets it from:** `fanotify` of Linux, which works without privileges for the files that clients use.
+- **If anything is in doubt,** the client forgets, and is as fast and as correct as today.
+
+## What there is to gain
+
+The trial was a changed copy of the FUSE client that trusted what it remembered without being told anything. It shows
+the most that can be gained, not a result. Client and server were on one computer, with a delay added. Each figure is
+the average of two runs, in milliseconds, more than 3 seconds after the last one:
+
+| Again after a pause | Now, 0.6 ms | Trusting, 0.6 ms | Now, 10 ms | Trusting, 10 ms | Local files |
+| --- | --- | --- | --- | --- | --- |
+| Attributes of 200 files in 20 directories | 153 | 38 | 538 | 128 | 5 |
+| Read 200 files of 4 KiB | 758 | 352 | 2824 | 1308 | 12 |
+| `git status`, this repository | 694 | 44 | 2524 | 132 | 10 |
+| 100 names that do not exist | 285 | 19 | 1176 | 18 | 16 |
+| `make` with nothing to do, 100 files | 40 | 21 | 80 | 26 | 16 |
+
+- **A longer time limit alone gains little:** with an hour instead of 3 seconds, `git status` took 2176 ms, and the
+  others the same as now. The client asks for each listing and each missing name again whatever the limit is. It has to
+  remember these too, and that is only right if it is told of changes.
+- The trial also did not wait when a file was opened, see [decision 1](#decisions). How much of the gain is due to that
+  was not measured apart. For reading 200 files it must be most of it, as each `open` takes a round trip today.
+- **NFS was not measured** with this work. It remembers for 3 to 60 seconds by default, and a server can promise to tell
+  it about a file (a *delegation*). That comes first, see the [plan](#plan).
+
+## The rules
+
+What a client may rely on, for each file or directory that the server has agreed to watch:
+
+1. **Watched first, then read.** The server begins to watch before it reads the attributes that it answers with. So
+   there is no gap: a change is in the answer, or is told.
+2. **Told before it is confirmed.** If a change is made over one connection, it is queued for the others before the
+   answer to it is sent. Changes by other programs of the server are told as soon as the kernel reports them.
+3. **An answer flushes.** All changes that the server knew of when it answered a `Tgetattr` are sent before that answer.
+   So any such answer tells the client that it has missed nothing until then.
+4. **Not told: its own changes.** It has the answers to those. Otherwise a client that unpacks an archive would throw
+   away what it has just written.
+5. **"Forget everything"** is always allowed: when there are too many changes, or the kernel lost some.
+
+And what the client does:
+
+- **It remembers for 60 seconds at most**, as NFS does, even without news. This limits the harm of what is
+  [not seen](#what-is-not-seen).
+- **It forgets everything after 10 seconds of silence.** A broken network looks like one where nothing changes. So it
+  asks for the attributes of the root every 5 seconds while it remembers something. An unused mount sends nothing, as
+  all has expired after a minute.
+- **An answer that crosses with news about the same file is used, but not remembered,** as it can be older.
+- **Opening a file still asks the server** by default, see [decision 1](#decisions).
+
+## The protocol
+
+A promise like [`ordered`](../ordered-requests.md), asked for in the version: `9P2000.L+ordered+changes`. Without it in
+the answer, nothing below is used. Other clients, such as the Linux kernel's, see no difference.
+
+| Part | Proposal | Why |
+| --- | --- | --- |
+| Ask to watch a file | A new bit in the `request_mask` of `Tgetattr` | No extra message. The client asks for attributes anyway |
+| The server agrees | The same bit in `valid` of `Rgetattr` | It can refuse for each file, and there is no doubt which are watched |
+| Get the news | `Tread` on a fid from `Twalk` to the name `/changes` | No file can have a name with `/`, so none is hidden |
+| Stop watching a file | `Tclunk` of the fid that was asked with | The client has one for each file it knows, and clunks it when it forgets the file |
+
+The answer to the `Tread` is a list of changes: `kind[1] qid[13] name[s]`.
+
+| Kind | Meaning | The client forgets |
+| --- | --- | --- |
+| Attributes | Permissions, times or links | Attributes |
+| Content | It was written or truncated, or a writer closed it | Attributes and content |
+| Name | In this directory, `name` was created, removed or replaced | The name, the listing, and attributes of the directory |
+| Everything | Some changes were lost | All it remembers |
+
+Changes that wait are kept once for each file and kind, and each name. So a file that is written all the time costs one
+message for each round trip, not one for each write.
+
+### Alternatives
+
+| | Verdict |
+| --- | --- |
+| Ask often whether anything changed | A round trip each time, or a delay. That is today's design |
+| A new pair of messages | Cleaner to read, but `flush`, the size limit and `clunk` would have to be defined again |
+| Messages from the server without a request | Not 9P: no client library expects them |
+| Leases, where a change waits until all clients have agreed | The only strict way, as with NFS. A client that hangs holds up others, and programs on the server do not take part. Possible later, on top of this |
+
+## Where the server learns of changes
+
+Tried on Linux 6.17 with ext4 and tmpfs, as a normal user, with the `O_PATH` descriptors that `HostFS` has:
+
+| | `inotify` | `fanotify` |
+| --- | --- | --- |
+| Others write, change permissions, create, remove, rename | Yes | Yes |
+| A write through another name of the file (hard link) | Only if the file itself is watched, not its directory | The same |
+| **Tells own changes from those of others** | No | **Yes**, by process |
+| Watches for each user, on this computer | 65 536 | 527 872 |
+| To add one | 1.9 µs | 2.2 µs |
+| Whole file systems | No | Only with `CAP_SYS_ADMIN` |
+
+**`fanotify` is the choice**, because of rule 4. There are two sources, and each change is seen by exactly one:
+
+- **Changes by the server itself**, which come from clients: the session that makes one knows it, and tells the others.
+  This works for files in memory too, and on every system.
+- **Changes by anyone else**, from `fanotify`. Events of the own process are ignored. This includes the servers of other
+  users behind the gateway, NFS, and local programs.
+
+Each file is watched by itself, not only its directory, because of hard links. Only files that a client asks about are.
+
+### What is not seen
+
+- **Writes through `mmap`** by programs on the server: nothing is reported until the file is unmapped. Then it is.
+- **File systems that do not support it,** other systems than Linux, files that the user may not read, and more files
+  than the limit: the server does not agree to watch, and the client remembers for 3 seconds as today.
+- **Not tried:** changes by an NFS server on the same computer, btrfs, XFS, and older kernels. `fanotify` without
+  privileges needs Linux 5.13.
+
+### The service has to allow it
+
+The units of apsiod allow the system calls of `@system-service`, and `fanotify_init` and `fanotify_mark` are not among
+them. This was confirmed: they fail with `EPERM` there. The units of the daemons that serve files need
+`SystemCallFilter=fanotify_init fanotify_mark` in addition. No capability is needed. If it is missing, everything works
+as today, and the log says so.
+
+## The work
+
+**libkasofs.** `HostFS` can watch a node and has a descriptor that is readable when there are changes. The VFS reports
+its own changes, with who made them. A watch belongs to a `Hold`, so it ends with the fid.
+
+**libapsio.**
+
+- A `Tread` for changes that has to wait takes none of the 8 `maxRequests` and no buffer. One for each session: a second
+  one is an error.
+- It is answered with no data when its fid is clunked, before that, and before the `Rflush` that names it. `version` and
+  a disconnect drop it.
+- It does not count for `idleTimeout`, and does not keep a session alive.
+- The list of waiting changes has a limit (1024). Past it, it becomes "everything".
+
+**The client.** It keeps listings and missing names, and tells the kernel to forget with
+`fuse_lowlevel_notify_inval_inode` and `_inval_entry`.
+
+- These calls can wait for an operation that itself waits for an answer. So **a thread of their own** has to make them,
+  not the one that reads answers. Otherwise the mount can hang.
+- Names have to be forgotten one by one, or all at once with the "epoch" of recent kernels, which has to be checked.
+- The `Tread` that waits must not count as work in progress, or the client would stop
+  [watching for answers](fewer-round-trips.md#results), or watch for ever.
+
+**Security.** A client is told only about files it has a fid for, and could have asked for at any time. The names in a
+directory are told only if it may list it. Watches are limited by `maxFids`.
+
+## Tests
+
+- **Session tests:** each rule and each kind, own changes are not told, `flush`, `clunk`, `version`, a disconnect, too
+  many changes, a server that can not watch, and 8 other requests while the `Tread` waits.
+- **With a mount:** two mounts and a local program change the same tree at random, and after each step both mounts have
+  to show the state of the server within a second. With the added delay, and with the news held back.
+- **A network that goes silent:** after 10 seconds nothing old is shown.
+- **Mistakes that hang** a mount: many changes from outside while many files are looked up and created.
+
+## Plan
+
+Each step can end the plan.
+
+1. **Measure NFS with repeated work:** the table above in `apsiod/test/speed`, beside NFS, in the virtual machine. *Go
+   on if* the client loses to NFS somewhere, or a client that trusts takes at most half the time of NFS for `git
+   status`.
+2. **libkasofs:** watch files, with tests. Also try btrfs, XFS and changes by an NFS server.
+3. **libapsio:** the promise, the bit and the `Tread`, with the session tests. *Stop if* watching makes looking up files
+   more than 5% slower.
+4. **The client:** forgetting first, then remembering listings and missing names, then 60 seconds. *Go on if* the test
+   with two mounts finds nothing in an hour.
+5. **Measure** in the virtual machine and between two real computers, the first run of all work too. *Keep it if*
+   repeated work takes at most a third of today's time with 10 ms, and nothing else is more than 5% slower.
+
+Steps 1 and 2 do not touch the client. Step 4 has to wait until the changes of large writes in it are committed.
+
+## Decisions
+
+1. **Does opening a file still ask the server?**
+   - *Yes* (recommended as the default): what one computer has closed, another sees when it opens it, always. Work that
+     opens many files again still takes a round trip for each.
+   - *No*, as an option to measure: faster for those. A change can be missed if the file is opened in the moment in
+     which the news is under way, usually about a millisecond in a local network, and up to 10 seconds if the network
+     fails.
+2. **May the services use `fanotify`?** The units allow two more system calls. *Recommended.* The alternative is
+   `inotify`, which is allowed already, but can not tell whose change it was. Then clients would forget what they have
+   just written.
+3. **How long to remember at most, and to trust a silent network?** *Recommended:* 60 and 10 seconds. The first is what
+   NFS users have. A shorter second value costs more messages.
+4. **Begin with step 1?** It costs little, and can show that the rest is not worth it.
