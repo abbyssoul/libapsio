@@ -227,8 +227,9 @@ with `splice`, and the server's thread sends the first bytes of the response, an
   is there, as a file can become shorter at any time. It also keeps the disk away from the server's thread.
 - **When:** the driver supports it, 128 KiB or more are there to be read, and nothing but the kernel has to encrypt.
   Smaller reads are quicker with a copy. What does not fit into the pipe is copied too.
-- **In parts:** at most 256 KiB are sent before other clients have their turn. Encryption by the kernel happens on the
-  server's thread, and 1 MiB can take more than half a millisecond.
+- **Whole:** a response is sent for as long as the socket takes data. When the kernel encrypts, 1 MiB can take more than half
+  a millisecond, and other clients wait. Sending 256 KiB at a time shortened that, but made large reads slower: up to
+  a half over TCP, where nothing is encrypted, and 10-20% with TLS.
 - **Pipes** are shared by all sessions, at most 32 of 1 MiB, as Linux limits their size for each user. Without a free
   one, an I/O thread copies the data into the buffer of the response. A pipe that still has data when its session ends
   is closed, never used again.

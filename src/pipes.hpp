@@ -107,17 +107,10 @@ struct PipedMessage {
 	PipedData*			data{nullptr};
 	Solace::MemoryView	tail;
 
-	/// Most that is sent from the pipe in one go. If the kernel encrypts it, that takes time, and other clients wait.
-	static constexpr size_t MaxAtOnce = 256 * 1024;
-
-	/// Whether nothing is left to send.
-	bool isSent() const noexcept { return head.empty() && (!data || data->size == 0) && tail.empty(); }
-
 	/**
-	 * Send as much as possible without waiting, up to a limit.
+	 * Send as much as possible without waiting.
 	 * @param socket A socket in non-blocking mode. Nothing else may be sent to it until the message is complete.
-	 * @return Nothing if all was sent, or if it is time for others: then call this again, @see isSent. would_block if the
-	 * socket takes no more, or an error.
+	 * @return Nothing if all was sent, would_block if there is more to send, or an error.
 	 */
 	asio::error_code
 	sendTo(int socket) noexcept;

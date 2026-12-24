@@ -3792,38 +3792,6 @@ TEST_F(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
 	EXPECT_EQ("", dataOf(client.call(styxe::Request::Read{2, CachedFs::FileSize, MaxCount})));
 }
 
-#if defined(__linux__)
-
-TEST_F(TestLargeReads, aPipeIsSentInParts) {
-	constexpr size_t Size = 2 * impl::PipedMessage::MaxAtOnce + 4096;
-	auto const from = _server.pipes().take();
-	auto const to = _server.pipes().take();  // It takes the place of a socket, as it certainly has space for all
-	if (!from || !to) {
-		GTEST_SKIP() << "The user has too many pipes";
-	}
-	auto const content = pattern(Size, 5);
-	ASSERT_EQ(static_cast<ssize_t>(Size), ::write(from->input(), content.data(), Size));
-	from->size = Size;
-
-	auto message = impl::PipedMessage{{}, from.get(), {}};
-	for (auto const left : {Size - impl::PipedMessage::MaxAtOnce, size_t{4096}, size_t{0}}) {
-		EXPECT_FALSE(message.isSent());
-		ASSERT_FALSE(message.sendTo(to->input()));
-		EXPECT_EQ(left, from->size);
-	}
-	EXPECT_TRUE(message.isSent());
-
-	auto received = std::string(Size, '\0');
-	for (size_t size = 0; size < Size;) {
-		auto const count = ::read(to->output(), received.data() + size, Size - size);
-		ASSERT_LT(0, count);
-		size += static_cast<size_t>(count);
-	}
-	EXPECT_TRUE(content == received);
-}
-
-#endif  // __linux__
-
 TEST_F(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
 	auto pipe = _server.pipes().take();
 	if (!pipe) {

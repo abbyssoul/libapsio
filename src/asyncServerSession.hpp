@@ -1190,10 +1190,6 @@ protected:
 			});
 			return;
 		}
-		if (!ec && !_pipedResponse.isSent()) {
-			asio::post(server().iocontext(), [self = shared_from_this(), this]() { writePipedResponse({}); });
-			return;
-		}
 
 		onResponseSent(ec);
 	}
