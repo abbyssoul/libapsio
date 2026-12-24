@@ -20,12 +20,11 @@
  ******************************************************************************/
 #include <apsio/auth.hpp>    // Class being tested.
 
+#include "hostUser.hpp"
+
 #include <gtest/gtest.h>
 
 #include <string>
-
-#include <pwd.h>  // getpwuid
-#include <unistd.h>  // getuid
 
 using namespace Solace;
 using namespace apsio::Auth;
@@ -86,8 +85,8 @@ namespace {
 /// Name of the account that the tests run as. "root" if there is none, as in some containers.
 std::string
 ownAccount() {
-	auto const* account = getpwuid(getuid());  // NOLINT(runtime/threadsafe_fn): tests run on one thread
-	return account ? account->pw_name : "root";
+	auto const account = currentUser();
+	return account ? account->name : "root";
 }
 
 Claim
@@ -124,6 +123,17 @@ TEST(AuthStrategy, refusesWhatItDoesNotImplement) {
 	EXPECT_TRUE(strategy.begin(claimOf("root")).isError());
 }
 
+
+#ifdef _WIN32
+
+TEST(AuthStrategy, acceptsNobodyWithoutHostAccounts) {
+	auto const root = Peer{kasofs::User{0, 0}, "root", true};
+	EXPECT_TRUE(TrustedLocalUsers{}.authenticate(claimOf("root", none, root)).isError());
+	EXPECT_TRUE(PeerCredentials{PeerCredentials::Root::Anyone}.authenticate(claimOf("root", none, root)).isError());
+	EXPECT_TRUE(CertificateUsers{CertificateUsers::Root::Allowed}.authenticate(claimOf("root", none, root)).isError());
+}
+
+#else
 
 TEST(AuthTrustedLocalUsers, acceptsHostAccountsOnly) {
 	TrustedLocalUsers strategy;
@@ -202,3 +212,5 @@ TEST(AuthCertificateUsers, acceptsTheUserOfTheCertificateOnly) {
 	EXPECT_TRUE(trusting.authenticate(claimOf("root", none, Peer{kasofs::User{0, 0}})).isError());
 	EXPECT_TRUE(PeerCredentials{}.authenticate(claimOf("root", none, withCertificate("root"))).isError());
 }
+
+#endif  // _WIN32

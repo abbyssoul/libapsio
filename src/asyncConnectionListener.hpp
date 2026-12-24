@@ -23,8 +23,6 @@
 
 #include <asio/steady_timer.hpp>
 
-#include <sys/types.h>  // dev_t, ino_t
-
 #include <algorithm>  // std::min, std::remove_if
 #include <chrono>
 #include <string>
@@ -50,6 +48,13 @@ struct AsyncServerBase :
 
 namespace impl {
 
+/// Tells the files of this host apart: two paths with the same id are the same file.
+struct FileId {
+	Solace::uint64	device{0};
+	Solace::uint64	inode{0};
+};
+
+
 /// The file of a Unix socket that a listener has bound: removed with this object, unless another file took its place.
 struct SocketFile {
 	SocketFile() noexcept = default;
@@ -68,8 +73,7 @@ struct SocketFile {
 	SocketFile& swap(SocketFile& rhs) noexcept {
 		using std::swap;
 		swap(_path, rhs._path);
-		swap(_device, rhs._device);
-		swap(_inode, rhs._inode);
+		swap(_id, rhs._id);
 
 		return *this;
 	}
@@ -78,8 +82,7 @@ struct SocketFile {
 
 private:
 	std::string	_path;  //!< Empty if there is no file to remove
-	dev_t		_device{};
-	ino_t		_inode{};
+	FileId		_id;
 };
 
 
@@ -98,7 +101,7 @@ startAcceptor(asio::local::stream_protocol::acceptor& acceptor, Solace::DialStri
 Solace::Result<SocketFile, asio::error_code>
 startAcceptor(asio::ip::tcp::acceptor& acceptor, Solace::DialString const& endpoint, int backlog);
 
-/// Accept connections of a Unix socket that listens already. The descriptor stays the caller's.
+/// Accept connections of a Unix socket that listens already. The descriptor stays the caller's. An error on Windows.
 asio::error_code
 adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int descriptor);
 

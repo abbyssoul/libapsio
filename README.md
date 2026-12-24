@@ -70,6 +70,9 @@ a complete program, and [docs/design.md](docs/design.md) for how the server work
     See [Authentication](docs/design.md#authentication).
   - A rule compares the `aname` as the client wrote it. It decides who can attach, and does not hide other parts
     of the tree: give each group of users its own VFS, or rely on file permissions.
+  - **Windows** has no numeric user ids, so the library finds no accounts there: `PeerCredentials`,
+    `CertificateUsers` and `TrustedLocalUsers` refuse everyone. Implement `Auth::Strategy` to let clients in. Owners
+    are shown by number, and `inheritedSocket` is not supported.
 - **Limits.** The size of `kasofs::RamFS` and the number of nodes of a `kasofs::Vfs` are set when they are made: a
   client that reaches them gets an error. `Server::Config` bounds connections, message size (256 bytes to 16 MiB, header
   included, 1 MiB by default), and the fids, locks, authentication exchanges and simultaneous requests of a session. A client has `authTimeout`

@@ -147,3 +147,6 @@ class LibapsioConan(ConanFile):
         self.cpp_info.set_property("cmake_target_name", "libapsio::libapsio")
         self.cpp_info.set_property("pkg_config_name", "libapsio")
         self.cpp_info.libs = ["apsio"]
+        if self.settings.os == "Windows":
+            # The same as the library is built with: Asio is configured by it
+            self.cpp_info.defines = ["_WIN32_WINNT=0x0A00"]

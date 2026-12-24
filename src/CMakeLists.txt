@@ -4,6 +4,7 @@ set(SOURCE_FILES
     authFile.cpp
     asyncConnectionListener.cpp
     asyncServerSession.cpp
+    hostAccounts.cpp
     lockTable.cpp
     server.cpp
     simpleServer.cpp
@@ -21,6 +22,8 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 # Private headers shared between library sources (not installed).
 target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${PROJECT_NAME} PUBLIC libstyxe::libstyxe libkasofs::libkasofs libsolace::libsolace asio::asio)
+# Unix sockets need Windows 10. Users of the library need the same value: Asio is configured by it.
+target_compile_definitions(${PROJECT_NAME} PUBLIC $<$<PLATFORM_ID:Windows>:_WIN32_WINNT=0x0A00>)
 if (APSIO_WITH_TLS)
   target_compile_definitions(${PROJECT_NAME} PRIVATE APSIO_WITH_TLS)
   target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)

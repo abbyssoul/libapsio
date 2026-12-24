@@ -16,12 +16,11 @@
 #include "forwardedSession.hpp"
 
 #include "asio_utils.hpp"
+#include "socketPath.hpp"
 
 #include <solace/output_utils.hpp>
 
 #include <asio/write.hpp>
-
-#include <sys/un.h>  // sockaddr_un
 
 #include <algorithm>
 #include <iostream>
@@ -33,6 +32,12 @@ using namespace apsio::impl;
 
 bool
 impl::isSocketName(std::string const& user) noexcept {
+#ifdef _WIN32
+	// These also lead to another directory, or stand for a file whose name is written in another way
+	if (user.find_first_of("\\:") != user.npos || (!user.empty() && (user.back() == '.' || user.back() == ' '))) {
+		return false;
+	}
+#endif
 	return !user.empty() && user.front() != '.' &&
 		   std::none_of(user.begin(), user.end(), [](char c) {
 			   return c == '/' || static_cast<unsigned char>(c) < ' ' || c == '\x7f';
@@ -107,7 +112,7 @@ void
 ForwardedSession::connect() {
 	auto const& user = _client.user();
 	auto const path = _directory + '/' + user;
-	if (!isSocketName(user) || path.size() >= sizeof(sockaddr_un::sun_path)) {
+	if (!isSocketName(user) || path.size() > MaxSocketPathLength) {
 		std::clog << "Forwarding refused: a user can not have this name" << std::endl;
 		terminate();
 		return;

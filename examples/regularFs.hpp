@@ -31,6 +31,20 @@
 #include <sys/types.h>
 
 
+#ifdef _WIN32
+// Plain stat() and fseek() of Windows can not handle files of 2 GiB and more
+using FileStatus = struct _stat64;
+using FileOffset = __int64;
+inline int statusOf(char const* path, FileStatus& status) noexcept { return _stat64(path, &status); }
+inline int seekTo(FILE* file, FileOffset offset) noexcept { return _fseeki64(file, offset, SEEK_SET); }
+#else
+using FileStatus = struct stat;
+using FileOffset = off_t;
+inline int statusOf(char const* path, FileStatus& status) noexcept { return stat(path, &status); }
+inline int seekTo(FILE* file, FileOffset offset) noexcept { return fseeko(file, offset, SEEK_SET); }
+#endif
+
+
 /**
  * VFS driver to serve *regular* system files, read-only.
  */
@@ -85,12 +99,12 @@ struct RegularFS final : public kasofs::Filesystem {
 		if (it == _openFiles.end()) {
 			return makeError(Solace::GenericError::BADF, "read");
 		}
-		if (offset > static_cast<size_type>(std::numeric_limits<off_t>::max())) {
+		if (offset > static_cast<size_type>(std::numeric_limits<FileOffset>::max())) {
 			return makeError(Solace::GenericError::INVAL, "read: offset");
 		}
 
 		auto* const file = it->second.get();
-		if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) {
+		if (seekTo(file, static_cast<FileOffset>(offset)) != 0) {
 			return Solace::makeErrno("read: seek");
 		}
 
@@ -132,15 +146,16 @@ struct RegularFS final : public kasofs::Filesystem {
 	/// Make a node stand for the file at the given path, with the file's owner, times, size and read permissions.
 	kasofs::Result<void>
 	bind(std::string path, kasofs::INode& node) {
-		struct stat fileStats;
-		if (stat(path.c_str(), &fileStats) != 0) {
+		FileStatus fileStats;
+		if (statusOf(path.c_str(), fileStats) != 0) {
 			return Solace::makeErrno("bind");
 		}
 
 		node.atime = fileStats.st_atime;
 		node.mtime = fileStats.st_mtime;
 		node.dataSize = fileStats.st_size;
-		node.owner = kasofs::User{fileStats.st_uid, fileStats.st_gid};
+		node.owner = kasofs::User{static_cast<Solace::uint32>(fileStats.st_uid),
+								  static_cast<Solace::uint32>(fileStats.st_gid)};
 		node.permissions = kasofs::FilePermissions{static_cast<Solace::uint32>(fileStats.st_mode & 0444)};
 		_paths.insert_or_assign(node.vfsData, Solace::mv(path));
 

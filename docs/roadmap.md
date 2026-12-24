@@ -42,7 +42,8 @@ Files on disk are served since `kasofs::HostFS`, and several requests at once. W
 
 - **NFS was measured** in a virtual machine, see apsiod's
   [comparison](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md). Several readers of large files
-  are about as fast, and small files take 4 to 40 times as long. Two real machines are still to be tried.
+  are about as fast, and small files take 4 to 40 times as long. Between two real computers it was
+  2 to 15 times.
 - **Fewer requests for small files.** This matters most. The Linux client asks one thing at a time, 7 for the attributes
   of one file. An experimental client that does not wait is as fast as encrypted NFS or faster in most tests on a 1 Gb/s
   network, see the [results and next experiments](proposals/fewer-round-trips.md#results). For the kernel's client, see

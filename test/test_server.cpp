@@ -40,6 +40,12 @@ using namespace apsio;
 
 namespace /*anonymous*/ {
 
+/// Whether there is a file of any kind at the path. It is not followed: Windows can not open a socket as a file.
+bool isPresent(std::string const& path) {
+	return std::filesystem::exists(std::filesystem::symlink_status(path));
+}
+
+
 struct TestServer: public ::testing::Test {
 
 	void SetUp() override {
@@ -161,9 +167,9 @@ TEST_F(TestServer, terminatedListenerRemovesItsSocket) {
 	{
 		auto maybeListener = server.listen(unixEndpoint("socket"), Server::Config{});
 		ASSERT_TRUE(maybeListener.isOk());
-		EXPECT_TRUE(std::filesystem::exists(path));
+		EXPECT_TRUE(isPresent(path));
 		EXPECT_TRUE((*maybeListener)->terminate().isOk());
-		EXPECT_FALSE(std::filesystem::exists(path));
+		EXPECT_FALSE(isPresent(path));
 	}
 
 	// The address can be used again. A file that takes the socket's place is not the listener's to remove.
@@ -172,9 +178,11 @@ TEST_F(TestServer, terminatedListenerRemovesItsSocket) {
 	std::filesystem::rename(path, _directory.file("moved"));  // Keeps the inode, so that it can not be reused
 	std::ofstream{path} << "data";
 	EXPECT_TRUE((*maybeListener)->terminate().isOk());
-	EXPECT_TRUE(std::filesystem::exists(path));
+	EXPECT_TRUE(isPresent(path));
 }
 
+
+#ifndef _WIN32  // Sockets can not be inherited there
 
 TEST_F(TestServer, inheritedSocketIsUsed) {
 	auto const path = _directory.file("inherited");
@@ -201,7 +209,7 @@ TEST_F(TestServer, inheritedSocketIsUsed) {
 
 	// The socket belongs to someone else, who can go on using it
 	EXPECT_TRUE((*maybeListener)->terminate().isOk());
-	EXPECT_TRUE(std::filesystem::exists(path));
+	EXPECT_TRUE(isPresent(path));
 	asio::error_code ec;
 	asio::local::stream_protocol::socket{_iocontext}.connect({path}, ec);
 	EXPECT_FALSE(ec) << ec.message();
@@ -228,6 +236,8 @@ TEST_F(TestServer, inheritedSocketHasToListen) {
 	EXPECT_FALSE(isListening(kProtocolTCP, tcp.native_handle()));  // Not supported
 	EXPECT_FALSE(isListening(kProtocolUnix, -1));
 }
+
+#endif  // _WIN32
 
 
 TEST_F(TestServer, invalidEndpointsFail) {

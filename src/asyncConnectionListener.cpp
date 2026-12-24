@@ -20,17 +20,28 @@
 #include "tls.hpp"
 #endif
 
+#include "socketPath.hpp"
+
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 
 #include <charconv>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>  // CreateFileA
+#else
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>  // sockaddr_un
 #include <unistd.h>  // unlink
+
+#include <cerrno>
+#endif
+#if defined(__APPLE__)
+#include <libproc.h>  // proc_pidfdinfo
+#endif
 
 
 using namespace Solace;
@@ -40,17 +51,88 @@ using namespace styxe;
 apsio::Result<void> apsio::AsyncServerBase::terminate() { return Ok(); }
 
 
+namespace /*anonymous*/ {
+
+#ifdef _WIN32
+
+/// Id of the file at a path, or none if there is no file. A socket is not followed: it can not be opened as a file.
+Optional<apsio::impl::FileId>
+identify(std::string const& path) noexcept {
+	auto const file = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES,
+								  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+								  FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		return none;
+	}
+
+	BY_HANDLE_FILE_INFORMATION information;
+	auto const isKnown = GetFileInformationByHandle(file, &information) != 0;
+	CloseHandle(file);
+	if (!isKnown) {
+		return none;
+	}
+
+	return apsio::impl::FileId{information.dwVolumeSerialNumber,
+							   (uint64{information.nFileIndexHigh} << 32) | information.nFileIndexLow};
+}
+
+
+void
+removeFile(std::string const& path) noexcept {
+	DeleteFileA(path.c_str());
+}
+
+#else
+
+/// Id of the file at a path, or none if there is no file. Links are not followed.
+Optional<apsio::impl::FileId>
+identify(std::string const& path) noexcept {
+	struct stat status;
+	if (lstat(path.c_str(), &status) != 0) {
+		return none;
+	}
+
+	return apsio::impl::FileId{static_cast<uint64>(status.st_dev), static_cast<uint64>(status.st_ino)};
+}
+
+
+void
+removeFile(std::string const& path) noexcept {
+	unlink(path.c_str());
+}
+
+
+/// Whether a socket accepts connections. False with errno set if that can not be told.
+bool
+isListening(int descriptor) noexcept {
+	errno = 0;
+#if defined(__APPLE__)
+	// The kernel does not implement SO_ACCEPTCONN as an option that can be read, but it reports the flag here
+	socket_fdinfo information{};
+	auto const size = proc_pidfdinfo(getpid(), descriptor, PROC_PIDFDSOCKETINFO, &information, sizeof(information));
+	return size == static_cast<int>(sizeof(information)) && (information.psi.soi_options & SO_ACCEPTCONN) != 0;
+#else
+	int value = 0;
+	socklen_t size = sizeof(value);
+	return getsockopt(descriptor, SOL_SOCKET, SO_ACCEPTCONN, &value, &size) == 0 && value != 0;
+#endif
+}
+
+#endif  // _WIN32
+
+}  // anonymous namespace
+
+
 apsio::impl::SocketFile::SocketFile(std::string path)
 	: _path{mv(path)}
 {
-	struct stat status;
-	if (lstat(_path.c_str(), &status) != 0) {  // Removed already: there is nothing to own
+	auto const maybeId = identify(_path);
+	if (!maybeId) {  // Removed already: there is nothing to own
 		_path.clear();
 		return;
 	}
 
-	_device = status.st_dev;
-	_inode = status.st_ino;
+	_id = *maybeId;
 }
 
 
@@ -60,9 +142,9 @@ apsio::impl::SocketFile::remove() noexcept {
 		return;
 	}
 
-	struct stat status;
-	if (lstat(_path.c_str(), &status) == 0 && status.st_dev == _device && status.st_ino == _inode) {
-		unlink(_path.c_str());
+	auto const maybeId = identify(_path);
+	if (maybeId && (*maybeId).device == _id.device && (*maybeId).inode == _id.inode) {
+		removeFile(_path);
 	}
 	_path.clear();
 }
@@ -111,7 +193,7 @@ apsio::impl::startAcceptor(asio::local::stream_protocol::acceptor& acceptor, Dia
 	if (path.empty() || path.find('\0') != path.npos) {
 		return asio::error_code{asio::error::invalid_argument};
 	}
-	if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+	if (path.size() > MaxSocketPathLength) {
 		return asio::error_code{asio::error::name_too_long};
 	}
 
@@ -163,21 +245,32 @@ apsio::impl::startAcceptor(asio::ip::tcp::acceptor& acceptor, DialString const& 
 }
 
 
+#ifdef _WIN32
+
+asio::error_code
+apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor&, int) {
+	return asio::error_code{asio::error::operation_not_supported};
+}
+
+#else
+
 asio::error_code
 apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int descriptor) {
 	sockaddr_un address{};
 	socklen_t addressSize = sizeof(address);
 	int type = 0;
-	int isListening = 0;
 	socklen_t typeSize = sizeof(type);
-	socklen_t isListeningSize = sizeof(isListening);
 	if (getsockname(descriptor, reinterpret_cast<sockaddr*>(&address), &addressSize) != 0 ||
-		getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 ||
-		getsockopt(descriptor, SOL_SOCKET, SO_ACCEPTCONN, &isListening, &isListeningSize) != 0) {
+		getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0) {
 		return asio::error_code{errno, asio::error::get_system_category()};
 	}
-	if (address.sun_family != AF_UNIX || type != SOCK_STREAM || !isListening) {
+	if (address.sun_family != AF_UNIX || type != SOCK_STREAM) {
 		return asio::error_code{asio::error::invalid_argument};
+	}
+	if (!isListening(descriptor)) {
+		return (errno != 0)
+				? asio::error_code{errno, asio::error::get_system_category()}
+				: asio::error_code{asio::error::invalid_argument};
 	}
 
 	auto const duplicate = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
@@ -193,6 +286,8 @@ apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int d
 
 	return ec;
 }
+
+#endif  // _WIN32
 
 
 asio::error_code

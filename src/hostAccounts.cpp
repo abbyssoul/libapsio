@@ -1,0 +1,112 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+#include "hostAccounts.hpp"
+
+#include <cstdio>  // snprintf
+#include <cstring>  // memchr, memcpy
+
+#ifndef _WIN32
+#include <grp.h>  // getgrgid_r
+#include <pwd.h>  // getpwnam_r, getpwuid_r
+#endif
+
+
+using namespace Solace;
+using namespace apsio::impl;
+
+
+namespace /*anonymous*/ {
+
+/// Write a numeric id as decimal into the buffer: the name of an id that has no account.
+StringView
+idAsName(uint32 id, AccountRecord& buffer) noexcept {
+	auto const length = snprintf(buffer, sizeof(buffer), "%u", id);
+
+	return StringView{buffer, static_cast<StringView::size_type>(length > 0 ? length : 0)};
+}
+
+}  // anonymous namespace
+
+
+#ifdef _WIN32
+
+Optional<kasofs::User>
+apsio::impl::findAccount(StringView) noexcept {
+	return none;
+}
+
+
+StringView
+apsio::impl::userName(uint32 uid, AccountRecord& record) noexcept {
+	return idAsName(uid, record);
+}
+
+
+StringView
+apsio::impl::groupName(uint32 gid, AccountRecord& record) noexcept {
+	return idAsName(gid, record);
+}
+
+#else
+
+Optional<kasofs::User>
+apsio::impl::findAccount(StringView name) noexcept {
+	char nameBuffer[256];
+	char recordBuffer[4096];
+
+	// A name must be looked up as it is given: one that is cut short could be the name of another user.
+	auto const nameSize = name.size();
+	if (nameSize == 0 || nameSize >= sizeof(nameBuffer) || memchr(name.data(), 0, nameSize)) {
+		return none;
+	}
+
+	memcpy(nameBuffer, name.data(), nameSize);
+	nameBuffer[nameSize] = 0;
+
+	passwd account;
+	passwd* found = nullptr;
+	if (getpwnam_r(nameBuffer, &account, recordBuffer, sizeof(recordBuffer), &found) != 0 || found != &account) {
+		return none;  // There is no such account, or its record is too big
+	}
+
+	return kasofs::User{account.pw_uid, account.pw_gid};
+}
+
+
+StringView
+apsio::impl::userName(uint32 uid, AccountRecord& record) noexcept {
+	passwd account;
+	passwd* found = nullptr;
+	if (getpwuid_r(uid, &account, record, sizeof(record), &found) == 0 && found == &account) {
+		return StringView{account.pw_name};
+	}
+
+	return idAsName(uid, record);
+}
+
+
+StringView
+apsio::impl::groupName(uint32 gid, AccountRecord& record) noexcept {
+	group account;
+	group* found = nullptr;
+	if (getgrgid_r(gid, &account, record, sizeof(record), &found) == 0 && found == &account) {
+		return StringView{account.gr_name};
+	}
+
+	return idAsName(gid, record);
+}
+
+#endif  // _WIN32

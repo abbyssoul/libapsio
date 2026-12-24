@@ -242,6 +242,7 @@ struct Server {
 		 * A Unix socket that listens already, to be used by a "unix" endpoint instead of making one, such as a socket
 		 * that systemd passes to a service. The listener uses a duplicate of the descriptor. It does not remove the
 		 * file, and other holders of the socket can go on accepting after the listener is terminated.
+		 * Not supported on Windows: listening fails.
 		 */
 		Solace::Optional<int>	inheritedSocket{};
 

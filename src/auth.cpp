@@ -15,9 +15,9 @@
 */
 #include "apsio/auth.hpp"
 
+#include "hostAccounts.hpp"
+
 #include <algorithm>
-#include <string.h>
-#include <pwd.h>
 
 
 using namespace Solace;
@@ -35,38 +35,13 @@ Auth::Strategy::~Strategy() = default;
 
 namespace  {
 
-Optional<kasofs::User>
-lookup(StringView uname) {
-	char uNameBuffer[256];
-	char pwdBuffer[4096];
-
-	// A name must be looked up as it is given: one that is cut short could be the name of another user.
-	auto const nameSize = uname.size();
-	if (nameSize == 0 || nameSize >= sizeof(uNameBuffer) || memchr(uname.data(), 0, nameSize)) {
-		return none;
-	}
-
-	memcpy(uNameBuffer, uname.data(), nameSize);
-	uNameBuffer[nameSize] = 0;
-
-	passwd pass;
-	passwd* result;
-	if (getpwnam_r(uNameBuffer, &pass, pwdBuffer, sizeof(pwdBuffer), &result) != 0)
-		return none;  // Error retrieving record. Probably buffer too small :(
-
-	if (result != &pass)
-		return none;  // Could not find an entry
-
-	return kasofs::User{result->pw_uid, result->pw_gid};
-}
-
 /**
  * The account a client names. If it gives a uid too, that must be the account's. A uid alone is not enough: the rules
  * of a policy are for names, so one that denies a user would not apply.
  */
 Optional<kasofs::User>
 lookup(Auth::Claim const& claim) {
-	auto const maybeUser = lookup(claim.uname);
+	auto const maybeUser = impl::findAccount(claim.uname);
 	if (maybeUser && claim.uid && *claim.uid != (*maybeUser).uid) {
 		return none;
 	}

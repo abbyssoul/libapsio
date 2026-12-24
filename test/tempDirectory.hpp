@@ -19,20 +19,30 @@
 
 #include <cstdlib>  // mkdtemp on Linux
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 
+#ifndef _WIN32
 #include <unistd.h>  // mkdtemp on macOS
+#endif
 
 
 /// A new directory for the files of one test, so that tests can run side by side. Removed with its content.
 struct TempDirectory {
 	TempDirectory() {
+#ifdef _WIN32
+		std::random_device random;
+		do {  // Until the name is a new one
+			_path = std::filesystem::temp_directory_path() / ("apsio-test-" + std::to_string(random()));
+		} while (!std::filesystem::create_directory(_path));
+#else
 		auto pattern = (std::filesystem::temp_directory_path() / "apsio-test-XXXXXX").string();
 		if (!mkdtemp(pattern.data())) {
 			throw std::runtime_error("mkdtemp");
 		}
 		_path = pattern;
+#endif
 	}
 
 	~TempDirectory() {

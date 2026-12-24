@@ -23,6 +23,7 @@
 #include "asio_utils.hpp"
 #include "asyncServerSession.hpp"
 #include "authFile.hpp"
+#include "hostUser.hpp"
 #include "tempDirectory.hpp"
 
 #if defined(__linux__)
@@ -55,11 +56,11 @@
 #include <type_traits>
 #include <vector>
 
-#include <grp.h>  // getgrgid
-#include <pwd.h>  // getpwuid
+#ifndef _WIN32
 #include <sys/resource.h>  // setrlimit
 #include <sys/stat.h>  // chmod
 #include <unistd.h>  // dup
+#endif
 
 
 using namespace Solace;
@@ -69,15 +70,15 @@ using namespace apsio;
 namespace /*anonymous*/ {
 
 #if defined(__SANITIZE_ADDRESS__)
-constexpr bool IsSanitized = true;
+[[maybe_unused]] constexpr bool IsSanitized = true;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-constexpr bool IsSanitized = true;
+[[maybe_unused]] constexpr bool IsSanitized = true;
 #else
-constexpr bool IsSanitized = false;
+[[maybe_unused]] constexpr bool IsSanitized = false;
 #endif
 #else
-constexpr bool IsSanitized = false;
+[[maybe_unused]] constexpr bool IsSanitized = false;
 #endif
 
 constexpr styxe::Fid RootFid = 1;
@@ -263,7 +264,8 @@ struct Client {
 			asio::error_code ec;
 			byte probe;
 			auto const bytesRead = _socket.read_some(asio::buffer(&probe, 1), ec);
-			if (ec == asio::error::eof || ec == asio::error::connection_reset) {
+			if (ec == asio::error::eof || ec == asio::error::connection_reset ||
+				ec == asio::error::connection_aborted) {
 				return true;  // Closed without a response
 			}
 			if (!ec && bytesRead > 0) {
@@ -359,13 +361,11 @@ private:
 
 /// Name of a host account, as the server should report it: the account name, or the id as a number.
 std::string expectedUserName(uint32 uid) {
-	auto const* record = getpwuid(uid);  // NOLINT(runtime/threadsafe_fn): tests run on one thread
-	return record ? std::string{record->pw_name} : std::to_string(uid);
+	return accountName(uid).value_or(std::to_string(uid));
 }
 
 std::string expectedGroupName(uint32 gid) {
-	auto const* record = getgrgid(gid);  // NOLINT(runtime/threadsafe_fn): tests run on one thread
-	return record ? std::string{record->gr_name} : std::to_string(gid);
+	return groupAccountName(gid).value_or(std::to_string(gid));
 }
 
 std::string asString(StringView view) {
@@ -968,7 +968,7 @@ TEST_F(TestSession, statReportsOwnerAndGroupNames) {
 }
 
 TEST_F(TestSession, statOfIdsWithoutAccountIsNumeric) {
-	if (getpwuid(Stranger.uid) || getgrgid(Stranger.gid)) {  // NOLINT(runtime/threadsafe_fn): tests run on one thread
+	if (accountName(Stranger.uid) || groupAccountName(Stranger.gid)) {
 		GTEST_SKIP() << "the host has an account for the test's stranger ids";
 	}
 
@@ -2059,7 +2059,7 @@ void openShared(Client& client) {
 byte lock(Client& client, byte type, uint64 start = 0, uint64 length = 0) {
 	auto const response = client.call(styxe::_9P2000L::Request::Lock{2, type, 0, start, length, 42, "host"});
 	auto const status = std::get_if<styxe::_9P2000L::Response::Lock>(&response);
-	return status ? status->status : LockStatus::ERROR;
+	return status ? status->status : byte{0xFF};  // Not a status at all
 }
 
 }  // anonymous namespace
@@ -2236,6 +2236,8 @@ TEST_F(TestSession, idleSessionsCanBeLimited) {
 	EXPECT_TRUE(client.isClosed());
 }
 
+#ifndef _WIN32  // There is no limit to reach there
+
 TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	if (IsSanitized) {
 		GTEST_SKIP() << "sanitizers need file descriptors of their own, and abort without them";
@@ -2272,12 +2274,16 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	auto maybeListener = server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}},
 									   Server::Config{}, observer);
 	ASSERT_TRUE(maybeListener.isOk());
-	auto client = Client{_iocontext, _socketPath};
+	auto client = std::make_unique<Client>(_iocontext, _socketPath);
 	observer.exhaust();
 	_iocontext.run_one_for(std::chrono::seconds{1});
 	EXPECT_EQ(1, observer.errors);
 
-	EXPECT_TRUE(is<styxe::Response::Version>(client.negotiate(styxe::kProtocolVersion)));
+#if defined(__APPLE__)
+	// The kernel drops a connection that it has no descriptor for. Others leave it in the queue.
+	client = std::make_unique<Client>(_iocontext, _socketPath);
+#endif
+	EXPECT_TRUE(is<styxe::Response::Version>(client->negotiate(styxe::kProtocolVersion)));
 	EXPECT_EQ(1U, observer.sessions.size());
 	for (auto const& session : observer.sessions) {
 		session->terminate();
@@ -2285,6 +2291,8 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	(*maybeListener)->terminate();
 	_iocontext.poll();
 }
+
+#endif  // _WIN32
 
 TEST_F(TestSession, terminatedServerLetsGoOfVfsAndObserver) {
 	// Cancelled operations are handled after the server and its VFS are gone: they must not use them
@@ -2947,12 +2955,12 @@ TEST_F(TestSession, exchangeWorksInOtherDialects) {
 }
 
 TEST_F(TestSession, peerCredentialsAreThoseOfTheClient) {
-	auto const* account = getpwuid(getuid());  // NOLINT(runtime/threadsafe_fn): tests run on one thread
-	if (!account || account->pw_uid == 0) {
+	auto const account = currentUser();
+	if (!account || account->ids.uid == 0) {
 		GTEST_SKIP() << "needs to run as a user with an account who is not root";
 	}
-	auto const name = std::string{account->pw_name};
-	auto const uid = account->pw_uid;
+	auto const& name = account->name;
+	auto const uid = account->ids.uid;
 
 	_strategy = std::make_unique<Auth::PeerCredentials>(Auth::PeerCredentials::Root::Anyone);
 	listen();

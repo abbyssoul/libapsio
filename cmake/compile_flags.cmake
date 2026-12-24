@@ -11,7 +11,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED on)
 
 # MSVC takes a different set of flags: everything below this block is for GCC and Clang.
 if (MSVC)
-    add_compile_options(/W4 /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8 /EHsc)
+    # /bigobj: the templates of Asio make more sections than an object file has room for otherwise
+    add_compile_options(/W4 /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8 /EHsc /bigobj)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     return()
 endif()

@@ -17,6 +17,7 @@
 #ifndef APSIO_TEST_TESTPKI_HPP
 #define APSIO_TEST_TESTPKI_HPP
 
+#include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -40,6 +41,7 @@ struct Deleter {
 
 using Key = std::unique_ptr<EVP_PKEY, Deleter<EVP_PKEY_free>>;
 using Certificate = std::unique_ptr<X509, Deleter<X509_free>>;
+using File = std::unique_ptr<BIO, Deleter<BIO_free>>;
 using RevocationList = std::unique_ptr<X509_CRL, Deleter<X509_CRL_free>>;
 
 inline void require(bool isOk, char const* what) {
@@ -48,13 +50,11 @@ inline void require(bool isOk, char const* what) {
 	}
 }
 
-/// Open a file, or throw.
-inline std::FILE*
+/// Open a file, or throw. OpenSSL opens it: on Windows it may not be able to use a FILE of the program.
+inline File
 openFile(std::string const& name, char const* mode) {
-	auto* const file = std::fopen(name.c_str(), mode);
-	if (!file) {
-		throw std::runtime_error(name);
-	}
+	auto file = File{BIO_new_file(name.c_str(), mode)};
+	require(file != nullptr, name.c_str());
 	return file;
 }
 
@@ -79,14 +79,10 @@ struct Identity {
 
 	void
 	writeTo(std::string const& certificateFile, std::string const& keyFile, char const* passphrase = nullptr) const {
-		auto* file = openFile(certificateFile, "w");
-		require(PEM_write_X509(file, certificate.get()) == 1, "write certificate");
-		std::fclose(file);
-
-		file = openFile(keyFile, "w");
-		require(PEM_write_PrivateKey(file, key.get(), passphrase ? EVP_aes_256_cbc() : nullptr, nullptr, 0, nullptr,
-											 const_cast<char*>(passphrase)) == 1, "write key");
-		std::fclose(file);
+		require(PEM_write_bio_X509(openFile(certificateFile, "w").get(), certificate.get()) == 1, "write certificate");
+		require(PEM_write_bio_PrivateKey(openFile(keyFile, "w").get(), key.get(),
+										 passphrase ? EVP_aes_256_cbc() : nullptr, nullptr, 0, nullptr,
+										 const_cast<char*>(passphrase)) == 1, "write key");
 	}
 
 	/// SHA-256 of the public key, as a list of keys has it.
@@ -189,9 +185,7 @@ writeRevoked(std::string const& fileName, Identity const& authority, std::vector
 	ASN1_TIME_free(time);
 	require(X509_CRL_sign(list.get(), authority.key.get(), EVP_sha256()) > 0, "sign list");
 
-	auto* file = openFile(fileName, "a");
-	require(PEM_write_X509_CRL(file, list.get()) == 1, "write list");
-	std::fclose(file);
+	require(PEM_write_bio_X509_CRL(openFile(fileName, "a").get(), list.get()) == 1, "write list");
 }
 
 }  // namespace pki

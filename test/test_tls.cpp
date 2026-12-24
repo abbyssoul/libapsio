@@ -22,6 +22,7 @@
 
 #include "asio_utils.hpp"
 #include "forwardedSession.hpp"
+#include "hostUser.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
 
@@ -36,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstring>  // memcpy
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -44,9 +46,6 @@
 #include <ostream>
 #include <string>
 #include <vector>
-
-#include <pwd.h>  // getpwuid
-#include <unistd.h>  // getuid
 
 
 using namespace Solace;
@@ -66,9 +65,60 @@ asView(std::string const& text) {
 /// An account of this host that is not root.
 std::string
 userAccount() {
-	auto const* account = getpwuid(getuid());  // NOLINT(runtime/threadsafe_fn): tests run on one thread
-	return account && account->pw_uid != 0 ? account->pw_name : "daemon";
+	auto const account = currentUser();
+	return account && account->ids.uid != 0 ? account->name : "daemon";
 }
+
+
+#ifdef _WIN32
+
+/// Accounts for a host where the library finds none, so that these tests can do without: "root" and userAccount().
+Optional<kasofs::User>
+accountOf(StringView name) {
+	if (name == StringView{"root"}) {
+		return kasofs::User{0, 0};
+	}
+	return (name == asView(userAccount())) ? Optional<kasofs::User>{kasofs::User{1000, 1000}} : none;
+}
+
+/// Decides as Auth::CertificateUsers does.
+struct CertificateUsers final : public Auth::Strategy {
+	using Root = Auth::CertificateUsers::Root;
+
+	explicit CertificateUsers(Root root = Root::Refused) : _root{root} {}
+
+	apsio::Result<kasofs::User>
+	authenticate(Auth::Claim const& claim) override {
+		auto const account = accountOf(claim.uname);
+		if (!account || !(claim.peer.certificateUser == claim.uname) ||
+			((*account).uid == 0 && _root != Root::Allowed)) {
+			return makeError(GenericError::ACCES, "auth");
+		}
+		return Ok(kasofs::User{*account});
+	}
+
+private:
+	Root	_root;
+};
+
+/// Stands for Auth::PeerCredentials, as the system does not tell who a peer is: accepts userAccount() only.
+struct SocketUsers final : public Auth::Strategy {
+	apsio::Result<kasofs::User>
+	authenticate(Auth::Claim const& claim) override {
+		auto const account = accountOf(claim.uname);
+		if (!account || (*account).uid == 0) {
+			return makeError(GenericError::ACCES, "auth");
+		}
+		return Ok(kasofs::User{*account});
+	}
+};
+
+#else
+
+using CertificateUsers = Auth::CertificateUsers;
+using SocketUsers = Auth::PeerCredentials;
+
+#endif  // _WIN32
 
 
 /// How far a client gets.
@@ -231,7 +281,7 @@ struct TestTls : public ::testing::Test {
 	apsio::Result<std::shared_ptr<Server::ConnectionListener>>
 	tryListen(StringView port = "0") {
 		auto maybeRules = makeArrayOf<Auth::Policy::ACL>(Auth::Policy::ACL{{"*", "*"}, mv(_strategy)});
-		_strategy = std::make_unique<Auth::CertificateUsers>();
+		_strategy = std::make_unique<CertificateUsers>();
 
 		auto config = Server::Config{};
 		static_cast<Server::BaseConfig&>(config) = _config;
@@ -305,7 +355,7 @@ struct TestTls : public ::testing::Test {
 	TlsConfig							_tls;
 	std::string							_forwardTo;
 	Server::BaseConfig					_config;
-	std::unique_ptr<Auth::Strategy>		_strategy{std::make_unique<Auth::CertificateUsers>()};
+	std::unique_ptr<Auth::Strategy>		_strategy{std::make_unique<CertificateUsers>()};
 	std::shared_ptr<Server::ConnectionListener>	_listener;
 	uint16								_port{0};
 };
@@ -334,7 +384,7 @@ TEST_F(TestTls, rootNeedsPermission) {
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("root"), "root"));
 
 	_listener.reset();
-	_strategy = std::make_unique<Auth::CertificateUsers>(Auth::CertificateUsers::Root::Allowed);
+	_strategy = std::make_unique<CertificateUsers>(CertificateUsers::Root::Allowed);
 	listen();
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor("root"), "root"));
 }
@@ -668,7 +718,7 @@ struct TestForwarding : public TestTls {
 	/// Listen as the server of a user.
 	void serve(std::string const& user) {
 		auto maybeRules = makeArrayOf<Auth::Policy::ACL>(
-			Auth::Policy::ACL{{"*", "*"}, std::make_unique<Auth::PeerCredentials>()});
+			Auth::Policy::ACL{{"*", "*"}, std::make_unique<SocketUsers>()});
 		auto config = Server::Config{};
 		config.authPolicy = Auth::Policy{maybeRules.moveResult()};
 		auto const path = _forwardTo + '/' + user;
@@ -699,11 +749,21 @@ TEST_F(TestForwarding, userReachesTheirServerOnly) {
 }
 
 TEST_F(TestForwarding, nameOfSocketIsOneFile) {
-	for (auto const* const name : {"alice", "a.b", "a-b_c", "ALICE", "a\\b", "\xc3\xa9"}) {
+	for (auto const* const name : {"alice", "a.b", "a-b_c", "ALICE", "\xc3\xa9"}) {
 		EXPECT_TRUE(impl::isSocketName(name)) << name;
 	}
 	for (auto const* const name : {"", ".", "..", ".hidden", "a/b", "/a", "a/", "a\nb", "\x1b[2J", "a\x7f"}) {
 		EXPECT_FALSE(impl::isSocketName(name)) << name;
+	}
+
+	// Characters that only mean something to Windows
+#ifdef _WIN32
+	constexpr bool IsAllowed = false;
+#else
+	constexpr bool IsAllowed = true;
+#endif
+	for (auto const* const name : {"a\\b", "a\\..\\b", "C:a", "alice:stream", "alice.", "alice "}) {
+		EXPECT_EQ(IsAllowed, impl::isSocketName(name)) << name;
 	}
 }
 

@@ -19,6 +19,7 @@
  *	@brief		Test suit for the driver of the mock-9p example, with real files
  ******************************************************************************/
 #include "regularFs.hpp"    // Class being tested.
+#include "hostUser.hpp"
 #include "tempDirectory.hpp"
 
 #include <gtest/gtest.h>
@@ -48,7 +49,7 @@ struct TestRegularFS : public ::testing::Test {
 
 	TempDirectory		directory;
 	std::string			path{directory.file("file")};
-	kasofs::User		owner{getuid(), getgid()};
+	kasofs::User		owner{currentIds()};
 	kasofs::Vfs			vfs{owner, kasofs::FilePermissions{0777}};
 	kasofs::INode::Id	id{0, 0};
 };

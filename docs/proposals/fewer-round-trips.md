@@ -91,7 +91,8 @@ much it may send. Until then it has to keep reading replies while it writes.
 
 The [client](https://github.com/abbyssoul/apsiod/blob/master/experiments/fuse/README.md) exists, and writes too. It speaks
 9P2000.L as it is. The [figures](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#a-client-that-does-not-wait)
-are from one virtual machine, with files in memory.
+are from one virtual machine, with files in memory, and from
+[two real computers](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#two-real-computers).
 
 - **The limit of step 2 is met.** With 0.7 ms, opening and reading a small file takes 0.5 times as long as with encrypted
   NFS, listing a tree 0.5 times, and one reader gets 104%.
@@ -102,6 +103,14 @@ are from one virtual machine, with files in memory.
   10 ms. Without a sync for each file it is 25 ms.
 - **The promises are announced**, as [`9P2000.L+ordered`](../ordered-requests.md). The client asks for them, and without
   them sends one request at a time, which takes about twice as long as NFS or more for small files.
+
+- **Real computers confirm it**, with a round trip of 0.55 ms and an NVMe disk. With each file on the disk when it is
+  closed, `tar` takes about 30% less time than with encrypted NFS, creating 15% less, removing 45% less, and listing 75%
+  less. Large files are as fast as the network, but writing one is 3 to 4% slower than with NFS.
+- **NFS was faster for one reader of small blocks**: 0.6 ms for 4 KiB, against 0.8 ms. The time went into
+  [waking up processors](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#where-the-time-of-a-small-read-went),
+  not into messages. The client now watches for an answer for a moment before it sleeps, and needs 0.4 ms. NFS was not
+  measured beside that yet.
 
 ### Next experiments, the most promising first
 
@@ -124,7 +133,8 @@ Each step can end the plan, and costs less than what follows.
    `mount.9ps`. Write down the rules for remembering before the code.
 4. **Writing**, with collected writes, `fsync`, locks and errors on close.
 5. **Connecting again** after a lost connection.
-6. **Real computers:** two machines, and disks. Then the claim "faster than NFS" can be made or dropped.
+6. **Real computers** (done): two machines, and a disk. "Faster than encrypted NFS" holds for creating, unpacking,
+   listing and removing many small files on a 1 Gb/s network, and not in general.
 
 ## Decisions
 

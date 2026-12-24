@@ -15,12 +15,13 @@
 */
 #include "asyncServerSession.hpp"
 
+#include "hostAccounts.hpp"
+
 #include <styxe/styxe.hpp>
 
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
-#include <cstdio>    // snprintf
 #include <cstring>   // strlen
 #include <limits>
 #include <iostream>  // std::clog
@@ -29,10 +30,10 @@
 #include <optional>
 #include <stdexcept>  // std::length_error
 
-#include <grp.h>  // getgrgid_r
-#include <pwd.h>  // getpwuid_r
+#ifndef _WIN32
 #include <sys/socket.h>  // SO_PEERCRED
 #include <unistd.h>  // getpeereid
+#endif
 
 
 using namespace Solace;
@@ -187,42 +188,9 @@ authQid() noexcept {
  * authenticates them, so names come from the host's user and group databases.
  */
 struct OwnerNames {
-	char userRecord[1024];  //!< Big enough for a passwd record on common systems
-	char groupRecord[1024];  //!< Big enough for a group record with a modest member list
+	AccountRecord userRecord;
+	AccountRecord groupRecord;
 };
-
-
-/// Write a numeric id as decimal into the buffer: the name of an id that has no account.
-StringView
-idAsName(uint32 id, char* buffer, size_t size) noexcept {
-	auto const length = snprintf(buffer, size, "%u", id);
-
-	return StringView{buffer, static_cast<StringView::size_type>(length > 0 ? length : 0)};
-}
-
-/// Name of the host account with the given uid, or the uid as a decimal number.
-StringView
-userName(uint32 uid, char (&buffer)[sizeof(OwnerNames::userRecord)]) noexcept {
-	passwd record;
-	passwd* found = nullptr;
-	if (getpwuid_r(uid, &record, buffer, sizeof(buffer), &found) == 0 && found == &record) {
-		return StringView{record.pw_name};
-	}
-
-	return idAsName(uid, buffer, sizeof(buffer));
-}
-
-/// Name of the host group with the given gid, or the gid as a decimal number.
-StringView
-groupName(uint32 gid, char (&buffer)[sizeof(OwnerNames::groupRecord)]) noexcept {
-	group record;
-	group* found = nullptr;
-	if (getgrgid_r(gid, &record, buffer, sizeof(buffer), &found) == 0 && found == &record) {
-		return StringView{record.gr_name};
-	}
-
-	return idAsName(gid, buffer, sizeof(buffer));
-}
 
 
 /// Stat record of a node. Its owner and group names are views into 'names', which must outlive the record.
@@ -1856,18 +1824,19 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 
 			auto updated = std::get<kasofs::INode>(*maybeNow);
-			timespec now;
-			clock_gettime(CLOCK_REALTIME, &now);
+			auto const now = std::chrono::system_clock::now().time_since_epoch();
+			auto const nowSec = std::chrono::duration_cast<std::chrono::seconds>(now);
+			auto const nowNsec = std::chrono::duration_cast<std::chrono::nanoseconds>(now - nowSec);
 			if (sets(Mask::SET_MODE)) updated.permissions = kasofs::FilePermissions{req.mode & 0777};
 			if (sets(Mask::SET_ATIME)) {
 				auto const isGiven = sets(Mask::SET_ATIME_SET);
-				updated.atime = static_cast<uint32>(isGiven ? req.atime_sec : static_cast<uint64>(now.tv_sec));
-				updated.atimeNsec = static_cast<uint32>(isGiven ? req.atime_nsec : static_cast<uint64>(now.tv_nsec));
+				updated.atime = static_cast<uint32>(isGiven ? req.atime_sec : static_cast<uint64>(nowSec.count()));
+				updated.atimeNsec = static_cast<uint32>(isGiven ? req.atime_nsec : static_cast<uint64>(nowNsec.count()));
 			}
 			if (sets(Mask::SET_MTIME)) {
 				auto const isGiven = sets(Mask::SET_MTIME_SET);
-				updated.mtime = static_cast<uint32>(isGiven ? req.mtime_sec : static_cast<uint64>(now.tv_sec));
-				updated.mtimeNsec = static_cast<uint32>(isGiven ? req.mtime_nsec : static_cast<uint64>(now.tv_nsec));
+				updated.mtime = static_cast<uint32>(isGiven ? req.mtime_sec : static_cast<uint64>(nowSec.count()));
+				updated.mtimeNsec = static_cast<uint32>(isGiven ? req.mtime_nsec : static_cast<uint64>(nowNsec.count()));
 			}
 
 			auto result = vfs.updateNode(entry.nodeId, updated);

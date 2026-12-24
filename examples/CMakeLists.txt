@@ -1,5 +1,10 @@
 # Build examples
 
+# They serve the accounts of the host, which the library does not find on Windows
+if (WIN32)
+  return()
+endif()
+
 add_executable(mock-9p EXCLUDE_FROM_ALL mock-9p.cpp)
 target_link_libraries(mock-9p PRIVATE ${PROJECT_NAME})
 
