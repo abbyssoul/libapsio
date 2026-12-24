@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_TLS_HPP
 #define APSIO_SRC_TLS_HPP
 
+#include "pipes.hpp"  // NoSigPipe
 #include "tlsStream.hpp"
 
 #include "apsio/server.hpp"
@@ -98,7 +99,10 @@ struct TlsSocket final : public TlsStream {
 	}
 
 	/// Close the connection at once. The peer is not told: every 9P message has its size, so it notices a missing part.
-	void close(asio::error_code& ec) { next_layer().close(ec); }
+	void close(asio::error_code& ec) {
+		auto const guard = NoSigPipe{};  // The kernel sends what it has encrypted already, and the peer may be gone
+		next_layer().close(ec);
+	}
 
 	/// Whether an error only means that the client closed the connection without the goodbye of TLS, as the kernel does.
 	static bool isEndOfStream(asio::error_code const& ec) noexcept { return ec == asio::ssl::error::stream_truncated; }

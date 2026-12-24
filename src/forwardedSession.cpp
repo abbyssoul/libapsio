@@ -17,6 +17,7 @@
 
 #include "asio_utils.hpp"
 #include "handOver.hpp"
+#include "pipes.hpp"  // NoSigPipe
 #include "socketPath.hpp"
 
 #include <solace/output_utils.hpp>
@@ -208,6 +209,7 @@ void
 ForwardedSession::closeHandedOver() noexcept {
 #if defined(__linux__)
 	if (_handedOver >= 0) {
+		auto const guard = NoSigPipe{};  // As with TlsSocket::close
 		::shutdown(_handedOver, SHUT_RDWR);  // The other server may still have it
 		::close(exchange(_handedOver, -1));
 	}

@@ -459,7 +459,7 @@ struct BrokenFs final : public kasofs::Filesystem {
 
 
 /// Driver of files on a disk that is as slow as a test needs. All I/O waits until the test lets its offset pass.
-struct SlowFs final : public kasofs::Filesystem {
+struct SlowFs : public kasofs::Filesystem {
 	static constexpr size_type FailingOffset = 1000;
 	static constexpr size_type ThrowingOffset = 1001;
 	static constexpr size_type SyncOffset = 1002;  //!< Stands for a sync in what happens on the disk
@@ -551,6 +551,28 @@ struct SlowFs final : public kasofs::Filesystem {
 	}
 
 	std::shared_ptr<Disk>	disk;
+};
+
+
+/// Driver of large files that are in memory already, so that the server's thread can read them. Its data tells who did.
+struct CachedFs final : public SlowFs {
+	static constexpr size_type FileSize = 4 * 1024 * 1024;
+
+	using SlowFs::SlowFs;
+
+	kasofs::Result<kasofs::INode>
+	createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override {
+		auto node = kasofs::INode{type, owner, perms};
+		node.dataSize = FileSize;
+		return Ok(mv(node));
+	}
+
+	kasofs::Result<Optional<size_type>>
+	readAtOnce(OpenFID, size_type offset, MutableMemoryView dest) override {
+		auto const size = std::min<size_type>(dest.size(), FileSize - std::min(offset, FileSize));
+		dest.slice(0, size).fill('S');
+		return Ok(Optional<size_type>{size});
+	}
 };
 
 
@@ -3745,6 +3767,62 @@ TEST_F(TestLargeReads, withoutAPipeDataIsCopied) {
 	all.clear();
 	EXPECT_EQ(count, _server.pipes().idleCount());
 }
+
+TEST_F(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
+	auto const disk = std::make_shared<SlowFs::Disk>();
+	auto const maybeFs = _vfs.registerFilesystem<CachedFs>(disk);
+	ASSERT_TRUE(maybeFs.isOk());
+	ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "cached", *maybeFs, 0, Owner, kasofs::FilePermissions{0666}).isOk());
+	std::vector<std::shared_ptr<impl::PipedData>> all;
+	while (auto pipe = _server.pipes().take()) {
+		all.push_back(mv(pipe));
+	}
+
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion, LargeMessageSize};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("me", "/", LargeMessageSize)));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "cached")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+
+	disk->release({1});
+	EXPECT_TRUE(std::string(MaxCount, '1') == dataOf(client.call(styxe::Request::Read{2, 1, MaxCount})));
+
+	// To hand these over would take longer than to read them, also if the client asks for more than there is
+	EXPECT_EQ(std::string(100, 'S'), dataOf(client.call(styxe::Request::Read{2, 1, 100})));
+	EXPECT_EQ(std::string(7, 'S'), dataOf(client.call(styxe::Request::Read{2, CachedFs::FileSize - 7, MaxCount})));
+	EXPECT_EQ("", dataOf(client.call(styxe::Request::Read{2, CachedFs::FileSize, MaxCount})));
+}
+
+#if defined(__linux__)
+
+TEST_F(TestLargeReads, aPipeIsSentInParts) {
+	constexpr size_t Size = 2 * impl::PipedMessage::MaxAtOnce + 4096;
+	auto const from = _server.pipes().take();
+	auto const to = _server.pipes().take();  // It takes the place of a socket, as it certainly has space for all
+	if (!from || !to) {
+		GTEST_SKIP() << "The user has too many pipes";
+	}
+	auto const content = pattern(Size, 5);
+	ASSERT_EQ(static_cast<ssize_t>(Size), ::write(from->input(), content.data(), Size));
+	from->size = Size;
+
+	auto message = impl::PipedMessage{{}, from.get(), {}};
+	for (auto const left : {Size - impl::PipedMessage::MaxAtOnce, size_t{4096}, size_t{0}}) {
+		EXPECT_FALSE(message.isSent());
+		ASSERT_FALSE(message.sendTo(to->input()));
+		EXPECT_EQ(left, from->size);
+	}
+	EXPECT_TRUE(message.isSent());
+
+	auto received = std::string(Size, '\0');
+	for (size_t size = 0; size < Size;) {
+		auto const count = ::read(to->output(), received.data() + size, Size - size);
+		ASSERT_LT(0, count);
+		size += static_cast<size_t>(count);
+	}
+	EXPECT_TRUE(content == received);
+}
+
+#endif  // __linux__
 
 TEST_F(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
 	auto pipe = _server.pipes().take();

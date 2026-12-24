@@ -1265,6 +1265,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto dataWriter = reply() << styxe::Response::Partial::Read{};
 		auto dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(req.count, maxDataSize()));
 
+		auto isLarge = false;
 		if (dest.size() >= AsyncSessionBase::MinPipedSize) {
 			// Clients ask for more than small files have. A file that has data past its size is asked for all of it.
 			auto const maybeSize = file.size();
@@ -1274,6 +1275,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			if (available > 0) {
 				dest = dest.slice(0, std::min<uint64>(dest.size(), available));
 			}
+			isLarge = std::min<uint64>(dest.size(), available) >= AsyncSessionBase::MinPipedSize;
 
 			if (auto maybePiped = session.takePipe(std::min<uint64>(dest.size(), available))) {
 				auto maybeShared = shareContent(file, kasofs::Permissions::READ);
@@ -1288,12 +1290,14 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 		}
 
-		auto maybeAtOnce = file.readAtOnce(req.offset, dest);
-		if (!maybeAtOnce)
-			return responseNAK(maybeAtOnce.getError());
-		if (auto const& bytesRead = *maybeAtOnce) {
-			dataWriter.update(*bytesRead);
-			return responseOk();
+		if (!isLarge || !hasIoThreads()) {  // A large copy would delay all other clients
+			auto maybeAtOnce = file.readAtOnce(req.offset, dest);
+			if (!maybeAtOnce)
+				return responseNAK(maybeAtOnce.getError());
+			if (auto const& bytesRead = *maybeAtOnce) {
+				dataWriter.update(*bytesRead);
+				return responseOk();
+			}
 		}
 
 		auto maybeContent = shareContent(file, kasofs::Permissions::READ);

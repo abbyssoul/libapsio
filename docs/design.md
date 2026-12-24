@@ -14,7 +14,8 @@ for a disk, one of the server's I/O threads does that, and the session reads the
 
 - **What is handed over:** only `kasofs::SharedContent`, which does not refer to the VFS, and a buffer that nothing else
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
-  has in memory already, as handing it over would take longer than to read it.
+  has in memory already, as handing it over would take longer than to read it, unless it is 128 KiB or more: to copy that
+  would delay all other clients.
 - **Without a copy:** a read of 128 KiB or more from a disk goes through a pipe to the socket, see
   [Sending files without copies](#sending-files-without-copies).
 - **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for a
@@ -226,8 +227,11 @@ with `splice`, and the server's thread sends the first bytes of the response, an
   is there, as a file can become shorter at any time. It also keeps the disk away from the server's thread.
 - **When:** the driver supports it, 128 KiB or more are there to be read, and nothing but the kernel has to encrypt.
   Smaller reads are quicker with a copy. What does not fit into the pipe is copied too.
+- **In parts:** at most 256 KiB are sent before other clients have their turn. Encryption by the kernel happens on the
+  server's thread, and 1 MiB can take more than half a millisecond.
 - **Pipes** are shared by all sessions, at most 32 of 1 MiB, as Linux limits their size for each user. Without a free
-  one, data is copied. A pipe that still has data when its session ends is closed, never used again.
+  one, an I/O thread copies the data into the buffer of the response. A pipe that still has data when its session ends
+  is closed, never used again.
 - **Changes:** the data is that of the file at the time of sending, not of reading. If somebody writes to the file
   meanwhile, a client can get some of the new data, as with NFS.
 - **Writes** are copied. `splice` from the socket to a file saved 15% of the processor time without encryption, but

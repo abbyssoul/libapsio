@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <ctime>
@@ -152,11 +153,18 @@ PipedMessage::sendTo(int socket) noexcept {
 
 	if (data->size > 0) {
 		auto const guard = NoSigPipe{};
+		auto limit = MaxAtOnce;
 		while (data->size > 0) {
-			auto const flags = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | (tail.empty() ? 0 : SPLICE_F_MORE);
-			auto const sent = ::splice(data->output(), nullptr, socket, nullptr, data->size, flags);
+			if (limit == 0) {
+				return {};
+			}
+			auto const size = std::min(limit, data->size);
+			auto const isLast = size == data->size && tail.empty();
+			auto const flags = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | (isLast ? 0 : SPLICE_F_MORE);
+			auto const sent = ::splice(data->output(), nullptr, socket, nullptr, size, flags);
 			if (sent > 0) {
 				data->size -= static_cast<size_t>(sent);
+				limit -= static_cast<size_t>(sent);
 			} else if (sent == 0) {  // It has less than it should
 				data->isBroken = true;
 				return asio::error::broken_pipe;

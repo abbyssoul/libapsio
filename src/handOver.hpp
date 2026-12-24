@@ -25,6 +25,8 @@
 
 #include "apsio/server.hpp"
 
+#include "pipes.hpp"  // NoSigPipe
+
 #include <solace/utils.hpp>
 
 #include <asio/generic/stream_protocol.hpp>
@@ -102,6 +104,7 @@ struct GatewaySocket {
 	void identifyPeer() noexcept {}  // Known from the beginning
 
 	void close(asio::error_code& ec) {
+		auto const guard = NoSigPipe{};  // As with TlsSocket::close
 		_connection.close(ec);
 		if (_control.is_open()) {
 			_control.close(ec);

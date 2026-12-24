@@ -240,13 +240,13 @@ struct TlsClient {
 		return receive(payloadSize) ? type : byte{0};
 	}
 
-	Outcome attach(std::string const& uname, styxe::size_type messageSize = 8192) {
+	Outcome attach(std::string const& uname, styxe::size_type messageSize = 8192, StringView tree = "") {
 		auto const version = call(styxe::Request::Version{messageSize, styxe::kProtocolVersion});
 		if (version != styxe::messageCodeOf<styxe::Response::Version>()) {
 			return Outcome::NoSession;
 		}
 
-		auto const response = call(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(uname), ""});
+		auto const response = call(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(uname), tree});
 		return response == styxe::messageCodeOf<styxe::Response::Attach>()
 				? Outcome::Attached
 				: response == styxe::messageCodeOf<styxe::Response::Error>() ? Outcome::Refused : Outcome::NoSession;
@@ -269,6 +269,16 @@ struct TlsClient {
 	}
 
 	void disconnect() { _stream->next_layer().close(); }
+
+	/// Drop all that has arrived.
+	void discardReceived() {
+		asio::error_code ec;
+		_stream->next_layer().non_blocking(true, ec);
+		std::vector<char> ignored(1024 * 1024);
+		while (!ec) {
+			_stream->next_layer().read_some(asio::buffer(ignored), ec);
+		}
+	}
 
 	bool isAlive() {
 		return call(styxe::Request::Stat{RootFid}) == styxe::messageCodeOf<styxe::Response::Stat>();
@@ -364,6 +374,7 @@ struct TestTls : public ::testing::Test {
 	std::string file(char const* name) const { return _directory.file(name); }
 
 	void expectLargeMessagesAreServed();
+	void leaveWhileServed(TlsClient& client);
 
 	static pki::Identity makeAuthority(char const* name) {
 		auto spec = pki::Spec{};
@@ -731,6 +742,26 @@ TestTls::expectLargeMessagesAreServed() {
 	EXPECT_EQ(0, memcmp(content.data(), client.payload() + sizeof(uint32), content.size()));
 }
 
+/**
+ * Request more than fits into the buffers of a connection, read what has arrived, and leave. The server then closes its end
+ * while the kernel still has encrypted data, which it tries to send. If that raised a signal, this process would end.
+ */
+void
+TestTls::leaveWhileServed(TlsClient& client) {
+	byte buffer[256];
+	auto writer = ByteWriter{wrapMemory(buffer)};
+	for (styxe::Tag tag = 1; tag <= 8; ++tag) {
+		auto request = styxe::RequestWriter{writer, tag};
+		request << styxe::Request::Read{2, 0, LargeMessage};
+		ASSERT_TRUE(request.finish().isOk());
+	}
+	ASSERT_TRUE(client.send(writer.viewWritten()));
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{50});
+	client.discardReceived();
+	client.disconnect();
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{50});
+}
+
 TEST_F(TestTls, largeMessagesAreServed) {
 	listen();
 	expectLargeMessagesAreServed();
@@ -859,6 +890,13 @@ TEST_P(TestTlsFiles, clientCanLeaveInTheMiddle) {
 		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{20});
 		client->disconnect();  // If the server got a signal for writing now, this process would end
 		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{50});
+	}
+	expectRead(*openFile(), 0, LargeMessage);
+}
+
+TEST_P(TestTlsFiles, clientCanLeaveWhenItHasReadAll) {
+	for (int i = 0; i < 5; ++i) {
+		leaveWhileServed(*openFile());
 	}
 	expectRead(*openFile(), 0, LargeMessage);
 }
@@ -1157,6 +1195,27 @@ TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
 		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
 		ASSERT_TRUE(_backend->terminate().isOk());
 	}
+}
+
+TEST_P(TestForwardingTo, clientCanLeaveWhenItHasReadAll) {
+	std::filesystem::create_directory(file("disk"));
+	std::ofstream{file("disk/large")} << std::string(2 * LargeMessage, 'x');
+	auto maybeDriver = kasofs::HostFS::make(asView(file("disk")));
+	ASSERT_TRUE(maybeDriver.isOk());
+	auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
+	ASSERT_TRUE(maybeId.isOk());
+	ASSERT_TRUE(_vfs.mount(_vfs.rootId(), "disk", *maybeId).isOk());
+	serve(_me);
+	listen();
+
+	auto const mine = issueFor(_me);
+	for (int i = 0; i < 5; ++i) {
+		auto client = connect(&mine);
+		ASSERT_EQ(Outcome::Attached, client.attach(_me, LargeMessage, "/disk"));
+		ASSERT_TRUE(client.open("large"));
+		leaveWhileServed(client);
+	}
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
 }
 
 TEST_F(TestForwarding, onlyProtectedConnectionsAreTaken) {
