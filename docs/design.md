@@ -15,6 +15,8 @@ for a disk, one of the server's I/O threads does that, and the session reads the
 - **What is handed over:** only `kasofs::SharedContent`, which does not refer to the VFS, and a buffer that nothing else
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
   has in memory already, as handing it over would take longer than to read it.
+- **Without a copy:** a read of 128 KiB or more from a disk goes through a pipe to the socket, see
+  [Sending files without copies](#sending-files-without-copies).
 - **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for a
   response first. `fsync` waits for the writes of the session that arrived before it. So do requests that change attributes, as a
   late write would change the time again, and until then nothing after them is read: one slow write can hold up the
@@ -42,6 +44,8 @@ attributes and truncation. These are short unless the disk is very slow or not r
 | `maxConnections` | 32 | A connection over the limit is closed at once |
 | `backlog` | 32 | Connections the OS keeps waiting to be accepted |
 | `tls` | none | Certificates of a `tls:` endpoint and of its users, see [TLS](#tls). Only such an endpoint has it |
+| `forwardTo` | none | Directory of Unix sockets to pass TLS connections to, see [Forwarding](#forwarding) |
+| `gatewayUid` | none | The user that a forwarding process runs as, which can hand connections over |
 | `maxMessageSize` | 1 MiB | Largest message, header included. From `MinMessageSize` (256) to `MaxMessageSize` (16 MiB) |
 | `maxRequests` | 8 | Requests of a session that are worked on at once |
 | `maxFids`, `maxLocks` | 4096, 256 | Per session. See [Files on a disk](#files-on-a-disk) for clients that cache |
@@ -91,12 +95,34 @@ changes. Expired certificates do not end a session by themselves.
 There are no session tickets and no resumption: each connection verifies the certificate. It also lets the kernel's 9P
 client take over a connection after the handshake, as it understands no TLS message but data.
 
+### Encryption by the kernel
+
+On Linux, OpenSSL gives the keys to the kernel after the handshake if `TlsConfig::usesKernel` is set, as by default.
+It needs all of these, and otherwise OpenSSL goes on to encrypt, which the log says for each connection:
+
+- **The kernel module `tls`.** A process without privileges can not load it: `modprobe tls`, or let systemd do it.
+- **An OpenSSL built for it.** The recipe of ConanCenter has no option for that yet, so `ci/export-openssl.sh` exports
+  one that has. Conan ignores the option with other recipes.
+
+The gain is in reads without copies. For small messages it makes no difference. `asio::ssl::stream` can not be used for
+this, as it encrypts in memory. So `TlsStream` lets OpenSSL use the socket itself, and waits with Asio until that is
+ready.
+
 ### Forwarding
 
 A server can only use the files of a disk as the user it runs as. With `Config::forwardTo`, one port can still serve
 many users: the listener does the handshake, and then a `ForwardedSession` connects to the Unix socket that has the name
-of the certificate's user, in the given directory. From then on it copies bytes, and does not read the 9P. The server of
-that user listens there, and does everything else as if the client was local.
+of the certificate's user, in the given directory. The server of that user listens there. There are two ways to go on:
+
+- **Handing over.** If the kernel encrypts and decrypts, and that server has `gatewayUid`, it gets the TCP connection
+  itself, over the Unix socket. Then the forwarding process has nothing to do until the end. The Unix socket stays
+  open: either side ends the connection by closing it. If the client wants new keys, the connection ends, as only the
+  OpenSSL of the forwarding process could make them.
+- **Copying.** Otherwise it copies bytes, and does not read the 9P, and the server of the user does everything else as
+  if the client was local. This always works: a server that does not know the offer closes the socket, and is
+  connected to once more.
+
+In both cases:
 
 - **Trust.** That server sees the forwarding process as its peer. It has to accept that account, for its own user only.
   Whoever controls the forwarding process can act as any user with a socket, so it should have no other rights.
@@ -104,7 +130,8 @@ that user listens there, and does everything else as if the client was local.
 - **Limits.** `requestTimeout` applies to the handshake, to connecting, and to a client that does not take its
   responses. Everything else, such as the time to attach, is limited by the server of the user.
 - **Reload** ends connections of certificates that are not accepted any more, as for other TLS sessions.
-- **Cost.** In a virtual machine reads were about 20% slower than without it, and a `stat` took 1.5 times as long.
+- **Stopping** the forwarding process ends the connections, also those that it handed over.
+- **Cost.** Handing over costs nothing after the start. Copying takes about as much processor time again as the server.
 
 ## Session states
 
@@ -184,6 +211,21 @@ A `kasofs::HostFS`, or any driver that keeps a tree, is mounted in the VFS. What
   requests fail with `EMFILE`.
 - **New files** get the permissions the client asks for, less the server's umask. 9P2000 and 9P2000.u also limit them by
   the permissions of the directory. 9P2000.L does not, as Linux applies the umask of the client.
+
+### Sending files without copies
+
+A large read of a file on a disk does not need a buffer. On Linux, an I/O thread moves the pages of the file into a pipe
+with `splice`, and the server's thread sends the first bytes of the response, and then the pipe to the socket.
+
+- **Why a pipe, and not `sendfile`:** the response begins with the size of the data, which is only certain when the data
+  is there, as a file can become shorter at any time. It also keeps the disk away from the server's thread.
+- **When:** the driver supports it, 128 KiB or more are there to be read, and nothing but the kernel has to encrypt.
+  Smaller reads are quicker with a copy. What does not fit into the pipe is copied too.
+- **Pipes** are shared by all sessions, at most 32 of 1 MiB, as Linux limits their size for each user. Without a free
+  one, data is copied. A pipe that still has data when its session ends is closed, never used again.
+- **Changes:** the data is that of the file at the time of sending, not of reading. If somebody writes to the file
+  meanwhile, a client can get some of the new data, as with NFS.
+- **Writes** are copied. In a trial, `splice` from the socket to a file gained 7 to 26% at best.
 
 ### Caching by the Linux client
 

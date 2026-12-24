@@ -36,6 +36,9 @@ class LibapsioConan(ConanFile):
         "shared": False,
         "fPIC": True,
         "with_tls": True,
+        # Lets the kernel encrypt. The pattern makes Conan ignore it if the recipe has no such option, as the one of
+        # ConanCenter: see ci/export-openssl.sh
+        "openssl/*:enable_ktls": True,
     }
 
     exports_sources = (

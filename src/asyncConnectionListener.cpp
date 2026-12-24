@@ -20,12 +20,14 @@
 #include "tls.hpp"
 #endif
 
+#include "handOver.hpp"
 #include "socketPath.hpp"
 
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 
 #include <charconv>
+#include <iostream>
 #include <string>
 
 #ifdef _WIN32
@@ -303,6 +305,41 @@ apsio::impl::sendWithoutDelay(asio::ip::tcp::socket& connection) noexcept {
 }
 
 
+#if defined(__linux__)
+namespace apsio::impl {
+
+void
+logConnection(GatewaySocket const& channel) {
+	std::clog << "Local connection from " << (channel.isGateway() ? "the gateway" : "a user") << std::endl;
+}
+
+Auth::Peer
+peerOf(GatewaySocket& channel) noexcept {
+	return channel.peer();
+}
+
+
+/// Connections may be replaced by others that the gateway hands over.
+template<>
+struct Transport<GatewayProtocol> {
+	using Accepted = asio::local::stream_protocol::socket;
+	using SessionType = AsyncSession<GatewayProtocol>;
+
+	apsio::Result<std::shared_ptr<SessionType>>
+	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
+		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid}, server, mv(authPolicy),
+											 observer, config, mv(connectionToken));
+	}
+
+	template <typename Sessions>
+	apsio::Result<void> reload(Sessions const&) { return Ok(); }
+};
+
+}  // namespace apsio::impl
+#endif  // __linux__
+
+
 #if defined(APSIO_WITH_TLS)
 namespace apsio::impl {
 
@@ -430,6 +467,18 @@ apsio::createServer(AtomValue protocol, Server& server, Observer& observer, Serv
 		return makeError(GenericError::INVAL, "listen: only tls connections can be forwarded");
 	}
 
+	if (config.gatewayUid && !(kProtocolUnix == protocol)) {
+		return makeError(GenericError::INVAL, "listen: a gateway connects to unix sockets only");
+	}
+
+#if defined(__linux__)
+	if (config.gatewayUid) {
+		return makeListener<impl::GatewayProtocol>(server,
+												   std::make_shared<Auth::Policy>(mv(config.authPolicy)),
+												   observer,
+												   config);
+	}
+#endif
 #ifdef ASIO_HAS_LOCAL_SOCKETS
 	if (kProtocolUnix == protocol) {
 		return makeListener<asio::local::stream_protocol>(server,

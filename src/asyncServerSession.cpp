@@ -1096,8 +1096,36 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	/// Have work done on the content of a file. Its result is given to finish.
 	static MaybeTransition
-	startWork(FileWork::Reply kind, std::function<FileWork::Outcome()>&& function) {
-		return SessionStateTransition{{}, {}, std::nullopt, std::nullopt, FileWork{kind, mv(function)}};
+	startWork(FileWork::Reply kind, std::function<FileWork::Outcome()>&& function,
+			  std::shared_ptr<PipedData> piped = nullptr) {
+		return SessionStateTransition{{}, {}, std::nullopt, std::nullopt, FileWork{kind, mv(function), mv(piped)}};
+	}
+
+	/**
+	 * Put data of a file into an empty pipe, and what does not get there to the front of the space given.
+	 * @return Size of both parts together.
+	 */
+	static FileWork::Outcome
+	readPiped(kasofs::SharedContent& content, uint64 offset, MutableMemoryView dest, PipedData& piped) {
+		piped.isBroken = true;  // Until it is known what is in it
+		auto maybeMoved = content.splice(offset, dest.size(), piped.input());
+		if (!maybeMoved) {
+			return maybeMoved.moveError();
+		}
+
+		auto const moved = (*maybeMoved).isSome() ? uint64{**maybeMoved} : uint64{0};
+		piped.size = moved;
+		piped.isBroken = false;
+		if (moved == dest.size()) {
+			return Ok(uint64{moved});
+		}
+
+		// This is the end of the file, or the pipe is full. An error can wait for the next read, if there is some data
+		auto maybeRest = content.read(offset + moved, dest.slice(0, dest.size() - moved));
+		if (!maybeRest && moved == 0) {
+			return maybeRest.moveError();
+		}
+		return Ok(uint64{moved + (maybeRest ? *maybeRest : 0)});
 	}
 
 	/// Reply to a request whose work is done. Data that was read is in the response's buffer already.
@@ -1192,6 +1220,20 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto& file = *(*maybeOpenedFile);
 		auto dataWriter = reply() << styxe::Response::Partial::Read{};
 		auto const dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(req.count, maxDataSize()));
+
+		// Clients ask for more than small files have. The size may have changed since, but both ways return what is there
+		auto const available = node.dataSize - std::min<uint64>(node.dataSize, req.offset);
+		if (auto maybePiped = session.takePipe(std::min<uint64>(dest.size(), available))) {
+			auto maybeShared = shareContent(file, kasofs::Permissions::READ);
+			if (!maybeShared)
+				return responseNAK(maybeShared.getError());
+			if (*maybeShared) {
+				return startWork(FileWork::Reply::Read,
+								 [content = *maybeShared, offset = req.offset, dest, piped = maybePiped.get()]() {
+					return readPiped(*content, offset, dest, *piped);
+				}, maybePiped);
+			}
+		}
 
 		auto maybeAtOnce = file.readAtOnce(req.offset, dest);
 		if (!maybeAtOnce)
@@ -2248,7 +2290,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, Server& server,
-						Server::BaseConfig const& sessionConfig, ClientRecord& client, AsyncSessionBase const& thisSession)
+						Server::BaseConfig const& sessionConfig, ClientRecord& client, AsyncSessionBase& thisSession)
 		: UnauthenticatedRequestVisiter{tag, outputStream, handler, server, sessionConfig, client}
 		, sessionHandler{handler}
 		, session{thisSession}
@@ -2256,7 +2298,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	SessionProtocolHandler&		sessionHandler;
-	AsyncSessionBase const&		session;
+	AsyncSessionBase&			session;
 };
 
 
@@ -2297,7 +2339,7 @@ struct SessionStateHandler {
 						std::shared_ptr<Auth::Policy> policy,
 						Server::BaseConfig const& sessionConfig,
 						ClientRecord& clientRecord,
-						AsyncSessionBase const& thisSession) noexcept
+						AsyncSessionBase& thisSession) noexcept
 		: messageHeader{header}
 		, payloadStream{input}
 		, outputStream{output}
@@ -2316,7 +2358,7 @@ struct SessionStateHandler {
 	std::shared_ptr<Auth::Policy> authenticationPolicy;
 	Server::BaseConfig const& config;
 	ClientRecord& client;
-	AsyncSessionBase const& session;
+	AsyncSessionBase& session;
 };
 
 
@@ -2470,6 +2512,29 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 	auto* const handler = std::get_if<SessionProtocolHandler>(&_protocolHandler);
 	if (!handler) {
 		return makeError(GenericError::PERM, "response");
+	}
+
+	if (slot.piped && (!outcome || slot.piped->size == 0)) {  // An error, or all of the data is in the buffer
+		slot.piped.reset();
+	}
+	if (slot.piped) {
+		auto const inBuffer = *outcome - slot.piped->size;
+		auto const maybePrefix = styxe::encodeReadResponsePrefix(slot.tag, *outcome, maxMessageSize());
+		if (!maybePrefix) {
+			return Error{maybePrefix.getError()};
+		}
+
+		auto const prefix = (*maybePrefix).data();
+		auto response = slot.responseBuffer.view().slice(0, prefix.size() + inBuffer);
+		auto written = response.write(prefix);
+		if (!written) {
+			return written.moveError();
+		}
+
+		logHeader(styxe::makeHeaderWithPayload(styxe::messageCodeOf<styxe::Response::Read>(), slot.tag,
+											   narrow_cast<styxe::size_type>(prefix.size() - styxe::headerSize() + *outcome)),
+				  "←");
+		return Ok(MemoryView{response});
 	}
 
 	auto writer = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};

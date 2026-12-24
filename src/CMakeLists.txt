@@ -4,14 +4,16 @@ set(SOURCE_FILES
     authFile.cpp
     asyncConnectionListener.cpp
     asyncServerSession.cpp
+    handOver.cpp
     hostAccounts.cpp
     lockTable.cpp
+    pipes.cpp
     server.cpp
     simpleServer.cpp
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp)
+  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsStream.cpp)
 endif()
 
 add_library(${PROJECT_NAME} ${SOURCE_FILES})

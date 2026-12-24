@@ -230,6 +230,12 @@ TlsContext::make(TlsConfig const& config) {
 	SSL_CTX_set_num_tickets(ssl, 0);
 	SSL_CTX_set_session_cache_mode(ssl, SSL_SESS_CACHE_OFF);
 
+#if defined(SSL_OP_ENABLE_KTLS)
+	if (config.usesKernel) {  // Without support for it, OpenSSL encrypts
+		SSL_CTX_set_options(ssl, SSL_OP_ENABLE_KTLS);
+	}
+#endif
+
 	if (SSL_CTX_use_certificate_chain_file(ssl, config.certificateChainFile.c_str()) != 1) {
 		return refuse("certificate", config.certificateChainFile);
 	}
@@ -323,6 +329,14 @@ TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain) const {
 	}
 
 	return verify(certificate, verification.get());
+}
+
+
+void
+TlsSocket::identifyPeer() {
+	_user = userIn(*_tls);
+	std::clog << "TLS: connection of '" << _user << "': the " << (sendsInKernel() ? "kernel" : "library")
+			  << " encrypts, and the " << (receivesInKernel() ? "kernel" : "library") << " decrypts\n";
 }
 
 

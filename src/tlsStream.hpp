@@ -1,0 +1,182 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libapsio: TLS on a socket that the kernel can encrypt for. Linux only: elsewhere it is the stream of Asio.
+ *	@file		src/tlsStream.hpp
+ ******************************************************************************/
+#pragma once
+#ifndef APSIO_SRC_TLSSTREAM_HPP
+#define APSIO_SRC_TLSSTREAM_HPP
+
+#include <solace/utils.hpp>
+
+#include <asio/ip/tcp.hpp>
+#include <asio/ssl.hpp>
+
+#include <memory>
+
+
+namespace apsio {
+namespace impl {
+
+#if defined(__linux__)
+
+/**
+ * A TLS connection with the part of the interface of asio::ssl::stream that sessions use. OpenSSL works on the socket
+ * itself here, while Asio's stream encrypts in memory. That is what lets OpenSSL give the keys to the kernel once the
+ * handshake is done, if the context allows that, and the kernel supports it. Then the kernel encrypts what is sent to
+ * the socket, so files can be sent without copying them. Otherwise OpenSSL goes on to do it.
+ *
+ * It has to stay where it is, and open or closed but not destroyed, until the handlers of its operations were called.
+ */
+struct TlsStream {
+	using next_layer_type = asio::ip::tcp::socket;
+	using lowest_layer_type = next_layer_type::lowest_layer_type;
+	using executor_type = next_layer_type::executor_type;
+
+	/// @throws std::bad_alloc if there is no memory for the state of the connection.
+	TlsStream(next_layer_type&& connection, asio::ssl::context& context);
+
+	executor_type get_executor() noexcept { return _socket.get_executor(); }
+
+	next_layer_type&		next_layer() noexcept { return _socket; }
+	next_layer_type const&	next_layer() const noexcept { return _socket; }
+	lowest_layer_type&		lowest_layer() noexcept { return _socket.lowest_layer(); }
+
+	SSL* native_handle() noexcept { return _ssl.get(); }
+
+	/// Whether the kernel encrypts what is sent to the socket. Only then may anything be sent past this stream.
+	bool sendsInKernel() const noexcept { return _sendsInKernel; }
+
+	/// Whether the kernel decrypts what is received from the socket.
+	bool receivesInKernel() const noexcept { return _receivesInKernel; }
+
+	/// Whether another process can go on with the socket: the kernel does all the work, and nothing was received yet.
+	bool canBeHandedOver() const noexcept {
+		return _sendsInKernel && _receivesInKernel && SSL_has_pending(_ssl.get()) == 0;
+	}
+
+	template <typename Handler>
+	void
+	async_handshake(asio::ssl::stream_base::handshake_type type, Handler&& handler) {
+		auto operation = [type](TlsStream& self, size_t&, asio::error_code& ec) { return self.handshake(type, ec); };
+		begin(operation, [handler = Solace::fwd<Handler>(handler)](asio::error_code const& ec, size_t) mutable {
+			handler(ec);
+		});
+	}
+
+	template <typename Buffers, typename Handler>
+	void
+	async_read_some(Buffers const& buffers, Handler&& handler) {
+		auto const buffer = firstOf<asio::mutable_buffer>(buffers);
+		auto operation = [buffer](TlsStream& self, size_t& size, asio::error_code& ec) {
+			return self.read(buffer, size, ec);
+		};
+		begin(operation, Solace::fwd<Handler>(handler));
+	}
+
+	template <typename Buffers, typename Handler>
+	void
+	async_write_some(Buffers const& buffers, Handler&& handler) {
+		auto const buffer = firstOf<asio::const_buffer>(buffers);
+		auto operation = [buffer](TlsStream& self, size_t& size, asio::error_code& ec) {
+			return self.write(buffer, size, ec);
+		};
+		begin(operation, Solace::fwd<Handler>(handler));
+	}
+
+private:
+	/// What an operation needs before it can go on.
+	enum class Next { Done, Readable, Writable };
+
+	struct Deleter {
+		void operator() (SSL* ssl) const noexcept { SSL_free(ssl); }
+	};
+
+	/// These do what is possible without waiting. If that is not all, they have to be called again in the same way.
+	Next handshake(asio::ssl::stream_base::handshake_type type, asio::error_code& ec) noexcept;
+	Next read(asio::mutable_buffer buffer, size_t& size, asio::error_code& ec) noexcept;
+	Next write(asio::const_buffer buffer, size_t& size, asio::error_code& ec) noexcept;
+
+	/// What the result of a function of OpenSSL means. Call it right after that.
+	Next resultOf(int result, asio::error_code& ec) noexcept;
+
+	template <typename Buffer, typename Buffers>
+	static Buffer
+	firstOf(Buffers const& buffers) {
+		for (auto it = asio::buffer_sequence_begin(buffers); it != asio::buffer_sequence_end(buffers); ++it) {
+			auto const buffer = Buffer{*it};
+			if (buffer.size() > 0) {
+				return buffer;
+			}
+		}
+		return {};
+	}
+
+	/// Begin an operation. Its handler is not called from here, as with every operation of Asio.
+	template <typename Operation, typename Handler>
+	void
+	begin(Operation operation, Handler&& handler) {
+		size_t size = 0;
+		asio::error_code ec;
+		auto const next = operation(*this, size, ec);
+		if (next != Next::Done) {
+			wait(next, operation, Solace::fwd<Handler>(handler));
+			return;
+		}
+
+		asio::post(_socket.get_executor(), [handler = Solace::fwd<Handler>(handler), ec, size]() mutable {
+			handler(ec, size);
+		});
+	}
+
+	template <typename Operation, typename Handler>
+	void
+	wait(Next next, Operation operation, Handler&& handler) {
+		auto const event = (next == Next::Readable) ? asio::socket_base::wait_read : asio::socket_base::wait_write;
+		_socket.async_wait(event, [this, operation, handler = Solace::fwd<Handler>(handler)]
+								  (asio::error_code ec) mutable {
+			size_t size = 0;
+			auto const then = ec ? Next::Done : operation(*this, size, ec);
+			if (then != Next::Done) {
+				wait(then, operation, Solace::mv(handler));
+			} else {
+				handler(ec, size);
+			}
+		});
+	}
+
+	next_layer_type					_socket;
+	std::unique_ptr<SSL, Deleter>	_ssl;
+	bool							_sendsInKernel{false};
+	bool							_receivesInKernel{false};
+};
+
+#else
+
+struct TlsStream : public asio::ssl::stream<asio::ip::tcp::socket> {
+	using asio::ssl::stream<asio::ip::tcp::socket>::stream;
+
+	static constexpr bool sendsInKernel() noexcept { return false; }
+	static constexpr bool receivesInKernel() noexcept { return false; }
+	static constexpr bool canBeHandedOver() noexcept { return false; }
+};
+
+#endif  // __linux__
+
+}  // namespace impl
+}  // namespace apsio
+#endif  // APSIO_SRC_TLSSTREAM_HPP

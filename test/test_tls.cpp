@@ -22,10 +22,15 @@
 
 #include "asio_utils.hpp"
 #include "forwardedSession.hpp"
+#include "handOver.hpp"
+#include "pipes.hpp"
 #include "hostUser.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
 
+#if defined(__linux__)
+#include <kasofs/extras/hostDriver.hpp>
+#endif
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <styxe/styxe.hpp>
 
@@ -46,6 +51,12 @@
 #include <ostream>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <netinet/tcp.h>  // TCP_ULP
+#include <sys/socket.h>
+#include <unistd.h>  // getuid
+#endif
 
 
 using namespace Solace;
@@ -233,6 +244,24 @@ struct TlsClient {
 				? Outcome::Attached
 				: response == styxe::messageCodeOf<styxe::Response::Error>() ? Outcome::Refused : Outcome::NoSession;
 	}
+
+	/// Open a file of the root as fid 2.
+	bool open(StringView name) {
+		byte pathBuffer[64];
+		auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
+		auto encoder = styxe::Encoder{pathWriter};
+		encoder << name;
+		auto const path = styxe::WalkPath{1, pathWriter.viewWritten()};
+		return call(styxe::Request::Walk{{RootFid, 2}, path}) == styxe::messageCodeOf<styxe::Response::Walk>() &&
+			   call(styxe::Request::Open{2, styxe::OpenMode::READ}) == styxe::messageCodeOf<styxe::Response::Open>();
+	}
+
+	/// Send bytes as they are.
+	bool send(MemoryView data) {
+		return succeeds(_iocontext, [&](auto handler) { asio::async_write(*_stream, asio_buffer(data), handler); });
+	}
+
+	void disconnect() { _stream->next_layer().close(); }
 
 	bool isAlive() {
 		return call(styxe::Request::Stat{RootFid}) == styxe::messageCodeOf<styxe::Response::Stat>();
@@ -700,6 +729,133 @@ TEST_F(TestTls, largeMessagesAreServed) {
 }
 
 
+#if defined(__linux__)
+
+//----------------------------------------------------------------------------------------------------------------------
+// Encryption by the kernel, or by OpenSSL
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Whether the kernel can encrypt: a process without privileges can not load the module for it.
+bool
+hasKernelTls() {
+	auto iocontext = asio::io_context{};
+	auto acceptor = asio::ip::tcp::acceptor{iocontext, {asio::ip::address_v4::loopback(), 0}};
+	auto client = asio::ip::tcp::socket{iocontext};
+	client.connect(acceptor.local_endpoint());
+	return setsockopt(client.native_handle(), IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls")) == 0;
+}
+
+
+/// Serves files of a disk. The parameter tells whether the kernel may encrypt.
+struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<bool> {
+	void SetUp() override {
+		if (GetParam() && !hasKernelTls()) {
+			GTEST_SKIP() << "The kernel has no TLS: sudo modprobe tls";
+		}
+
+		TestTls::SetUp();
+		_tls.usesKernel = GetParam();
+		_strategy = std::make_unique<AnyoneIsMe>();
+		std::filesystem::create_directory(file("disk"));
+		auto maybeDriver = kasofs::HostFS::make(asView(file("disk")));
+		ASSERT_TRUE(maybeDriver.isOk());
+		auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
+		ASSERT_TRUE(maybeId.isOk());
+		ASSERT_TRUE(_vfs.mount(_vfs.rootId(), "disk", *maybeId).isOk());
+
+		for (size_t i = 0; i < _content.size(); ++i) {
+			_content[i] = static_cast<char>(i * 7 + i / 251);
+		}
+		std::ofstream{file("disk/large")} << _content;
+		listen();
+	}
+
+	/// HostFS serves only the user who runs the tests. The certificate has been verified before this.
+	struct AnyoneIsMe final : public Auth::Strategy {
+		apsio::Result<kasofs::User>
+		authenticate(Auth::Claim const&) override { return Ok(kasofs::User{getuid(), getgid()}); }
+	};
+
+	/// A client that has opened the file.
+	std::unique_ptr<TlsClient> openFile() {
+		auto const mine = issueFor(_me);
+		auto client = std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine);
+		auto const version = client->call(styxe::Request::Version{LargeMessage, styxe::kProtocolVersion});
+		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), version);
+		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Attach>(),
+				  client->call(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(_me), "/disk"}));
+		EXPECT_TRUE(client->open("large"));
+		return client;
+	}
+
+	void expectRead(TlsClient& client, size_t offset, uint32 count) {
+		auto const expected = _content.substr(offset, std::min<size_t>(count, LargeMessage - 11));
+		ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client.call(styxe::Request::Read{2, offset, count}));
+		ASSERT_EQ(expected.size() + sizeof(uint32), client.payloadSize) << offset;
+		ASSERT_EQ(0, memcmp(expected.data(), client.payload() + sizeof(uint32), expected.size())) << offset;
+	}
+
+	std::string	_content = std::string(3 * LargeMessage + 77, '\0');
+};
+
+}  // namespace
+
+
+TEST_P(TestTlsFiles, dataArrivesAsItIs) {
+	auto client = openFile();
+	for (auto const count : {uint32{10}, uint32{40000}, uint32{LargeMessage}}) {
+		for (auto const offset : {size_t{0}, size_t{4095}, size_t{1234567}, _content.size() - 50000, _content.size()}) {
+			expectRead(*client, offset, count);
+		}
+	}
+#if !defined(OPENSSL_NO_KTLS)
+	EXPECT_EQ(GetParam(), _apsio.pipes().idleCount() > 0);  // What is not encrypted by the kernel must not be spliced
+#else
+	EXPECT_EQ(0U, _apsio.pipes().idleCount());
+#endif
+}
+
+TEST_P(TestTlsFiles, clientCanLeaveInTheMiddle) {
+	for (int i = 0; i < 3; ++i) {
+		auto client = openFile();
+		byte buffer[256];
+		auto writer = ByteWriter{wrapMemory(buffer)};
+		for (styxe::Tag tag = 1; tag <= 4; ++tag) {
+			auto request = styxe::RequestWriter{writer, tag};
+			request << styxe::Request::Read{2, 0, LargeMessage};
+			ASSERT_TRUE(request.finish().isOk());
+		}
+		ASSERT_TRUE(client->send(writer.viewWritten()));
+		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{20});
+		client->disconnect();  // If the server got a signal for writing now, this process would end
+		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{50});
+	}
+	expectRead(*openFile(), 0, LargeMessage);
+}
+
+TEST_P(TestTlsFiles, keysCanBeChanged) {
+	auto client = openFile();
+	expectRead(*client, 0, LargeMessage);
+	ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
+	auto const isAlive = client->isAlive();
+	if (!GetParam()) {
+		EXPECT_TRUE(isAlive);
+	}
+	if (isAlive) {  // Not every kernel and OpenSSL can do it. Then the connection ends, but nothing else happens
+		expectRead(*client, 100, LargeMessage);
+		expectRead(*client, 200, 10);
+	}
+	expectRead(*openFile(), 0, LargeMessage);
+}
+
+INSTANTIATE_TEST_SUITE_P(Kernel, TestTlsFiles, ::testing::Values(true));
+INSTANTIATE_TEST_SUITE_P(Library, TestTlsFiles, ::testing::Values(false));
+
+#endif  // __linux__
+
+
 //----------------------------------------------------------------------------------------------------------------------
 // Forwarding
 //----------------------------------------------------------------------------------------------------------------------
@@ -721,6 +877,11 @@ struct TestForwarding : public TestTls {
 			Auth::Policy::ACL{{"*", "*"}, std::make_unique<SocketUsers>()});
 		auto config = Server::Config{};
 		config.authPolicy = Auth::Policy{maybeRules.moveResult()};
+#if defined(__linux__)
+		if (_takesConnections) {
+			config.gatewayUid = uint32{getuid()};
+		}
+#endif
 		auto const path = _forwardTo + '/' + user;
 		auto maybeListener = _apsio.listen(DialString{kProtocolUnix, asView(path), {}}, mv(config));
 		ASSERT_TRUE(maybeListener.isOk());
@@ -728,12 +889,21 @@ struct TestForwarding : public TestTls {
 	}
 
 	std::shared_ptr<Server::ConnectionListener>	_backend;
+	bool	_takesConnections{false};
+};
+
+/// The parameter tells whether the server of the user takes the connections of its clients over.
+struct TestForwardingTo : public TestForwarding, public ::testing::WithParamInterface<bool> {
+	void SetUp() override {
+		TestForwarding::SetUp();
+		_takesConnections = GetParam();
+	}
 };
 
 }  // namespace
 
 
-TEST_F(TestForwarding, userReachesTheirServerOnly) {
+TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	serve(_me);
 	listen();
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
@@ -767,13 +937,13 @@ TEST_F(TestForwarding, nameOfSocketIsOneFile) {
 	}
 }
 
-TEST_F(TestForwarding, largeMessagesAreForwarded) {
+TEST_P(TestForwardingTo, largeMessagesAreForwarded) {
 	serve(_me);
 	listen();
 	expectLargeMessagesAreServed();
 }
 
-TEST_F(TestForwarding, eachSideNoticesTheEndOfTheOther) {
+TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {
 	_config.maxConnections = 1;
 	serve(_me);
 	listen();
@@ -793,7 +963,7 @@ TEST_F(TestForwarding, eachSideNoticesTheEndOfTheOther) {
 	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() == before; }));
 }
 
-TEST_F(TestForwarding, reloadEndsSessionsOfRevokedCertificates) {
+TEST_P(TestForwardingTo, reloadEndsSessionsOfRevokedCertificates) {
 	auto const revoked = issueFor(_me);
 	auto const good = issueFor(_me);
 	pki::writeRevoked(file("revoked"), _authority, {});
@@ -813,7 +983,7 @@ TEST_F(TestForwarding, reloadEndsSessionsOfRevokedCertificates) {
 	EXPECT_TRUE(second.isAlive());
 }
 
-TEST_F(TestForwarding, stalledHandshakeIsEnded) {
+TEST_P(TestForwardingTo, stalledHandshakeIsEnded) {
 	_config.requestTimeout = std::chrono::milliseconds{300};
 	_config.maxConnections = 1;
 	serve(_me);
@@ -835,7 +1005,11 @@ TEST_F(TestForwarding, stalledHandshakeIsEnded) {
 	EXPECT_TRUE(idle.isAlive());  // Only the server of the user limits how long it can be idle
 }
 
+INSTANTIATE_TEST_SUITE_P(Copies, TestForwardingTo, ::testing::Values(false));
+INSTANTIATE_TEST_SUITE_P(HandsOver, TestForwardingTo, ::testing::Values(true));
+
 TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
+	_tls.usesKernel = false;  // The server of the user does not answer an offer to take the connection
 	_config.requestTimeout = std::chrono::milliseconds{300};
 	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}};
 	listen();
@@ -924,3 +1098,56 @@ TEST_F(TestTls, listOfKeysMustBeWellFormed) {
 	EXPECT_FALSE(isAccepted("x" + digest.substr(1) + " alice\n"));
 	EXPECT_FALSE(isAccepted(digest + " alice\n" + digest + " bob\n"));
 }
+
+
+#if defined(__linux__)
+
+//----------------------------------------------------------------------------------------------------------------------
+// Connections that a gateway hands over
+//----------------------------------------------------------------------------------------------------------------------
+
+TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
+	if (!hasKernelTls()) {
+		GTEST_SKIP() << "The kernel has no TLS: sudo modprobe tls";
+	}
+
+	listen();
+	auto const mine = issueFor(_me);
+	auto const& memory = getSystemHeapMemoryManager();
+	for (auto const isTaken : {false, true}) {
+		_takesConnections = isTaken;
+		serve(_me);
+		auto const before = memory.size();
+		{
+			auto client = connect(&mine);
+			ASSERT_EQ(Outcome::Attached, client.attach(_me));
+#if !defined(OPENSSL_NO_KTLS)
+			EXPECT_EQ(isTaken, memory.size() - before < 2 * impl::ForwardedSession::BufferSize);
+#endif
+		}
+		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
+		ASSERT_TRUE(_backend->terminate().isOk());
+	}
+}
+
+TEST_F(TestForwarding, onlyProtectedConnectionsAreTaken) {
+	_takesConnections = true;
+	serve(_me);
+	auto acceptor = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+	auto plain = asio::ip::tcp::socket{_iocontext};
+	plain.connect(acceptor.local_endpoint());
+
+	for (auto const offered : {plain.native_handle(), STDIN_FILENO}) {
+		auto gateway = asio::local::stream_protocol::socket{_iocontext};
+		gateway.connect({_forwardTo + '/' + _me});
+		ASSERT_FALSE(impl::sendConnection(gateway.native_handle(), offered));
+		char answer = 0;
+		auto const outcome = outcomeOf(_iocontext, [&](auto handler) {
+			gateway.async_read_some(asio::buffer(&answer, 1), handler);
+		});
+		ASSERT_TRUE(outcome);
+		EXPECT_EQ(asio::error::eof, *outcome);
+	}
+}
+
+#endif  // __linux__

@@ -109,8 +109,11 @@ are from one virtual machine, with files in memory, and from
   less. Large files are as fast as the network, but writing one is 3 to 4% slower than with NFS.
 - **NFS was faster for one reader of small blocks**: 0.6 ms for 4 KiB, against 0.8 ms. The time went into
   [waking up processors](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#where-the-time-of-a-small-read-went),
-  not into messages. The client now watches for an answer for a moment before it sleeps, and needs 0.4 ms. NFS was not
-  measured beside that yet.
+  not into messages. The client now watches for an answer for a moment before it sleeps.
+- **With that, all work with small files is faster than with NFS**, [measured side by
+  side](https://github.com/abbyssoul/apsiod/blob/master/docs/nfs-comparison.md#the-changed-client-beside-nfs):
+  `tar` takes 45% less time than with encrypted NFS, creating 30%, opening 55%, and a small read 30%. NFS is
+  still faster at writing one large file (5%), and with 16 programs that read small blocks (9%).
 
 ### Next experiments, the most promising first
 
@@ -134,7 +137,7 @@ Each step can end the plan, and costs less than what follows.
 4. **Writing**, with collected writes, `fsync`, locks and errors on close.
 5. **Connecting again** after a lost connection.
 6. **Real computers** (done): two machines, and a disk. "Faster than encrypted NFS" holds for creating, unpacking,
-   listing and removing many small files on a 1 Gb/s network, and not in general.
+   listing, reading and removing small files on a 1 Gb/s network, and not for all work.
 
 ## Decisions
 

@@ -16,14 +16,22 @@
 #include "forwardedSession.hpp"
 
 #include "asio_utils.hpp"
+#include "handOver.hpp"
 #include "socketPath.hpp"
 
 #include <solace/output_utils.hpp>
 
+#include <asio/read.hpp>
 #include <asio/write.hpp>
 
 #include <algorithm>
+#include <array>
 #include <iostream>
+
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace Solace;
 using namespace apsio;
@@ -64,6 +72,9 @@ ForwardedSession::ForwardedSession(TlsSocket&& client,
 	, _requests{mv(requests)}
 	, _responses{mv(responses)}
 {}
+
+
+ForwardedSession::~ForwardedSession() { closeHandedOver(); }
 
 
 apsio::Result<std::shared_ptr<ForwardedSession>>
@@ -131,11 +142,76 @@ ForwardedSession::connect() {
 			return;
 		}
 
+		if (!_isRefused && _client.canBeHandedOver()) {
+			handOver();
+			return;
+		}
+
 		std::clog << "Forwarding user '" << _client.user() << "' to '" << path << '\'' << std::endl;
 		cancelDeadline();
 		copyRequests();
 		copyResponses();
 	});
+}
+
+
+void
+ForwardedSession::handOver() {
+#if defined(__linux__)
+	auto const refuse = [this]() {
+		_isRefused = true;
+		asio::error_code ignored;
+		_backend.close(ignored);
+		connect();
+	};
+	if (sendConnection(_backend.native_handle(), _client.next_layer().native_handle())) {
+		refuse();
+		return;
+	}
+
+	auto const answer = std::make_shared<std::remove_const_t<decltype(HandOverMessage)>>();
+	asio::async_read(_backend, asio::buffer(*answer),
+					 [self = shared_from_this(), this, answer, refuse](asio::error_code const& ec, std::size_t) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec || *answer != HandOverMessage) {
+			refuse();
+			return;
+		}
+
+		std::clog << "User '" << _client.user() << "' was handed over" << std::endl;
+		cancelDeadline();
+		_requests = {};
+		_responses = {};
+
+		// Without this, everything that happens to the connection would wake this process too
+		asio::error_code releaseError;
+		_handedOver = _client.next_layer().release(releaseError);
+		if (releaseError) {
+			_handedOver = -1;
+			terminate("client", releaseError);
+			return;
+		}
+
+		_backend.async_wait(asio::socket_base::wait_read, [self, this](asio::error_code const& waitError) {
+			if (!_isTerminated) {
+				terminate("server of the user", waitError ? waitError : asio::error::eof);
+			}
+		});
+	});
+#endif
+}
+
+
+void
+ForwardedSession::closeHandedOver() noexcept {
+#if defined(__linux__)
+	if (_handedOver >= 0) {
+		::shutdown(_handedOver, SHUT_RDWR);  // The other server may still have it
+		::close(exchange(_handedOver, -1));
+	}
+#endif
 }
 
 
@@ -249,6 +325,7 @@ ForwardedSession::terminate() {
 
 	asio::error_code ec;
 	_backend.close(ec);
+	closeHandedOver();
 	_client.close(ec);
 	if (ec) {
 		return fromAsioError(ec);

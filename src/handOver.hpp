@@ -1,0 +1,155 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libapsio: a connection that a gateway passes to the server of a user, instead of copying everything. Linux only.
+ *	@file		src/handOver.hpp
+ ******************************************************************************/
+#pragma once
+#ifndef APSIO_SRC_HANDOVER_HPP
+#define APSIO_SRC_HANDOVER_HPP
+
+#if defined(__linux__)
+
+#include "apsio/server.hpp"
+
+#include <solace/utils.hpp>
+
+#include <asio/generic/stream_protocol.hpp>
+#include <asio/local/stream_protocol.hpp>
+#include <asio/post.hpp>
+
+#include <array>
+#include <cerrno>
+#include <memory>
+
+
+namespace apsio {
+namespace impl {
+
+/**
+ * What a gateway sends together with a connection, and what a server answers if it has taken it. It is not a 9P message,
+ * as its size is zero: a server that does not know it closes the Unix socket. Then the gateway copies as before.
+ */
+constexpr std::array<char, 8> HandOverMessage{{'\0', '\0', '\0', '\0', 'T', 'L', 'S', '1'}};
+
+/**
+ * Offer a TLS connection, whose keys the kernel has, to the server at the other end of a Unix socket.
+ * @param socket Unix socket that nothing was sent to yet.
+ */
+asio::error_code
+sendConnection(int socket, int connection) noexcept;
+
+
+/**
+ * A connection to a Unix socket that a gateway may use to hand a TLS connection over. If it does, this continues with
+ * that one, whose data the kernel encrypts and decrypts. The Unix socket stays open: when the gateway closes it, the
+ * connection ends too, so a gateway that is stopped, or whose user is not accepted any more, ends it as before.
+ */
+struct GatewaySocket {
+	using next_layer_type = asio::generic::stream_protocol::socket;
+	using lowest_layer_type = next_layer_type::lowest_layer_type;
+	using executor_type = next_layer_type::executor_type;
+
+	/// @param gatewayUid The user that the gateway runs as. Others can not hand anything over.
+	GatewaySocket(asio::local::stream_protocol::socket&& connection, Solace::uint32 gatewayUid);
+
+	executor_type get_executor() noexcept { return _connection.get_executor(); }
+
+	next_layer_type&		next_layer() noexcept { return _connection; }
+	lowest_layer_type&		lowest_layer() noexcept { return _connection.lowest_layer(); }
+
+	/// The process at the other end of the Unix socket, also if it has handed another connection over.
+	Auth::Peer const& peer() const noexcept { return _peer; }
+
+	bool isGateway() const noexcept { return _isGateway; }
+
+	/// Whether something may be sent past this object.
+	static constexpr bool sendsInKernel() noexcept { return true; }
+
+	static constexpr bool isEndOfStream(asio::error_code const&) noexcept { return false; }
+
+	/// Find out what the peer wants. The handler has to keep this object alive.
+	template <typename Handler>
+	void
+	asyncAccept(Handler&& handler) {
+		if (!_isGateway) {
+			asio::post(get_executor(), [handler = Solace::fwd<Handler>(handler)]() mutable { handler({}); });
+			return;
+		}
+
+		_connection.async_wait(asio::socket_base::wait_read,
+							   [this, handler = Solace::fwd<Handler>(handler)](asio::error_code ec) mutable {
+			if (!ec) {
+				ec = takeConnection();
+			}
+			handler(ec);
+		});
+	}
+
+	void identifyPeer() noexcept {}  // Known from the beginning
+
+	void close(asio::error_code& ec) {
+		_connection.close(ec);
+		if (_control.is_open()) {
+			_control.close(ec);
+		}
+	}
+
+	template <typename Buffers, typename Handler>
+	void
+	async_read_some(Buffers const& buffers, Handler&& handler) {
+		_connection.async_read_some(buffers, [this, handler = Solace::fwd<Handler>(handler)]
+											 (asio::error_code const& ec, size_t size) mutable {
+			// The kernel reports what is no data as this error. The handler, which keeps this alive, was not called yet
+			handler(ec.value() == EIO && _control.is_open() ? endOfData() : ec, size);
+		});
+	}
+
+	template <typename Buffers, typename Handler>
+	void
+	async_write_some(Buffers const& buffers, Handler&& handler) {
+		_connection.async_write_some(buffers, Solace::fwd<Handler>(handler));
+	}
+
+private:
+	/// Continue with the connection that was handed over, if there is one.
+	asio::error_code takeConnection();
+
+	/// End the connection when the gateway does so.
+	void watchGateway();
+
+	/// Why the connection has no more data: usually, the client says goodbye.
+	asio::error_code endOfData() noexcept;
+
+	next_layer_type			_connection;
+	next_layer_type			_control;  //!< The Unix socket, once another connection has taken its place
+	Auth::Peer				_peer;
+	bool					_isGateway;
+	std::shared_ptr<void>	_lifetime{std::make_shared<char>()};
+};
+
+
+/// Stands for Unix sockets that a gateway may connect to.
+struct GatewayProtocol {
+	using acceptor = asio::local::stream_protocol::acceptor;
+	using socket = GatewaySocket;
+};
+
+}  // namespace impl
+}  // namespace apsio
+
+#endif  // __linux__
+#endif  // APSIO_SRC_HANDOVER_HPP

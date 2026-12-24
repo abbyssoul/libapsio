@@ -24,3 +24,8 @@ for dep in "${deps[@]}"; do
     fi
     conan export "$dir"
 done
+
+# Only Linux can use it. Elsewhere, Conan has a build of the original recipe, which saves time
+if [[ $(uname) == Linux ]]; then
+    DEPS_WORK=$work bash "$(dirname "${BASH_SOURCE[0]}")/export-openssl.sh"
+fi

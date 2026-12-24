@@ -41,7 +41,8 @@ bool isSocketName(std::string const& user) noexcept;
 
 /**
  * Proves the identity of a client by TLS, and then copies everything between it and the server that listens on the
- * socket named after its user. The messages are not looked at: that is up to the other server.
+ * socket named after its user. The messages are not looked at: that is up to the other server. If the kernel has the keys
+ * of the connection, that server can take it over. Then there is nothing to copy, and this only waits for the end.
  */
 class ForwardedSession final :
 		public Session,
@@ -70,6 +71,8 @@ public:
 					 Solace::MemoryResource&& requests,
 					 Solace::MemoryResource&& responses);
 
+	~ForwardedSession() override;
+
 	ForwardedSession(ForwardedSession const&) = delete;
 	ForwardedSession& operator= (ForwardedSession const&) = delete;
 
@@ -84,6 +87,12 @@ public:
 
 private:
 	void connect();
+
+	/// Let the other server have the connection, if it wants to. Otherwise connect to it again, and copy everything.
+	void handOver();
+	/// End a connection that the other server has, unless it did so already.
+	void closeHandedOver() noexcept;
+
 	void copyRequests();
 	void copyResponses();
 
@@ -102,6 +111,8 @@ private:
 	std::shared_ptr<void>					_connectionToken;  //!< Counts the session as a connection of its listener
 	Solace::MemoryResource					_requests;
 	Solace::MemoryResource					_responses;
+	bool									_isRefused{false};  //!< Whether the other server did not take the connection
+	int										_handedOver{-1};  //!< The connection, once the other server has it too
 	bool									_isTerminated{false};
 };
 

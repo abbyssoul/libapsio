@@ -18,8 +18,7 @@ as SFTP and NFS.
 1. **`apsiod` and `mount.9ps`** are built: a [daemon](https://github.com/abbyssoul/apsiod) with a configuration file and a
    systemd service, and the program that mounts from it, in 9p-serial.
 2. **Files of several users** are served by a process for each, behind one port, see
-   [Forwarding](design.md#forwarding). What is left is to avoid the copy, by passing on a connection that the kernel
-   encrypts.
+   [Forwarding](design.md#forwarding). If the kernel encrypts, that process gets the connection itself.
 3. **Guessing across connections.** Failures are counted per connection only. Slow down or lock out an address or a user
    name that keeps failing, without letting an attacker lock out others.
 4. **Several users on one connection.** An `attach` replaces the session's user and tree. 9P allows several at once, one

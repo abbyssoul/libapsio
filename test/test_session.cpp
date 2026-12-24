@@ -45,6 +45,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>  // std::bad_alloc
@@ -167,11 +168,13 @@ StringView dialectOf(StringView version) {
 
 /// A 9P client that speaks to the test server over a Unix socket, one request at a time.
 struct Client {
-	Client(asio::io_context& iocontext, std::string const& socketPath, StringView version = styxe::kProtocolVersion)
+	Client(asio::io_context& iocontext, std::string const& socketPath, StringView version = styxe::kProtocolVersion,
+		   styxe::size_type maxMessageSize = MaxMessageSize)
 		: _iocontext{iocontext}
 		, _socket{iocontext}
 		, _version{version}
-		, _parser{styxe::createResponseParser(dialectOf(version), MaxMessageSize - styxe::headerSize()).moveResult()}
+		, _parser{styxe::createResponseParser(dialectOf(version), maxMessageSize - styxe::headerSize()).moveResult()}
+		, _responseBuffer(maxMessageSize)
 	{
 		_socket.connect(asio::local::stream_protocol::endpoint{socketPath});
 	}
@@ -223,7 +226,7 @@ struct Client {
 			throw std::runtime_error("no response from the server");
 		}
 
-		auto response = wrapMemory(_responseBuffer);
+		auto response = wrapMemory(_responseBuffer.data(), _responseBuffer.size());
 		asio::read(_socket, asio_buffer(response.slice(0, styxe::headerSize())));
 		auto headerReader = ByteReader{response.slice(0, styxe::headerSize())};
 		auto const header = styxe::parseMessageHeader(headerReader).unwrap();
@@ -233,7 +236,7 @@ struct Client {
 		}
 
 		auto const payload = response.slice(styxe::headerSize(), header.messageSize);
-		asio::read(_socket, asio_buffer(payload));
+		readAll(payload);
 		auto payloadReader = ByteReader{payload};
 
 		return _parser.parseResponse(header, payloadReader).moveResult();
@@ -331,7 +334,25 @@ struct Client {
 		throw std::runtime_error("stat");
 	}
 
+	/// Close the connection, whatever the server is sending.
+	void disconnect() { _socket.close(); }
+
 private:
+	/// Read data that may not fit into the buffers of the socket: the server has to send the rest meanwhile.
+	void readAll(MutableMemoryView dest) {
+		for (int i = 0; i < 100000 && !dest.empty(); ++i) {
+			if (_socket.available() == 0) {
+				_iocontext.run_one_for(std::chrono::milliseconds{5});
+				continue;
+			}
+			auto const size = _socket.read_some(asio_buffer(dest));
+			dest = dest.slice(size, dest.size());
+		}
+		if (!dest.empty()) {
+			throw std::runtime_error("the rest of a response is missing");
+		}
+	}
+
 	/// A walk whose path is kept in 'pathBuffer'.
 	template <size_t N>
 	static styxe::Request::Walk
@@ -354,8 +375,8 @@ private:
 	styxe::Tag							_receivedTag{0};
 	styxe::size_type					_messageSize{MaxMessageSize};
 
-	byte _requestBuffer[MaxMessageSize];
-	byte _responseBuffer[MaxMessageSize];
+	byte				_requestBuffer[MaxMessageSize];
+	std::vector<byte>	_responseBuffer;
 };
 
 
@@ -3079,6 +3100,194 @@ TEST_F(TestDiskSession, linuxFilesAreThoseOfTheDisk) {
 
 	auto const stats = client.call(styxe::_9P2000L::Request::StatFS{RootFid});
 	EXPECT_LT(0U, std::get<styxe::_9P2000L::Response::StatFS>(stats).blocks);
+}
+
+/// Reads that are large enough for the server not to copy the data.
+struct TestLargeReads : public TestDiskSession {
+	static constexpr styxe::size_type LargeMessageSize = 1024 * 1024;
+	static constexpr uint32 MaxCount = LargeMessageSize - 11;
+
+	/// Content that is different everywhere, and in every file.
+	static std::string pattern(size_t size, uint32 seed) {
+		auto text = std::string(size, '\0');
+		for (auto& c : text) {
+			seed = seed * 1664525U + 1013904223U;
+			c = static_cast<char>(seed >> 24);
+		}
+		return text;
+	}
+
+	/// A client that has opened a file of the disk as fid 2.
+	std::unique_ptr<Client> openFile(StringView name) {
+		auto client = std::make_unique<Client>(_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion,
+											   LargeMessageSize);
+		if (!is<styxe::Response::Attach>(client->attach("me", "/disk", LargeMessageSize)) ||
+			!is<styxe::Response::Walk>(client->walk(RootFid, 2, name)) ||
+			!is<styxe::_9P2000L::Response::LOpen>(client->call(styxe::_9P2000L::Request::LOpen{2, 0}))) {
+			throw std::runtime_error("open");
+		}
+		return client;
+	}
+
+	static std::string dataOf(styxe::ResponseMessage const& response) {
+		auto const data = std::get<styxe::Response::Read>(response).data;
+		return {static_cast<char const*>(data.dataAddress()), data.size()};
+	}
+};
+
+
+TEST_F(TestLargeReads, haveTheContentOfTheFile) {
+	auto const content = pattern(3 * 1024 * 1024 + 123, 1);
+	put("big", content);
+	auto client = openFile("big");
+
+	for (auto const count : {uint32{100}, uint32{128 * 1024 - 1}, uint32{128 * 1024}, uint32{200000}, MaxCount}) {
+		// Pages that are used in part leave less space in a pipe than the largest reply needs
+		for (auto const offset : {uint64{0}, uint64{4096}, uint64{4095}, uint64{1234567}, uint64{content.size() - 1000},
+								  uint64{content.size()}, uint64{content.size() + 1}}) {
+			auto const read = dataOf(client->call(styxe::Request::Read{2, offset, count}));
+			auto const expected = offset < content.size() ? content.substr(offset, count) : std::string{};
+			ASSERT_EQ(expected.size(), read.size()) << offset << ' ' << count;
+			ASSERT_TRUE(expected == read) << offset << ' ' << count;
+		}
+	}
+#if defined(__linux__)
+	EXPECT_LT(0U, _server.pipes().idleCount());  // They were used
+#endif
+}
+
+TEST_F(TestLargeReads, smallFilesNeedNoPipe) {
+	auto const content = pattern(4096, 7);
+	put("small", content);
+	auto client = openFile("small");
+	EXPECT_TRUE(content == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
+	EXPECT_EQ(0U, _server.pipes().idleCount());
+
+	put("small", pattern(1024 * 1024, 8));  // It has grown since it was opened
+	EXPECT_TRUE(pattern(1024 * 1024, 8).substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
+}
+
+TEST_F(TestLargeReads, requestsArriveTogether) {
+	auto const content = pattern(1024 * 1024, 9);
+	put("big", content);
+	auto client = openFile("big");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client->walk(RootFid, 3, "big")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client->call(styxe::_9P2000L::Request::LOpen{3, 1})));
+
+	// Their parts begin and end anywhere in what the server receives at once
+	std::map<styxe::Tag, size_t> reads;
+	for (size_t i = 0; i < 150; ++i) {
+		reads[client->post(styxe::Request::Read{2, i * 100, 50})] = i * 100;
+		if (i % 25 == 0) {
+			auto const size = 1000 + i * 15;
+			client->post(styxe::Request::Write{{3, 100000 + i}, wrapMemory(content.data() + 100000 + i, size)});
+		}
+	}
+	runServer();
+
+	size_t writes = 0;
+	while (!reads.empty() || writes < 6) {
+		auto const response = client->receive();
+		if (is<styxe::Response::Write>(response)) {
+			++writes;
+			continue;
+		}
+		auto const found = reads.find(client->receivedTag());
+		ASSERT_NE(reads.end(), found);
+		ASSERT_EQ(content.substr(found->second, 50), dataOf(response));
+		reads.erase(found);
+	}
+	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
+}
+
+TEST_F(TestLargeReads, manyAtOnceForASlowClient) {
+	constexpr size_t NRequests = 24;  // More than the server works on at once
+	constexpr uint32 Count = 300000;
+	auto const content = pattern(NRequests * Count, 2);
+	put("big", content);
+	auto client = openFile("big");
+
+	std::map<styxe::Tag, size_t> offsets;
+	for (size_t i = 0; i < NRequests; ++i) {
+		offsets[client->post(styxe::Request::Read{2, i * Count, Count})] = i * Count;
+		if (i % 3 == 0) {
+			offsets[client->post(styxe::Request::Read{2, i * Count, 10})] = i * Count;  // One that is copied
+		}
+	}
+	runServer();
+
+	while (!offsets.empty()) {
+		auto const read = dataOf(client->receive());
+		auto const found = offsets.find(client->receivedTag());
+		ASSERT_NE(offsets.end(), found);
+		ASSERT_FALSE(read.empty());
+		ASSERT_TRUE(content.compare(found->second, read.size(), read) == 0) << found->second;
+		offsets.erase(found);
+	}
+}
+
+TEST_F(TestLargeReads, nothingIsLeftForOthersWhenAClientIsGone) {
+	auto const secret = std::string(4 * 1024 * 1024, 'S');
+	auto const content = pattern(4 * 1024 * 1024, 3);
+	put("secret", secret);
+	put("other", content);
+
+	for (int i = 0; i < 3; ++i) {
+		auto gone = openFile("secret");
+		for (uint64 n = 0; n < 4; ++n) {
+			gone->post(styxe::Request::Read{2, n * 1024 * 1024, MaxCount});
+		}
+		gone->receive();  // The server is sending others now, which do not fit into the buffers of the socket
+		gone->disconnect();  // If the server got a signal for writing now, this process would end
+		for (int n = 0; n < 50; ++n) {
+			_iocontext.run_one_for(std::chrono::milliseconds{1});
+		}
+
+		auto client = openFile("other");
+		for (uint64 n = 0; n < 4; ++n) {
+			client->post(styxe::Request::Read{2, n * 1024 * 1024, MaxCount});
+		}
+		for (int n = 0; n < 4; ++n) {
+			auto const read = dataOf(client->receive());
+			ASSERT_NE(std::string::npos, content.find(read.substr(0, 64)));
+			ASSERT_EQ(0, content.compare(content.find(read.substr(0, 64)), read.size(), read));
+		}
+	}
+}
+
+TEST_F(TestLargeReads, withoutAPipeDataIsCopied) {
+	auto const content = pattern(1024 * 1024, 4);
+	put("big", content);
+	std::vector<std::shared_ptr<impl::PipedData>> all;
+	while (auto pipe = _server.pipes().take()) {
+		all.push_back(mv(pipe));
+	}
+	EXPECT_GE(impl::PipePool::MaxPipes, all.size());
+
+	auto client = openFile("big");
+	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
+	EXPECT_EQ(0U, _server.pipes().idleCount());
+
+	auto const count = all.size();
+	all.clear();
+	EXPECT_EQ(count, _server.pipes().idleCount());
+}
+
+TEST_F(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
+	auto pipe = _server.pipes().take();
+	if (!pipe) {
+		GTEST_SKIP() << "Not supported by this system";
+	}
+	ASSERT_EQ(1, ::write(pipe->input(), "x", 1));
+	pipe->size = 1;
+	pipe.reset();
+	EXPECT_EQ(0U, _server.pipes().idleCount());
+
+	pipe = _server.pipes().take();
+	ASSERT_TRUE(pipe != nullptr);
+	pipe->isBroken = true;
+	pipe.reset();
+	EXPECT_EQ(0U, _server.pipes().idleCount());
 }
 
 TEST_F(TestDiskSession, qidsBelongToTheFiles) {

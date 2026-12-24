@@ -1,0 +1,171 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+#include "tlsStream.hpp"
+
+#if defined(__linux__)
+#include "pipes.hpp"  // NoSigPipe
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+
+#include <sys/socket.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <new>  // std::bad_alloc
+
+
+using namespace Solace;
+using namespace apsio::impl;
+
+
+TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context)
+	: _socket{mv(connection)}
+	, _ssl{SSL_new(context.native_handle())}
+{
+	if (!_ssl || SSL_set_fd(_ssl.get(), _socket.native_handle()) != 1) {
+		ERR_clear_error();
+		throw std::bad_alloc{};
+	}
+
+	SSL_set_mode(_ssl.get(), SSL_MODE_RELEASE_BUFFERS);
+}
+
+
+TlsStream::Next
+TlsStream::resultOf(int result, asio::error_code& ec) noexcept {
+	auto const error = errno;
+	switch (SSL_get_error(_ssl.get(), result)) {
+	case SSL_ERROR_NONE:
+		return Next::Done;
+	case SSL_ERROR_WANT_READ:
+		return Next::Readable;
+	case SSL_ERROR_WANT_WRITE:
+		return Next::Writable;
+	case SSL_ERROR_ZERO_RETURN:
+		ec = asio::error::eof;
+		return Next::Done;
+	case SSL_ERROR_SYSCALL:
+		ec = (error != 0)
+				? asio::error_code{error, asio::error::get_system_category()}
+				: asio::error_code{asio::ssl::error::stream_truncated};
+		break;
+	default: {
+		auto const code = ERR_get_error();
+		ec = (ERR_GET_REASON(code) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+				? asio::error_code{asio::ssl::error::stream_truncated}
+				: asio::error_code{static_cast<int>(code), asio::error::get_ssl_category()};
+	} break;
+	}
+
+	ERR_clear_error();
+	return Next::Done;
+}
+
+
+TlsStream::Next
+TlsStream::handshake(asio::ssl::stream_base::handshake_type type, asio::error_code& ec) noexcept {
+	if (!_socket.native_non_blocking()) {
+		_socket.native_non_blocking(true, ec);
+		if (ec) {
+			return Next::Done;
+		}
+	}
+
+	auto const guard = NoSigPipe{};
+	ERR_clear_error();
+	errno = 0;
+	auto const next = resultOf(type == asio::ssl::stream_base::server ? SSL_accept(_ssl.get()) : SSL_connect(_ssl.get()),
+							   ec);
+	if (next == Next::Done && !ec) {
+		_sendsInKernel = BIO_get_ktls_send(SSL_get_wbio(_ssl.get())) != 0;
+		_receivesInKernel = BIO_get_ktls_recv(SSL_get_rbio(_ssl.get())) != 0;
+		if (!_receivesInKernel) {
+			SSL_set_read_ahead(_ssl.get(), 1);  // Otherwise each record takes two reads: its size, and the rest
+		}
+	}
+	return next;
+}
+
+
+TlsStream::Next
+TlsStream::read(asio::mutable_buffer buffer, size_t& size, asio::error_code& ec) noexcept {
+	if (buffer.size() == 0) {
+		return Next::Done;
+	}
+
+	if (_receivesInKernel && SSL_has_pending(_ssl.get()) == 0) {
+		// OpenSSL would copy the data once more, and take no more than one record at a time
+		while (true) {
+			auto const received = ::recv(_socket.native_handle(), buffer.data(), buffer.size(), MSG_DONTWAIT);
+			if (received > 0) {
+				size = static_cast<size_t>(received);
+				return Next::Done;
+			}
+			if (received == 0) {
+				ec = asio::ssl::error::stream_truncated;
+				return Next::Done;
+			}
+			if (errno == EAGAIN) {
+				return Next::Readable;
+			}
+			if (errno == EIO) {  // This is a message, but no data: it is left there for OpenSSL
+				break;
+			}
+			if (errno != EINTR) {
+				ec = {errno, asio::error::get_system_category()};
+				return Next::Done;
+			}
+		}
+	}
+
+	auto const guard = NoSigPipe{};  // It can have to answer
+	ERR_clear_error();
+	errno = 0;
+	return resultOf(SSL_read_ex(_ssl.get(), buffer.data(), buffer.size(), &size), ec);
+}
+
+
+TlsStream::Next
+TlsStream::write(asio::const_buffer buffer, size_t& size, asio::error_code& ec) noexcept {
+	if (buffer.size() == 0) {
+		return Next::Done;
+	}
+
+	if (_sendsInKernel) {
+		while (true) {
+			auto const sent = ::send(_socket.native_handle(), buffer.data(), buffer.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (sent >= 0) {
+				size = static_cast<size_t>(sent);
+				return Next::Done;
+			}
+			if (errno == EAGAIN) {
+				return Next::Writable;
+			}
+			if (errno != EINTR) {
+				ec = {errno, asio::error::get_system_category()};
+				return Next::Done;
+			}
+		}
+	}
+
+	auto const guard = NoSigPipe{};
+	ERR_clear_error();
+	errno = 0;
+	return resultOf(SSL_write_ex(_ssl.get(), buffer.data(), buffer.size(), &size), ec);
+}
+
+#endif  // __linux__

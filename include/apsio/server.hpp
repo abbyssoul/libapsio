@@ -71,11 +71,19 @@ struct TlsConfig {
 	 * digits, and the name of the account. It does not matter who signed the certificate, nor when it expires.
 	 */
 	std::string pinnedKeysFile{};
+
+	/**
+	 * Let the kernel encrypt connections if it can, so that the content of files on a disk is sent without copying it.
+	 * This needs Linux with the module "tls", which a process without privileges can not load, and an OpenSSL that was
+	 * built with support for it. Otherwise OpenSSL encrypts, as it does without this: the log tells for each connection.
+	 */
+	bool usesKernel{true};
 };
 
 namespace impl {
 struct IoThreads;
 struct LockTable;
+struct PipePool;
 }  // namespace impl
 
 /**
@@ -246,6 +254,14 @@ struct Server {
 		 */
 		Solace::Optional<int>	inheritedSocket{};
 
+		/**
+		 * The user that a gateway runs as, for a "unix" endpoint in the directory of its Config::forwardTo. If set, the
+		 * gateway can hand the TLS connection of a client over: then this server uses it directly, and nothing is copied
+		 * between the two. The peer of such a session still is the gateway. The session ends when the gateway does.
+		 * It needs Linux with kernel TLS at both. Otherwise the gateway copies all messages, which always works.
+		 */
+		Solace::Optional<Solace::uint32>	gatewayUid{};
+
 		/// Write the type, size and tag of every message to std::clog. This is for debugging: it takes time.
 		bool				logsMessages{false};
 	};
@@ -261,8 +277,9 @@ struct Server {
 		/**
 		 * Directory of Unix sockets, or empty. If set, a "tls" endpoint does not serve clients itself. It verifies the
 		 * certificate of a client, connects to the socket that has the name of its user, and copies everything
-		 * between them. A server that runs as that user can listen there, so that a single port serves many users
-		 * without a process that has the rights of all of them.
+		 * between them, or hands the connection over if the other server takes it, @see BaseConfig::gatewayUid.
+		 * A server that runs as that user can listen there, so that a single port serves many users without a process
+		 * that has the rights of all of them.
 		 *
 		 * Neither the VFS nor the authentication policy is used then. The other server sees the user that this
 		 * process runs as on its socket: it has to trust that one to have verified the client. Only the administrator
@@ -343,6 +360,9 @@ public:
 	/// Threads that wait for files.
 	impl::IoThreads& ioThreads() noexcept { return *_ioThreads; }
 
+	/// Pipes that carry the content of files to clients without copying it.
+	impl::PipePool& pipes() noexcept { return *_pipes; }
+
 	/**
 	 * Begin listening for incomming connections using given configuration
 	 * @param endpoint Endpoint to listen on for connections: "tcp:<numeric address>:<port>",
@@ -365,6 +385,7 @@ private:
 	kasofs::Vfs&				_vfs;
 	/// Shared pointer, as it can own a type that is private to the library.
 	std::shared_ptr<impl::LockTable>	_locks;
+	std::shared_ptr<impl::PipePool>		_pipes;  //!< Before the threads, whose work can use it
 	std::shared_ptr<impl::IoThreads>	_ioThreads;
 };
 

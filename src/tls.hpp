@@ -21,6 +21,8 @@
 #ifndef APSIO_SRC_TLS_HPP
 #define APSIO_SRC_TLS_HPP
 
+#include "tlsStream.hpp"
+
 #include "apsio/server.hpp"
 
 #include <asio/ip/tcp.hpp>
@@ -80,8 +82,8 @@ private:
 
 
 /// A connection protected by TLS, with the part of the interface of a socket that sessions use.
-struct TlsSocket final : public asio::ssl::stream<asio::ip::tcp::socket> {
-	using Base = asio::ssl::stream<asio::ip::tcp::socket>;
+struct TlsSocket final : public TlsStream {
+	using Base = TlsStream;
 
 	TlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context)
 		: Base{Solace::mv(connection), context->sslContext()}
@@ -102,7 +104,7 @@ struct TlsSocket final : public asio::ssl::stream<asio::ip::tcp::socket> {
 	static bool isEndOfStream(asio::error_code const& ec) noexcept { return ec == asio::ssl::error::stream_truncated; }
 
 	/// Look up the user of the client's certificate, once the handshake is complete.
-	void identifyPeer() { _user = userIn(*_tls); }
+	void identifyPeer();
 
 	/// Name of the account that the client's certificate was issued to. Empty before the handshake.
 	std::string const& user() const noexcept { return _user; }

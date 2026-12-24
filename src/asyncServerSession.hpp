@@ -23,6 +23,7 @@
 #include "authFile.hpp"
 #include "ioThreads.hpp"
 #include "lockTable.hpp"
+#include "pipes.hpp"
 
 #include <styxe/styxe.hpp>
 #include <kasofs/kasofs.hpp>
@@ -41,8 +42,10 @@
 #include <asio/write.hpp>
 
 #include <algorithm>  // std::any_of, std::find, std::min, std::max
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>  // std::memcpy
 #include <deque>
 #include <functional>
 #include <memory>  // std::unique_ptr
@@ -324,6 +327,7 @@ struct FileWork {
 
 	Reply						reply{Reply::Read};
 	std::function<Outcome()>	run;  //!< Runs on another thread: refers to nothing but the content and the buffers
+	std::shared_ptr<PipedData>	piped{};  //!< For a read: a pipe for the first part of the data. The rest is in the buffer
 };
 
 
@@ -362,6 +366,7 @@ struct RequestSlot {
 	bool					isWriting{false};  //!< What it works on is a write
 	std::optional<FileWork>	heldWork{};  //!< Work that has to wait for the writes in heldBy
 	std::vector<RequestSlot const*>	heldBy{};
+	std::shared_ptr<PipedData>	piped{};  //!< Data to be sent after the first bytes of the response, or a null pointer
 };
 
 
@@ -399,7 +404,18 @@ struct AsyncSessionBase :
 	bool
 	isPending(styxe::Tag tag) const noexcept;
 
+	/// Reads of fewer bytes are copied. That is quicker than to use a pipe, which also takes another thread.
+	static constexpr size_t MinPipedSize = 128 * 1024;
+
+	/// A pipe for data that is read, or a null pointer if it has to be copied, as the connection needs it in memory.
+	std::shared_ptr<PipedData>
+	takePipe(size_t size) noexcept { return size >= MinPipedSize && canSendPipes() ? _server.pipes().take() : nullptr; }
+
 protected:
+
+	/// Whether data can go from a pipe to the connection.
+	virtual bool
+	canSendPipes() const noexcept = 0;
 
 	Result<styxe::MessageHeader>
 	parseMessageHeader(Solace::ByteReader& reader) const;
@@ -539,6 +555,24 @@ public:
 
 protected:
 
+	/// The TCP or Unix socket of the connection.
+	static auto&
+	socketOf(Socket& channel) noexcept {
+		if constexpr (HasHandshake<Socket>::value) {
+			return channel.next_layer();
+		} else {
+			return channel;
+		}
+	}
+
+	bool canSendPipes() const noexcept override {
+		if constexpr (HasHandshake<Socket>::value) {
+			return _channel.sendsInKernel();  // Otherwise what goes past TLS would not be encrypted
+		} else {
+			return true;  // If there are pipes at all
+		}
+	}
+
 	using Timeout = std::chrono::milliseconds;
 	static constexpr Timeout NoDeadline{0};
 
@@ -632,6 +666,40 @@ protected:
 		});
 	}
 
+	/**
+	 * Fill a buffer with what the client sends. If little is missing, more is received than that, for the next call: a
+	 * client can send several small requests at once, and each of them is received in two parts.
+	 */
+	template <typename Handler>
+	void
+	receive(Solace::MutableMemoryView dest, Handler&& handler) {
+		auto const ready = std::min<size_t>(dest.size(), _receivedEnd - _receivedBegin);
+		if (ready > 0) {
+			std::memcpy(dest.dataAddress(), _received.data() + _receivedBegin, ready);
+			_receivedBegin += ready;
+		}
+
+		auto missing = dest.slice(ready, dest.size());
+		if (missing.empty()) {
+			asio::post(server().iocontext(), [handler = Solace::fwd<Handler>(handler)]() mutable { handler({}); });
+		} else if (missing.size() >= _received.size()) {
+			asio::async_read(_channel, asio_buffer(missing), [handler = Solace::fwd<Handler>(handler)]
+							 (asio::error_code const& ec, std::size_t) mutable { handler(ec); });
+		} else {
+			// The handler owns the session, so all of this is still there when it is called
+			asio::async_read(_channel, asio::buffer(_received), asio::transfer_at_least(missing.size()),
+							 [this, missing, handler = Solace::fwd<Handler>(handler)]
+							 (asio::error_code const& ec, std::size_t bytesRead) mutable {
+				if (!ec) {
+					std::memcpy(missing.dataAddress(), _received.data(), missing.size());
+					_receivedBegin = missing.size();
+					_receivedEnd = bytesRead;
+				}
+				handler(ec);
+			});
+		}
+	}
+
 	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
 	void doRead() {
 		if (_isTerminated || _receiving || _whenWorkIsDone || _whenWritesAreDone) {
@@ -657,8 +725,8 @@ protected:
 
 		_receiving = *maybeSlot;
 		_receiving->state = RequestSlot::State::Receiving;
-		asio::async_read(_channel, asio_buffer(Solace::wrapMemory(_headerStorage)),  // read fixed-size message header
-				[self = shared_from_this(), this] (asio::error_code const& ec, std::size_t bytesRead) {
+		receive(Solace::wrapMemory(_headerStorage),  // read fixed-size message header
+				[self = shared_from_this(), this] (asio::error_code const& ec) {
 					if (_isTerminated) {
 						return;
 					}
@@ -668,7 +736,7 @@ protected:
 					}
 
 					_isAwaitingRequest = false;
-					auto reader = Solace::ByteReader{Solace::wrapMemory(_headerStorage).slice(0, bytesRead)};
+					auto reader = Solace::ByteReader{Solace::wrapMemory(_headerStorage)};
 					auto maybeHeader = parseMessageHeader(reader);
 					if (!maybeHeader) {
 						terminate(maybeHeader.getError());
@@ -700,8 +768,8 @@ protected:
 	void readPayload(styxe::MessageHeader header) {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
 		auto const payload = _receiving->requestBuffer.view().slice(0, header.payloadSize());
-		asio::async_read(_channel, asio_buffer(payload),
-			[self = shared_from_this(), this, header] (asio::error_code const& ec, std::size_t bytesRead) {
+		receive(payload,
+			[self = shared_from_this(), this, header, bytesRead = payload.size()] (asio::error_code const& ec) {
 				if (_isTerminated) {
 					return;
 				}
@@ -809,6 +877,7 @@ protected:
 	void startWork(RequestSlot& slot, FileWork&& work) {
 		slot.state = RequestSlot::State::Working;
 		slot.isAbandoned = false;
+		slot.piped = work.piped;
 		_workCount += 1;
 		if (!_workGuard) {
 			_workGuard.emplace(server().iocontext().get_executor());
@@ -864,6 +933,7 @@ protected:
 		}
 
 		if (slot.isAbandoned) {
+			slot.piped.reset();
 			slot.state = RequestSlot::State::Free;
 		} else {
 			auto maybeResponse = finishRequest(slot, reply, Solace::mv(outcome));
@@ -905,35 +975,77 @@ protected:
 	/// Send the first of the responses, whole, then the next one.
 	void writeResponse() {
 		expectWithin(_sendDeadline, untilAttached(_config.requestTimeout));
-		asio::async_write(_channel, asio_buffer(_responses.front()->response),
+		auto const& slot = *_responses.front();
+		if (slot.piped) {
+			constexpr auto PrefixSize = styxe::ReadResponsePrefix::capacity();
+			_pipedResponse = {slot.response.slice(0, PrefixSize), slot.piped.get(),
+							  slot.response.slice(PrefixSize, slot.response.size())};
+			asio::post(server().iocontext(), [self = shared_from_this(), this]() { writePipedResponse({}); });
+			return;
+		}
+
+		asio::async_write(_channel, asio_buffer(slot.response),
 				[self = shared_from_this(), this](asio::error_code const& ec, std::size_t /*bytesWriten*/) {
-					if (_isTerminated) {
-						return;
-					}
-					if (ec) {  // Error, don't schedule more comms. drop session.
-						terminate(ec);
-						return;
-					}
-
-					expectWithin(_sendDeadline, NoDeadline);
-					_responses.front()->state = RequestSlot::State::Free;
-					_responses.pop_front();
-					if (!_responses.empty()) {
-						writeResponse();
-					}
-
-					limitIdleTime();
-					doRead();
+					onResponseSent(ec);
 				});
+	}
+
+	/// Send what the socket takes of a response whose data is in a pipe, and the rest when it takes more.
+	void writePipedResponse(asio::error_code ec) {
+		if (_isTerminated) {
+			return;
+		}
+
+		auto& socket = socketOf(_channel);
+		if (!ec && !socket.native_non_blocking()) {
+			socket.native_non_blocking(true, ec);
+		}
+		if (!ec) {
+			ec = _pipedResponse.sendTo(socket.native_handle());
+		}
+		if (ec == asio::error::would_block || ec == asio::error::try_again) {
+			socket.async_wait(asio::socket_base::wait_write,
+							  [self = shared_from_this(), this](asio::error_code const& waitError) {
+				writePipedResponse(waitError);
+			});
+			return;
+		}
+
+		onResponseSent(ec);
+	}
+
+	void onResponseSent(asio::error_code const& ec) {
+		if (_isTerminated) {
+			return;
+		}
+		if (ec) {  // Error, don't schedule more comms. drop session.
+			terminate(ec);
+			return;
+		}
+
+		expectWithin(_sendDeadline, NoDeadline);
+		_responses.front()->piped.reset();
+		_responses.front()->state = RequestSlot::State::Free;
+		_responses.pop_front();
+		if (!_responses.empty()) {
+			writeResponse();
+		}
+
+		limitIdleTime();
+		doRead();
 	}
 
 private:
 	Socket      _channel;
 	Deadline				_receiveDeadline;
 	Deadline				_sendDeadline;
+	std::array<Solace::byte, 4096>	_received;  //!< Bytes that arrived with others, and were not looked at yet
+	size_t					_receivedBegin{0};
+	size_t					_receivedEnd{0};
 	RequestSlot*			_receiving{nullptr};  //!< Request that is received now
 	bool					_isAwaitingRequest{false};  //!< Nothing of the next request has arrived
 	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
+	PipedMessage			_pipedResponse{};  //!< What is left of the first one, if its data is in a pipe
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	std::function<void()>	_whenWorkIsDone{};  //!< What the next request, if it has been received, waits for
 	std::function<void()>	_whenWritesAreDone{};  //!< The same, but it only waits for writes
