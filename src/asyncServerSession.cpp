@@ -22,6 +22,7 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>  // std::find_if
 #include <cstring>   // strlen
 #include <limits>
 #include <iostream>  // std::clog
@@ -183,17 +184,7 @@ authQid() noexcept {
 }
 
 
-/**
- * Storage for the owner and group names of a stat record. Users are the host's accounts, as Auth::Strategy
- * authenticates them, so names come from the host's user and group databases.
- */
-struct OwnerNames {
-	AccountRecord userRecord;
-	AccountRecord groupRecord;
-};
-
-
-/// Stat record of a node. Its owner and group names are views into 'names', which must outlive the record.
+/// Stat record of a node. Its owner and group names are views into 'names', valid until that is asked again.
 styxe::Stat
 nodeStats(kasofs::Vfs const& vfs, kasofs::Entry entry, kasofs::INode const& inode, OwnerNames& names) {
 	styxe::Stat stats;
@@ -211,8 +202,8 @@ nodeStats(kasofs::Vfs const& vfs, kasofs::Entry entry, kasofs::INode const& inod
 			? StringLiteral{"/"}
 			: entry.name;
 
-	stats.uid = userName(inode.owner.uid, names.userRecord);
-	stats.gid = groupName(inode.owner.gid, names.groupRecord);
+	stats.uid = names.user(inode.owner.uid);
+	stats.gid = names.group(inode.owner.gid);
 	stats.muid = stats.uid;  // Modifications are not tracked: report the owner
 
 	// Size the stats struct
@@ -1101,7 +1092,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return Error{maybeStats.getError()};
 		}
 
-		sessionHandler.addOpened(req.fid, maybeFile.moveResult());
+		sessionHandler.addOpened(req.fid, maybeFile.moveResult(), (*maybeStats).kind);
 		if (removesOnClunk) {
 			sessionHandler.removeOnClunk(req.fid);
 		}
@@ -1133,8 +1124,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto const name = maybeName ? *maybeName : StringView{};  // An open file whose link was removed has no name
-		OwnerNames names;
-		auto nodeMeta = nodeStats(vfs, kasofs::Entry{name, entry.nodeId}, node, names);
+		auto nodeMeta = nodeStats(vfs, kasofs::Entry{name, entry.nodeId}, node, session.ownerNames());
 		if (sessionHandler.dialect() == Dialect::Unix) {
 			auto const extended = unixStats(nodeMeta, node);
 			reply() << styxe::_9P2000U::Response::Stat{
@@ -1265,61 +1255,36 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return UnauthenticatedRequestVisiter::operator()(req);
 		}
 
-		auto maybeOk = requiresNode(req.fid, "read");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
-
-		auto [fidEntry, node, user] = *maybeOk;
-
-		if (kasofs::isDirectory(node)) {
-			if (node.nLinks == 0) {
-				return responseNAK(GenericError::NOENT, "read: directory was removed");
-			}
-
-			auto& vfs = sessionHandler.vfs();
-			auto dirWriter = styxe::DirListingWriter{reply(), req.count, req.offset};
-			OwnerNames names;  // Each record is encoded before the next one reuses the names
-
-			auto isAll = true;
-			auto maybeRead = vfs.readDirectory(user, fidEntry.nodeId, 0,
-											   [&](kasofs::Entry const& entry, kasofs::INode const& entryNode, uint64) {
-				auto const stats = nodeStats(vfs, entry, entryNode, names);
-				isAll = (sessionHandler.dialect() == Dialect::Unix)
-						? dirWriter.encode(unixStats(stats, entryNode))
-						: dirWriter.encode(stats);
-				return isAll;
-			});
-			if (!maybeRead) {
-				return responseNAK(maybeRead.getError());
-			}
-			if (!isAll && dirWriter.bytesEncoded() == 0) {
-				// No records at all would mean the end of the directory: tell the client that it is not
-				return responseNAK(GenericError::INVAL, "read: bad offset, or count too small for the next entry");
-			}
-
-			return responseOk();
+		auto const maybeOpened = sessionHandler.findOpened(req.fid);
+		if (!maybeOpened || (*maybeOpened)->isDirectory()) {
+			return readListing(req, maybeOpened ? &(*maybeOpened)->listing : nullptr);
 		}
 
 		// Case of 'regular' a file:
-		auto maybeOpenedFile = sessionHandler.findOpened(req.fid);
-		if (!maybeOpenedFile)
-			return responseNAK("not opened");
-
-		auto& file = *(*maybeOpenedFile);
+		auto& file = (*maybeOpened)->file;
 		auto dataWriter = reply() << styxe::Response::Partial::Read{};
-		auto const dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(req.count, maxDataSize()));
+		auto dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(req.count, maxDataSize()));
 
-		// Clients ask for more than small files have. The size may have changed since, but both ways return what is there
-		auto const available = node.dataSize - std::min<uint64>(node.dataSize, req.offset);
-		if (auto maybePiped = session.takePipe(std::min<uint64>(dest.size(), available))) {
-			auto maybeShared = shareContent(file, kasofs::Permissions::READ);
-			if (!maybeShared)
-				return responseNAK(maybeShared.getError());
-			if (*maybeShared) {
-				return startWork(FileWork::Reply::Read,
-								 [content = *maybeShared, offset = req.offset, dest, piped = maybePiped.get()]() {
-					return readPiped(*content, offset, dest, *piped);
-				}, maybePiped);
+		if (dest.size() >= AsyncSessionBase::MinPipedSize) {
+			// Clients ask for more than small files have. A file that has data past its size is asked for all of it.
+			auto const maybeSize = file.size();
+			if (!maybeSize)
+				return responseNAK(maybeSize.getError());
+			auto const available = *maybeSize - std::min<uint64>(*maybeSize, req.offset);
+			if (available > 0) {
+				dest = dest.slice(0, std::min<uint64>(dest.size(), available));
+			}
+
+			if (auto maybePiped = session.takePipe(std::min<uint64>(dest.size(), available))) {
+				auto maybeShared = shareContent(file, kasofs::Permissions::READ);
+				if (!maybeShared)
+					return responseNAK(maybeShared.getError());
+				if (*maybeShared) {
+					return startWork(FileWork::Reply::Read,
+									 [content = *maybeShared, offset = req.offset, dest, piped = maybePiped.get()]() {
+						return readPiped(*content, offset, dest, *piped);
+					}, maybePiped);
+				}
 			}
 		}
 
@@ -1353,27 +1318,82 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	}
 
 
+	/**
+	 * Read a directory: whole stat records of its entries, as many as fit into 'count'.
+	 * @param position How far the fid has read, or nullptr if it is not open. It saves going through the entries again
+	 * that were read before: a client either goes on there, or starts from the beginning.
+	 */
+	MaybeTransition
+	readListing(styxe::Request::Read const& req, SessionProtocolHandler::ListingPosition* position) {
+		auto maybeOk = requiresNode(req.fid, "read");
+		if (!maybeOk)
+			return responseNAK(maybeOk.getError());
+
+		auto [fidEntry, node, user] = *maybeOk;
+		if (!kasofs::isDirectory(node)) {
+			return responseNAK("not opened");
+		}
+		if (node.nLinks == 0) {
+			return responseNAK(GenericError::NOENT, "read: directory was removed");
+		}
+
+		auto const start = (position && position->bytes == req.offset)
+				? *position
+				: SessionProtocolHandler::ListingPosition{};
+		auto reached = start;
+		auto& vfs = sessionHandler.vfs();
+		auto dirWriter = styxe::DirListingWriter{reply(), req.count, req.offset - start.bytes};
+		auto& names = session.ownerNames();  // Each record is encoded before the next one reuses the names
+
+		auto isAll = true;
+		auto maybeRead = vfs.readDirectory(user, fidEntry.nodeId, start.entry,
+										   [&](kasofs::Entry const& entry, kasofs::INode const& entryNode,
+											   uint64 next) {
+			auto const stats = nodeStats(vfs, entry, entryNode, names);
+			isAll = (sessionHandler.dialect() == Dialect::Unix)
+					? dirWriter.encode(unixStats(stats, entryNode))
+					: dirWriter.encode(stats);
+			if (isAll) {
+				reached = {start.bytes + dirWriter.bytesTraversed(), next};
+			}
+			return isAll;
+		});
+		if (!maybeRead) {
+			return responseNAK(maybeRead.getError());
+		}
+		if (!isAll && dirWriter.bytesEncoded() == 0) {
+			// No records at all would mean the end of the directory: tell the client that it is not
+			return responseNAK(GenericError::INVAL, "read: bad offset, or count too small for the next entry");
+		}
+
+		if (position) {
+			*position = reached;
+		}
+		return responseOk();
+	}
+
+
 	MaybeTransition operator()(styxe::Request::Write const& req) {
 		if (sessionHandler.isAuthFid(req.fid)) {
 			return UnauthenticatedRequestVisiter::operator()(req);
 		}
 
-		auto maybeOk = requiresNode(req.fid, "write");
-		if (!maybeOk)
-			return responseNAK(maybeOk.getError());
+		auto const maybeOpened = sessionHandler.findOpened(req.fid);
+		if (!maybeOpened) {
+			auto const maybeOk = requiresNode(req.fid, "write");
+			if (!maybeOk)
+				return responseNAK(maybeOk.getError());
 
-		auto [fidEntry, node, user] = *maybeOk;
-
-		if (kasofs::isDirectory(node)) {  // Writing directories prohibited
+			return kasofs::isDirectory(std::get<kasofs::INode>(*maybeOk))
+					? responseNAK(GenericError::ISDIR, "write")
+					: responseNAK("not opened");
+		}
+		if ((*maybeOpened)->isDirectory()) {  // Writing directories prohibited
 			return responseNAK(GenericError::ISDIR, "write");
 		}
 
 		// Case of a file:
-		auto maybeOpenedFile = sessionHandler.findOpened(req.fid);
-		if (!maybeOpenedFile)
-			return responseNAK("not opened");
-
-		auto& file = *(*maybeOpenedFile);
+		auto& file = (*maybeOpened)->file;
 		auto maybeContent = shareContent(file, kasofs::Permissions::WRITE);
 		if (!maybeContent)
 			return responseNAK(maybeContent.getError());
@@ -1382,7 +1402,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 									 [content = *maybeContent, offset = req.offset, data = req.data]() {
 				return content->write(offset, data);
 			});
-			(*(*started).work).written = fidEntry.nodeId;
+			(*(*started).work).written = file.nodeId();
 			return started;
 		}
 
@@ -1480,7 +1500,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		sessionHandler.forget(req.fid);
 		sessionHandler.hashFid(req.fid, SessionProtocolHandler::FidEntry{
 								   nodeId, dirId, maybeLink ? (*maybeLink).linkId : kasofs::NoLink});
-		sessionHandler.addOpened(req.fid, maybeFile.moveResult());
+		sessionHandler.addOpened(req.fid, maybeFile.moveResult(), (*maybeStats).kind);
 		if ((openMode & styxe::OpenMode::RCLOSE) != 0) {  // The creator may remove what it created
 			sessionHandler.removeOnClunk(req.fid);
 		}
@@ -1696,46 +1716,67 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto parentId = from.parentId;
 		auto currentId = from.nodeId;
 		auto linkId = from.linkId;
+
+		if (path.size() > styxe::kMaxWalkElements) {
+			return makeError(GenericError::INVAL, "walk: too many path elements");
+		}
+		StringView names[styxe::kMaxWalkElements];
+		size_t count = 0;
 		for (auto name : path) {
-			if (walked.nqids >= styxe::kMaxWalkElements) {
-				return makeError(GenericError::INVAL, "walk: too many path elements");
+			names[count++] = name;
+		}
+
+		auto const addQid = [&walked](kasofs::INode::Id id, kasofs::INode const& node) {
+			walked.qids[walked.nqids++] = nodeToQid(id, node);
+		};
+		auto const isParent = [](StringView name) { return kasofs::Vfs::kParentDir.equals(name); };
+		auto const* const end = names + count;
+		for (auto const* next = names; next != end;) {
+			if (!isParent(*next)) {  // Walk down as far as possible at once: each walk looks at the node it starts from
+				auto const* const last = std::find_if(next, end, isParent);
+				auto step = vfs.walk(user, currentId, arrayView(next, static_cast<size_t>(last - next)),
+									 [&](kasofs::Entry const& entry, kasofs::INode const& node) {
+					if (!kasofs::Vfs::kThisDir.equals(entry.name)) {
+						parentId = currentId;
+						linkId = entry.linkId;
+					}
+					currentId = entry.nodeId;
+					addQid(currentId, node);
+				});
+				if (!step) {
+					return step.moveError();
+				}
+				next = last;
+				continue;
 			}
 
-			auto const isParent = kasofs::Vfs::kParentDir.equals(name);
-			if (isParent && currentId == treeId) {
+			++next;
+			if (currentId == treeId) {
 				auto const maybeNode = vfs.nodeById(currentId);
 				if (!maybeNode) {
 					return makeError(GenericError::NOENT, "walk");
 				}
-				walked.qids[walked.nqids++] = nodeToQid(currentId, *maybeNode);
+				addQid(currentId, *maybeNode);
 				parentId = currentId;
 				linkId = kasofs::NoLink;
 				continue;
 			}
 
-			StringView const segment[] = {name};
-			auto const previousId = currentId;
-			auto followedLink = kasofs::NoLink;
-			auto step = vfs.walk(user, currentId, segment,
-								 [&walked, &currentId, &followedLink] (kasofs::Entry entry, kasofs::INode const& node) {
-									currentId = entry.nodeId;
-									followedLink = entry.linkId;
-									walked.qids[walked.nqids++] = nodeToQid(entry.nodeId, node);
-								 });
+			StringView const parent[] = {kasofs::Vfs::kParentDir};
+			auto step = vfs.walk(user, currentId, parent, [&](kasofs::Entry const& entry, kasofs::INode const& node) {
+				currentId = entry.nodeId;
+				addQid(currentId, node);
+			});
 			if (!step) {
 				return step.moveError();
 			}
 
-			if (isParent) {  // Moved up: the parent of a directory is where it is linked from
-				parentId = (currentId == treeId)
-						? treeId
-						: vfs.parentOf(currentId).orElse(currentId);
-				auto const maybeLink = vfs.entryOf(parentId, currentId);  // The one link to the directory
-				linkId = maybeLink ? (*maybeLink).linkId : kasofs::NoLink;
-			} else if (!kasofs::Vfs::kThisDir.equals(name)) {
-				parentId = previousId;
-				linkId = followedLink;
-			}
+			// The parent of a directory is where it is linked from
+			parentId = (currentId == treeId)
+					? treeId
+					: vfs.parentOf(currentId).orElse(currentId);
+			auto const maybeLink = vfs.entryOf(parentId, currentId);  // The one link to the directory
+			linkId = maybeLink ? (*maybeLink).linkId : kasofs::NoLink;
 		}
 
 		return Ok(SessionProtocolHandler::FidEntry{currentId, parentId, linkId});
@@ -1963,7 +2004,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			// A file that was unlinked can not be opened anew, but it can be resized through the fid that has it open.
 			auto const maybeOpened = sessionHandler.findOpened(req.fid);
 			auto resized = (node.nLinks == 0 && maybeOpened)
-					? (*maybeOpened)->truncate(req.size)
+					? (*maybeOpened)->file.truncate(req.size)
 					: vfs.open(user, entry.nodeId, kasofs::Permissions::WRITE)
 							.then([&req](kasofs::File&& file) { return file.truncate(req.size); });
 			if (!resized) {
@@ -2084,7 +2125,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::BADF, "fsync: not opened");
 		}
 
-		auto& file = *(*maybeOpened);
+		auto& file = (*maybeOpened)->file;
 		auto maybeContent = shareContent(file, file.mode());
 		if (!maybeContent) {
 			return responseNAK(maybeContent.getError());
@@ -2387,7 +2428,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 		auto& entry = *maybeEntry;
 		if (auto const maybeOpened = sessionHandler.findOpened(fid)) {
-			auto maybeStats = (*maybeOpened)->stat();
+			auto maybeStats = (*maybeOpened)->file.stat();
 			if (!maybeStats) {
 				return maybeStats.moveError();
 			}

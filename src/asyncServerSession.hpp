@@ -22,6 +22,7 @@
 
 #include "authFile.hpp"
 #include "changeFeed.hpp"
+#include "hostAccounts.hpp"
 #include "ioThreads.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
@@ -187,6 +188,28 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		bool isRoot() const noexcept { return nodeId == parentId; }
 	};
 
+	/// Nodes of a mounted tree, such as files on a disk, are only known to the VFS while something holds them.
+	struct HeldEntry {
+		FidEntry			entry;
+		kasofs::Vfs::Hold	node{};
+		kasofs::Vfs::Hold	parent{};
+	};
+
+	/// How far a client has read the listing of a directory: the bytes it was sent, and the entry that comes next.
+	struct ListingPosition {
+		Solace::uint64	bytes{0};
+		Solace::uint64	entry{0};
+	};
+
+	/// The file that a fid was opened for. What kind it is never changes, so there is no need to ask the VFS again.
+	struct OpenedFile {
+		kasofs::File		file;
+		kasofs::NodeKind	kind;
+		ListingPosition		listing{};
+
+		bool isDirectory() const noexcept { return kind == kasofs::NodeKind::Directory; }
+	};
+
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
 						   styxe::Fid fid, kasofs::INode::Id id,
 						   LockTable& locks, std::shared_ptr<ChangeHub> const& changes,
@@ -211,9 +234,10 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	bool
 	hashFid(styxe::Fid fid, FidEntry entry) {
-		auto const isNew = _fidToEntry.try_emplace(fid, entry).second;
+		auto const [added, isNew] = _fidToEntry.try_emplace(fid, HeldEntry{entry});
 		if (isNew) {
-			_holds.insert_or_assign(fid, std::make_pair(vfs().hold(entry.nodeId), vfs().hold(entry.parentId)));
+			added->second.node = vfs().hold(entry.nodeId);
+			added->second.parent = vfs().hold(entry.parentId);
 		}
 		return isNew;
 	}
@@ -247,7 +271,6 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		_openedNodes.erase(fid);
 		_removeOnClunk.erase(fid);
 		_fidToEntry.erase(fid);
-		_holds.erase(fid);
 	}
 
 	/**
@@ -284,15 +307,15 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 			return Solace::none;
 		}
 
-		return {it->second};
+		return {it->second.entry};
 	}
 
 
-	auto addOpened(styxe::Fid fid, kasofs::File&& file) {
-		return _openedNodes.try_emplace(fid, Solace::mv(file)).first;
+	auto addOpened(styxe::Fid fid, kasofs::File&& file, kasofs::NodeKind kind) {
+		return _openedNodes.try_emplace(fid, OpenedFile{Solace::mv(file), kind}).first;
 	}
 
-	Solace::Optional<kasofs::File*>
+	Solace::Optional<OpenedFile*>
 	findOpened(styxe::Fid fid) noexcept {
 		auto it = _openedNodes.find(fid);
 		if (it == _openedNodes.end()) {
@@ -313,10 +336,8 @@ private:
 	LockTable::SessionId					_lockSession;
 
 	// Cache
-	std::unordered_map<styxe::Fid, FidEntry>		_fidToEntry;
-	/// Nodes of a mounted tree, such as files on a disk, are only known to the VFS while something holds them
-	std::unordered_map<styxe::Fid, std::pair<kasofs::Vfs::Hold, kasofs::Vfs::Hold>>	_holds;
-	std::unordered_map<styxe::Fid, kasofs::File>	_openedNodes;
+	std::unordered_map<styxe::Fid, HeldEntry>		_fidToEntry;
+	std::unordered_map<styxe::Fid, OpenedFile>	_openedNodes;
 	std::unordered_set<styxe::Fid>					_removeOnClunk;
 
 	std::unique_ptr<ChangeFeed>						_feed;
@@ -452,6 +473,10 @@ struct AsyncSessionBase :
 	bool
 	awaitNews(styxe::Tag tag, Solace::uint32 count) noexcept;
 
+	/// Names of the owners of files.
+	OwnerNames&
+	ownerNames() noexcept { return _ownerNames; }
+
 	/// The read of news that waits.
 	std::optional<NewsWait>&
 	newsWait() noexcept { return _newsWait; }
@@ -530,6 +555,7 @@ protected:
 	Server::BaseConfig		_config;
 
 	ClientRecord			_client{};
+	OwnerNames				_ownerNames{};
 
 	/// State of the session:
 	SessionHandler			_protocolHandler;
@@ -594,8 +620,8 @@ public:
 		}
 		_isTerminated = true;
 
-		expectWithin(_receiveDeadline, NoDeadline);
-		expectWithin(_sendDeadline, NoDeadline);
+		_receiveDeadline.timer.cancel();
+		_sendDeadline.timer.cancel();
 		abandonWork();
 		_workGuard.reset();
 		resetState();
@@ -657,23 +683,49 @@ protected:
 			: timer{iocontext}
 		{}
 
-		asio::steady_timer	timer;
-		Solace::uint64		id{0};
+		using TimePoint = std::chrono::steady_clock::time_point;
+
+		asio::steady_timer			timer;
+		std::optional<TimePoint>	at{};  //!< None if nothing is expected
+		std::optional<TimePoint>	wakesAt{};  //!< When the timer expires, if it is set
+		Solace::uint64				id{0};
 	};
 
 	/// End the session unless this is called again, for the same deadline, within the given time.
 	void expectWithin(Deadline& deadline, Timeout timeout) {
-		deadline.id += 1;  // A wait that has expired already, but whose handler has yet to run, does not count
 		if (timeout == NoDeadline) {
-			deadline.timer.cancel();
+			deadline.at.reset();
 			return;
 		}
 
-		deadline.timer.expires_after(timeout);
+		deadline.at = std::chrono::steady_clock::now() + timeout;
+		if (!deadline.wakesAt || *deadline.at < *deadline.wakesAt) {
+			wakeAtDeadline(deadline);
+		}
+	}
+
+	/**
+	 * Set the timer. Deadlines change with every message, and to set a timer takes a system call. So it stays as it is
+	 * when a deadline is moved away or no longer applies: when it expires, it is set again if there is something to
+	 * wait for.
+	 */
+	void wakeAtDeadline(Deadline& deadline) {
+		deadline.id += 1;  // A wait that has expired already, but whose handler has yet to run, does not count
+		deadline.wakesAt = deadline.at;
+		deadline.timer.expires_at(*deadline.at);
 		deadline.timer.async_wait([weakSelf = weak_from_this(), this, &deadline, id = deadline.id]
 								  (asio::error_code const& ec) {
 			auto const self = weakSelf.lock();
 			if (!self || ec || _isTerminated || id != deadline.id) {
+				return;
+			}
+
+			deadline.wakesAt.reset();
+			if (!deadline.at) {
+				return;
+			}
+			if (std::chrono::steady_clock::now() < *deadline.at) {
+				wakeAtDeadline(deadline);
 				return;
 			}
 
@@ -748,13 +800,7 @@ protected:
 	template <typename Handler>
 	void
 	receive(Solace::MutableMemoryView dest, Handler&& handler) {
-		auto const ready = std::min<size_t>(dest.size(), _receivedEnd - _receivedBegin);
-		if (ready > 0) {
-			std::memcpy(dest.dataAddress(), _received.data() + _receivedBegin, ready);
-			_receivedBegin += ready;
-		}
-
-		auto missing = dest.slice(ready, dest.size());
+		auto missing = takeReceived(dest);
 		if (missing.empty()) {
 			asio::post(server().iocontext(), [handler = Solace::fwd<Handler>(handler)]() mutable { handler({}); });
 		} else if (missing.size() >= _received.size()) {
@@ -773,6 +819,18 @@ protected:
 				handler(ec);
 			});
 		}
+	}
+
+	/// Copy what has arrived already to the front of a buffer. @return The rest of the buffer.
+	Solace::MutableMemoryView
+	takeReceived(Solace::MutableMemoryView dest) noexcept {
+		auto const ready = std::min<size_t>(dest.size(), _receivedEnd - _receivedBegin);
+		if (ready > 0) {
+			std::memcpy(dest.dataAddress(), _received.data() + _receivedBegin, ready);
+			_receivedBegin += ready;
+		}
+
+		return dest.slice(ready, dest.size());
 	}
 
 	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
@@ -843,32 +901,39 @@ protected:
 	void readPayload(styxe::MessageHeader header) {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
 		auto const payload = _receiving->requestBuffer.view().slice(0, header.payloadSize());
-		receive(payload,
-			[self = shared_from_this(), this, header, bytesRead = payload.size()] (asio::error_code const& ec) {
-				if (_isTerminated) {
-					return;
-				}
-				if (ec) {  // Error, don't schedule more comms. drop session.
-					terminate(ec);
-					return;
-				}
+		auto onPayload = [self = shared_from_this(), this, header, bytesRead = payload.size()]
+						 (asio::error_code const& ec) {
+			if (_isTerminated) {
+				return;
+			}
+			if (ec) {  // Error, don't schedule more comms. drop session.
+				terminate(ec);
+				return;
+			}
 
-				expectWithin(_receiveDeadline, NoDeadline);
-				auto& slot = *Solace::exchange(_receiving, nullptr);
-				if (header.type == static_cast<Solace::byte>(styxe::MessageType::TVersion) && _workCount > 0) {
-					// A new session begins: nothing of the old one may happen after that
-					abandonWork();
-					_whenWorkIsDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
-					return;
-				}
-				if (changesAttributes(header) && isWriting()) {
-					// It applies to the file as earlier writes leave it. Nothing after it may overtake it, so do not read on
-					_whenWritesAreDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
-					return;
-				}
+			expectWithin(_receiveDeadline, NoDeadline);
+			auto& slot = *Solace::exchange(_receiving, nullptr);
+			if (header.type == static_cast<Solace::byte>(styxe::MessageType::TVersion) && _workCount > 0) {
+				// A new session begins: nothing of the old one may happen after that
+				abandonWork();
+				_whenWorkIsDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
+				return;
+			}
+			if (changesAttributes(header) && isWriting()) {
+				// It applies to the file as earlier writes leave it. Nothing after it may overtake it, so do not read on
+				_whenWritesAreDone = [this, &slot, header, bytesRead]() { onRequest(slot, header, bytesRead); };
+				return;
+			}
 
-				onRequest(slot, header, bytesRead);
-		});
+			onRequest(slot, header, bytesRead);
+		};
+
+		auto const missing = takeReceived(payload);
+		if (missing.empty()) {  // A small request arrives whole
+			onPayload({});
+		} else {
+			receive(missing, Solace::mv(onPayload));
+		}
 	}
 
 	/// Whether a write would undo a part of the request, such as the time of modification, if it was done later.

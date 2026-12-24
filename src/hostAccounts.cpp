@@ -41,6 +41,18 @@ idAsName(uint32 id, AccountRecord& buffer) noexcept {
 }  // anonymous namespace
 
 
+StringView
+RememberedName::of(uint32 id, TimePoint now) noexcept {
+	if (id != _id || now >= _validUntil) {
+		_name = _lookUp(id, _record);
+		_id = id;
+		_validUntil = now + Lifetime;
+	}
+
+	return _name;
+}
+
+
 #ifdef _WIN32
 
 Optional<kasofs::User>

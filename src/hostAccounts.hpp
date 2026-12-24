@@ -23,6 +23,8 @@
 #include <solace/stringView.hpp>
 #include <solace/types.hpp>
 
+#include <chrono>
+
 
 namespace apsio {
 namespace impl {
@@ -44,6 +46,51 @@ userName(Solace::uint32 uid, AccountRecord& record) noexcept;
 /// Name of the host group with the given gid, or the gid as a decimal number. It is a view into the record.
 Solace::StringView
 groupName(Solace::uint32 gid, AccountRecord& record) noexcept;
+
+
+/**
+ * The name that was looked up last. A lookup reads the database of the host, and files that are listed together mostly
+ * have the same owner. An account can get another name, so it is looked up again after a while.
+ */
+struct RememberedName {
+	using LookUp = Solace::StringView (*)(Solace::uint32, AccountRecord&) noexcept;
+	using TimePoint = std::chrono::steady_clock::time_point;
+
+	static constexpr std::chrono::seconds Lifetime{10};
+
+	explicit RememberedName(LookUp lookUp) noexcept
+		: _lookUp{lookUp}
+	{}
+
+	// The name can be a view into the record
+	RememberedName(RememberedName const&) = delete;
+	RememberedName& operator= (RememberedName const&) = delete;
+
+	/// Name for the id. It stays valid until this is called again.
+	Solace::StringView
+	of(Solace::uint32 id, TimePoint now) noexcept;
+
+private:
+	LookUp				_lookUp;
+	AccountRecord		_record;
+	Solace::StringView	_name{};
+	Solace::uint32		_id{0};
+	TimePoint			_validUntil{TimePoint::min()};
+};
+
+
+/// Names of the owners and groups of files.
+struct OwnerNames {
+	Solace::StringView
+	user(Solace::uint32 uid) noexcept { return _user.of(uid, std::chrono::steady_clock::now()); }
+
+	Solace::StringView
+	group(Solace::uint32 gid) noexcept { return _group.of(gid, std::chrono::steady_clock::now()); }
+
+private:
+	RememberedName	_user{userName};
+	RememberedName	_group{groupName};
+};
 
 }  // namespace impl
 }  // namespace apsio

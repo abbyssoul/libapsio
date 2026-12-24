@@ -2260,6 +2260,34 @@ TEST_F(TestSession, idleSessionsCanBeLimited) {
 	EXPECT_TRUE(client.isClosed());
 }
 
+TEST_F(TestSession, eachRequestMovesTheIdleLimit) {
+	constexpr auto IdleLimit = std::chrono::milliseconds{300};
+	_config.idleTimeout = IdleLimit;
+	listen();
+	auto client = connect();
+	auto const begin = std::chrono::steady_clock::now();
+	while (std::chrono::steady_clock::now() - begin < 3 * IdleLimit) {
+		_iocontext.run_for(IdleLimit / 6);
+		ASSERT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid})));
+	}
+
+	auto const lastRequest = std::chrono::steady_clock::now();
+	EXPECT_TRUE(client.isClosed());
+	EXPECT_LE(IdleLimit * 9 / 10, std::chrono::steady_clock::now() - lastRequest);
+}
+
+TEST_F(TestSession, timersDoNotOutliveTheServer) {
+	listen();
+	auto client = connect();
+	EXPECT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid})));
+
+	_server.terminate();
+	auto const begin = std::chrono::steady_clock::now();
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::seconds{10});  // Returns when nothing is left to wait for
+	EXPECT_GT(std::chrono::seconds{5}, std::chrono::steady_clock::now() - begin);
+}
+
 #ifndef _WIN32  // There is no limit to reach there
 
 TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
@@ -3597,6 +3625,21 @@ TEST_F(TestLargeReads, smallFilesNeedNoPipe) {
 	EXPECT_TRUE(pattern(1024 * 1024, 8).substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
 }
 
+TEST_F(TestLargeReads, filesCanHaveMoreThanTheirSize) {
+	auto maybeDriver = kasofs::HostFS::make("/proc/self");
+	ASSERT_TRUE(maybeDriver.isOk());
+	auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
+	ASSERT_TRUE(maybeId.isOk());
+	ASSERT_TRUE(_vfs.mount(_vfs.rootId(), "process", *maybeId).isOk());
+
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion, LargeMessageSize};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("me", "/process", LargeMessageSize)));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "status")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+	EXPECT_EQ(0U, attributesOf(client, 2).size);
+	EXPECT_EQ(0U, dataOf(client.call(styxe::Request::Read{2, 0, MaxCount})).find("Name:"));
+}
+
 TEST_F(TestLargeReads, requestsArriveTogether) {
 	auto const content = pattern(1024 * 1024, 9);
 	put("big", content);
@@ -3843,6 +3886,73 @@ TEST_F(TestDiskSession, linuxListingGoesOnWhileFilesAreRemoved) {
 		}
 	}
 	EXPECT_EQ(Count, removed);
+}
+
+TEST_F(TestDiskSession, baseListingGoesOnWhileFilesAreRemoved) {
+	constexpr size_t Count = 200;
+	for (size_t i = 0; i < Count; ++i) {
+		put(("file" + std::to_string(i)).c_str(), "");
+	}
+
+	auto client = connectToDisk(styxe::kProtocolVersion);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
+	auto const listFrom = [&client](uint64 offset) {
+		return TestLargeReads::dataOf(client.call(styxe::Request::Read{2, offset, 1000}));
+	};
+
+	auto const first = listFrom(0);
+	auto const second = listFrom(first.size());
+	EXPECT_NE(first, second);
+	EXPECT_EQ(first, listFrom(0));  // From the beginning again
+	EXPECT_EQ(second, listFrom(first.size()));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Read{2, first.size() + 1, 1000})));  // Not where an entry starts
+
+	std::set<std::string> names;
+	uint64 offset = 0;
+	for (auto part = listFrom(0); !part.empty(); part = listFrom(offset)) {
+		offset += part.size();
+		for (size_t at = 0; at < part.size();) {
+			constexpr size_t NameAt = 41;
+			auto const sizeAt = [&part](size_t position) {
+				auto const low = static_cast<byte>(part[position]);
+				auto const high = static_cast<byte>(part[position + 1]);
+				return static_cast<size_t>(low | (high << 8));
+			};
+			auto const name = part.substr(at + NameAt + 2, sizeAt(at + NameAt));
+			EXPECT_TRUE(names.insert(name).second);
+			EXPECT_TRUE(fs::remove(_disk / name));
+			at += 2 + sizeAt(at);
+		}
+	}
+	EXPECT_EQ(Count, names.size());
+}
+
+TEST_F(TestDiskSession, walkGoesDownAndUpAtOnce) {
+	fs::create_directories(_disk / "a" / "b");
+	put("a/b/file", "text");
+	auto client = connectToDisk(styxe::kProtocolVersion);
+
+	auto const walked = client.walkPath(RootFid, 2, {"a", ".", "b", "..", "b", "file"});
+	ASSERT_TRUE(is<styxe::Response::Walk>(walked));
+	auto const response = std::get<styxe::Response::Walk>(walked);
+	ASSERT_EQ(6U, response.nqids);
+	EXPECT_EQ(response.qids[0].path, response.qids[1].path);
+	EXPECT_EQ(response.qids[0].path, response.qids[3].path);
+	EXPECT_EQ(response.qids[2].path, response.qids[4].path);
+	EXPECT_NE(response.qids[0].path, response.qids[2].path);
+	EXPECT_EQ("file", asString(client.stat(2).name));
+
+	// A fid that ends with "." still knows where its directory is
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walkPath(RootFid, 3, {"a", "b", "."})));
+	auto stat = dontTouch();
+	stat.name = "renamed";
+	EXPECT_TRUE(is<styxe::Response::WStat>(client.call(wstat(3, stat))));
+	EXPECT_TRUE(fs::exists(_disk / "a" / "renamed" / "file"));
+
+	auto const partial = client.walkPath(RootFid, 4, {"a", "renamed", "missing", "file"});
+	ASSERT_TRUE(is<styxe::Response::Walk>(partial));
+	EXPECT_EQ(2U, std::get<styxe::Response::Walk>(partial).nqids);
 }
 
 TEST_F(TestDiskSession, linuxListingFillsLargeReplies) {
