@@ -1,8 +1,8 @@
 # Proposal: tell clients what has changed
 
-**Status:** accepted, December 2026. Steps 1 to 4 of the [plan](#plan) are done, and step 5 in the virtual machine:
+**Status:** accepted and done, December 2026: all steps of the [plan](#plan), also between two real computers.
 libapsio tells clients that ask for it, see [News about changes](../change-news.md) for the protocol as it was built,
-and the FUSE client of apsiod asks. See the [results](#results). Two real computers were not tried yet.
+and the FUSE client of apsiod asks. See the [results](#results).
 
 It is the first of the next experiments in [a client that does not
 wait](fewer-round-trips.md#next-experiments-the-most-promising-first).
@@ -92,6 +92,9 @@ on the computer. The figures of NFS with 10 ms are those from above.
 
 - **Work that is repeated became 14 to 290 times as fast with 10 ms**, except reading. `git status` is 8 times as fast
   as with NFS, and `make` 60 times. NFS stays equal at names that do not exist with 0.7 ms.
+- **Between two real computers** with 1 Gb/s, `git status` and `make` took 6 to 9% of the time without news, and 4 to 6%
+  of the time of NFS, in both directions. See the [comparison with
+  NFS](https://github.com/abbyssoul/apsiod/blob/main/docs/nfs-comparison.md#between-two-servers-again).
 - **Reading small files gained only 10 to 20%**, as each `open` asks the server, which is [decided](#decisions). One
   round trip for each file is the least that is possible with that.
 - **Work done for the first time sends the same messages as before.** The processor time grows, as the server has to
@@ -252,11 +255,12 @@ Each step can end the plan.
    file takes with a round trip of 0.7 ms. This is calculated: only the client of step 4 can show it.
 4. **The client** (done): forgetting first, then remembering listings and missing names, then 60 seconds. *Go on if* the
    test with two mounts finds nothing in an hour. It found nothing.
-5. **Measure** in the virtual machine (done) and between two real computers (open), the first run of all work too. *Keep
+5. **Measure** in the virtual machine and between two real computers (done), the first run of all work too. *Keep
    it if* repeated work takes at most a third of today's time with 10 ms, and nothing else is more than 5% slower. The
    first is met, except for reading small files. The second is met with a network of 0.7 ms or more, by calculation from
    exact figures without a network: the virtual machine's own figures vary by more than that. It is not met without a
-   network.
+   network. Between the real computers, creating files was 6% slower in one direction, for a reason that is not known,
+   and not slower in the other.
 
 ## Decisions
 
