@@ -1011,7 +1011,8 @@ INSTANTIATE_TEST_SUITE_P(HandsOver, TestForwardingTo, ::testing::Values(true));
 TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
 	_tls.usesKernel = false;  // The server of the user does not answer an offer to take the connection
 	_config.requestTimeout = std::chrono::milliseconds{300};
-	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}};
+	// Windows does not bind a Unix socket that has the option to reuse its address, which is the default here
+	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}, false};
 	listen();
 	auto const mine = issueFor(_me);
 	auto client = connect(&mine);
