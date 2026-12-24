@@ -81,6 +81,7 @@ struct TlsConfig {
 };
 
 namespace impl {
+struct ChangeHub;
 struct IoThreads;
 struct LockTable;
 struct PipePool;
@@ -363,6 +364,9 @@ public:
 	/// Pipes that carry the content of files to clients without copying it.
 	impl::PipePool& pipes() noexcept { return *_pipes; }
 
+	/// What sessions need to tell their clients of changes that others make.
+	std::shared_ptr<impl::ChangeHub> const& changes() const noexcept { return _changes; }
+
 	/**
 	 * Begin listening for incomming connections using given configuration
 	 * @param endpoint Endpoint to listen on for connections: "tcp:<numeric address>:<port>",
@@ -385,6 +389,7 @@ private:
 	kasofs::Vfs&				_vfs;
 	/// Shared pointer, as it can own a type that is private to the library.
 	std::shared_ptr<impl::LockTable>	_locks;
+	std::shared_ptr<impl::ChangeHub>	_changes;
 	std::shared_ptr<impl::PipePool>		_pipes;  //!< Before the threads, whose work can use it
 	std::shared_ptr<impl::IoThreads>	_ioThreads;
 };

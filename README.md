@@ -33,6 +33,8 @@ a complete program, and [docs/design.md](docs/design.md) for how the server work
     has the new name, as rename(2) does. Moving to another directory works on a disk. In memory it is `EXDEV`, which
     Linux handles by copying, and so are symbolic links not supported there. `fsync` needs an open file, and succeeds
     only if the file's driver implements `sync`: others answer `EOPNOTSUPP`. So do device nodes and extended attributes.
+  - **Promises:** a client of 9P2000.L can ask whether [requests are ordered](docs/ordered-requests.md), and to be [told
+    what others change](docs/change-news.md). Both are experimental.
   - **Locks of 9P2000.L** are byte ranges, shared or exclusive, held by a process of a client. They conflict
     across the sessions of one server, and are released with their fid or connection. They are advisory: reads and
     writes do not check them. A request that would wait is answered "blocked", and the client is to retry.

@@ -4,6 +4,7 @@ set(SOURCE_FILES
     authFile.cpp
     asyncConnectionListener.cpp
     asyncServerSession.cpp
+    changeFeed.cpp
     handOver.cpp
     hostAccounts.cpp
     lockTable.cpp

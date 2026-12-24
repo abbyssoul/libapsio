@@ -21,6 +21,7 @@
 #include "apsio/server.hpp"
 
 #include "authFile.hpp"
+#include "changeFeed.hpp"
 #include "ioThreads.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
@@ -105,15 +106,20 @@ struct UnauthenticatedSessionHandler : public UnversionedSessionHandler {
 	UnauthenticatedSessionHandler(styxe::RequestParser&& parser,
 								  std::shared_ptr<Auth::Policy> auth,
 								  UnversionedSessionHandler&& baseHandler,
-								  Dialect sessionDialect = Dialect::Base) noexcept
+								  Dialect sessionDialect = Dialect::Base,
+								  bool tellsOfChanges = false) noexcept
 		: UnversionedSessionHandler{Solace::mv(baseHandler)}
 		, _parser{Solace::mv(parser)}
 		, _authPolicy{Solace::mv(auth)}
 		, _dialect{sessionDialect}
+		, _tellsChanges{tellsOfChanges}
 	{}
 
 	/// The dialect of 9P the session speaks.
 	Dialect dialect() const noexcept { return _dialect; }
+
+	/// Whether the client was promised to be told of changes.
+	bool tellsChanges() const noexcept { return _tellsChanges; }
 
 	styxe::RequestParser&			parser() noexcept			{ return _parser; }
 	styxe::RequestParser const&		parser() const noexcept		{ return _parser; }
@@ -144,6 +150,7 @@ protected:
 	styxe::RequestParser						_parser;
 	std::shared_ptr<Auth::Policy>				_authPolicy;
 	Dialect										_dialect;
+	bool										_tellsChanges;
 
 	/// Active auth 'files'
 	std::unordered_map<styxe::Fid, AuthFile>   _fidToAuth;
@@ -182,7 +189,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
 						   styxe::Fid fid, kasofs::INode::Id id,
-						   LockTable& locks,
+						   LockTable& locks, std::shared_ptr<ChangeHub> const& changes,
 						   UnauthenticatedSessionHandler&& handler)
 		: UnauthenticatedSessionHandler{Solace::mv(handler)}
 		, _vfs{vfs}
@@ -191,6 +198,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		, _treeHold{vfs.hold(id)}
 		, _locks{locks}
 		, _lockSession{locks.newSession()}
+		, _feed{tellsChanges() ? std::make_unique<ChangeFeed>(changes, vfs, user) : nullptr}
 	{
 		hashFid(fid, FidEntry{id, id, kasofs::NoLink});
 	}
@@ -211,7 +219,18 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	}
 
 	/// Whether a fid names a file or an authentication exchange, so that it can not be given another meaning.
-	bool isInUse(styxe::Fid fid) const noexcept { return entryByFid(fid).isSome() || isAuthFid(fid); }
+	bool isInUse(styxe::Fid fid) const noexcept {
+		return entryByFid(fid).isSome() || isAuthFid(fid) || isChangesFid(fid);
+	}
+
+	/// News for the client, or nullptr if it did not ask for any.
+	ChangeFeed* changeFeed() const noexcept { return _feed.get(); }
+
+	/// The fid that news is read from.
+	bool isChangesFid(styxe::Fid fid) const noexcept { return _changesFid && *_changesFid == fid; }
+	bool hasChangesFid() const noexcept { return _changesFid.has_value(); }
+	void setChangesFid(styxe::Fid fid) noexcept { _changesFid = fid; }
+	void dropChangesFid() noexcept { _changesFid.reset(); }
 
 	size_t fidCount() const noexcept { return _fidToEntry.size(); }
 
@@ -221,6 +240,9 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	/// Make a fid mean nothing: its file is closed and the locks taken through it are released.
 	void
 	forget(styxe::Fid fid) {
+		if (_feed) {
+			_feed->unwatch(fid);
+		}
 		locks().releaseFid(_lockSession, fid);
 		_openedNodes.erase(fid);
 		_removeOnClunk.erase(fid);
@@ -296,6 +318,9 @@ private:
 	std::unordered_map<styxe::Fid, std::pair<kasofs::Vfs::Hold, kasofs::Vfs::Hold>>	_holds;
 	std::unordered_map<styxe::Fid, kasofs::File>	_openedNodes;
 	std::unordered_set<styxe::Fid>					_removeOnClunk;
+
+	std::unique_ptr<ChangeFeed>						_feed;
+	std::optional<styxe::Fid>						_changesFid;
 };
 
 // SessionProtocolHandler type requirements
@@ -328,6 +353,7 @@ struct FileWork {
 	Reply						reply{Reply::Read};
 	std::function<Outcome()>	run;  //!< Runs on another thread: refers to nothing but the content and the buffers
 	std::shared_ptr<PipedData>	piped{};  //!< For a read: a pipe for the first part of the data. The rest is in the buffer
+	std::optional<kasofs::INode::Id>	written{};  //!< For a write: the file, whose watchers are to be told
 };
 
 
@@ -336,6 +362,15 @@ struct RequestOutcome {
 	Solace::MemoryView			response{};  //!< Response to send: a view into the writer's buffer
 	std::optional<styxe::Tag>	sendAfter{};  //!< Request, still worked on, that has to be answered before this one
 	std::optional<FileWork>		work{};  //!< Work to be done before there is a response
+	bool						isHeld{false};  //!< It is answered later on, from another buffer, @see NewsWait
+};
+
+
+/// A read of news about changes that waits for some.
+struct NewsWait {
+	styxe::Tag		tag;
+	Solace::uint32	count;
+	bool			isOver{false};  //!< Answer it without news
 };
 
 
@@ -367,6 +402,7 @@ struct RequestSlot {
 	std::optional<FileWork>	heldWork{};  //!< Work that has to wait for the writes in heldBy
 	std::vector<RequestSlot const*>	heldBy{};
 	std::shared_ptr<PipedData>	piped{};  //!< Data to be sent after the first bytes of the response, or a null pointer
+	std::optional<kasofs::INode::Id>	written{};  //!< What it writes to
 };
 
 
@@ -387,6 +423,7 @@ struct AsyncSessionBase :
 		: Session{server, Solace::mv(authPolicy), observer}
 		, _config{config}
 		, _protocolHandler{UnversionedSessionHandler{config.maxMessageSize}}
+		, _changes{server.changes()}
 	{
 		_slots.emplace_back(std::make_unique<RequestSlot>(Solace::mv(inBuffer), Solace::mv(outBuffer)));
 	}
@@ -403,6 +440,21 @@ struct AsyncSessionBase :
 	/// Whether a request is worked on that was not answered yet.
 	bool
 	isPending(styxe::Tag tag) const noexcept;
+
+	/// Largest answer to a read of news.
+	static constexpr styxe::size_type MaxNewsSize = 8192;
+
+	/// Allocate what is needed to send news.
+	Result<void>
+	prepareNews();
+
+	/// Have a read of news answered when there is some. False if there is one already.
+	bool
+	awaitNews(styxe::Tag tag, Solace::uint32 count) noexcept;
+
+	/// The read of news that waits.
+	std::optional<NewsWait>&
+	newsWait() noexcept { return _newsWait; }
 
 	/// Reads of fewer bytes are copied. That is quicker than to use a pipe, which also takes another thread.
 	static constexpr size_t MinPipedSize = 128 * 1024;
@@ -430,6 +482,24 @@ protected:
 	/// Write the response of a request whose work is done. It is an error if there can not be one.
 	Result<Solace::MemoryView>
 	finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome);
+
+	/// Write the answer to the read of news that waits. False if there is nothing to send, or not yet.
+	Result<bool>
+	writeNews();
+
+	/// There is news. This is called in the middle of operations of the VFS.
+	virtual void
+	onNews() = 0;
+
+	/// Tell other clients that a write was made. After the session has ended, the VFS is not used.
+	void
+	tellOfWrite(kasofs::INode::Id id, bool hasEnded);
+
+	ChangeFeed*
+	changeFeed() const noexcept {
+		auto const* const attached = std::get_if<SessionProtocolHandler>(&_protocolHandler);
+		return attached ? attached->changeFeed() : nullptr;
+	}
 
 	/// A slot for the next request, or nullptr if one of those in use has to become free first.
 	Result<RequestSlot*>
@@ -466,6 +536,11 @@ protected:
 
 	/// Requests that are worked on, and free slots. Work refers to a slot, so it does not move.
 	std::vector<std::unique_ptr<RequestSlot>>	_slots;
+
+	/// A read of news takes no slot, as it can wait for a long time. There is one at a time, and one answer.
+	std::optional<NewsWait>		_newsWait{};
+	RequestSlot					_newsSlot{Solace::MemoryResource{}, Solace::MemoryResource{}};
+	std::weak_ptr<ChangeHub>	_changes;  //!< Gone with the server
 
 	/// Storage buffer to read inbound fixed-size message header
 	Solace::byte			_headerStorage[styxe::headerSize()];
@@ -823,16 +898,51 @@ protected:
 
 		auto& outcome = *maybeOutcome;
 		slot.response = outcome.response;
-		if (outcome.work) {
+		if (outcome.isHeld) {
+			slot.state = RequestSlot::State::Free;
+			sendNews();
+			doRead();
+		} else if (outcome.work) {
 			startWorkInOrder(slot, Solace::mv(*outcome.work));
 			doRead();
 		} else if (outcome.sendAfter) {
 			slot.waitsFor = *outcome.sendAfter;
 			slot.state = RequestSlot::State::Waiting;
+			sendNews();  // It may be what this waits for
 			doRead();
 		} else {
 			sendResponse(slot);  // The next request is read when it is sent
+			sendNews();  // A new attach ends a read of news
 		}
+	}
+
+	/// Answer the read of news, if there is one and something to tell.
+	void sendNews() {
+		if (_isTerminated) {
+			return;
+		}
+
+		auto const maybeWritten = writeNews();
+		if (!maybeWritten) {
+			terminate(maybeWritten.getError());
+		} else if (*maybeWritten) {
+			sendResponse(_newsSlot);
+		}
+	}
+
+	void onNews() override {
+		if (_isTerminated || _isNewsPosted || !_newsWait) {
+			return;
+		}
+
+		// Not at once: the VFS is in the middle of something, and more changes may follow
+		asio::post(server().iocontext(), [weakSelf = weak_from_this(), this]() {
+			if (auto const self = weakSelf.lock()) {
+				_isNewsPosted = false;
+				sendNews();
+			}
+		});
+		_isNewsPosted = true;
 	}
 
 	/// Start work, or hold it back: fsync covers the writes that arrived before it, so clients need not wait for those.
@@ -878,6 +988,7 @@ protected:
 		slot.state = RequestSlot::State::Working;
 		slot.isAbandoned = false;
 		slot.piped = work.piped;
+		slot.written = work.written;
 		_workCount += 1;
 		if (!_workGuard) {
 			_workGuard.emplace(server().iocontext().get_executor());
@@ -923,6 +1034,10 @@ protected:
 	}
 
 	void onWorkDone(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome) {
+		if (slot.written) {  // Before it is confirmed. Even if it has failed, a part can have been written
+			tellOfWrite(*slot.written, _isTerminated);
+			slot.written.reset();
+		}
 		if (_isTerminated) {
 			return;
 		}
@@ -1032,6 +1147,7 @@ protected:
 		}
 
 		limitIdleTime();
+		sendNews();
 		doRead();
 	}
 
@@ -1053,6 +1169,7 @@ private:
 	std::optional<asio::executor_work_guard<asio::io_context::executor_type>>	_workGuard;
 	std::optional<std::chrono::steady_clock::time_point>	_attachBy;  //!< Set as long as the client is not attached
 	std::shared_ptr<void>	_connectionToken;  //!< Counts the session as a connection of its listener
+	bool					_isNewsPosted{false};
 	bool					_isTerminated{false};
 };
 

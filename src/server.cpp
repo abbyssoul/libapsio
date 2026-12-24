@@ -44,6 +44,7 @@ Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& mem
 	, _memManager{memManager}
 	, _vfs{vfs}
 	, _locks{std::make_shared<impl::LockTable>()}
+	, _changes{std::make_shared<impl::ChangeHub>(iocontext, vfs)}
 	, _pipes{std::make_shared<impl::PipePool>()}
 	, _ioThreads{std::make_shared<impl::IoThreads>(ioThreads)}
 {}

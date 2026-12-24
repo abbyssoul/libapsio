@@ -293,10 +293,20 @@ struct NegotiatedVersion {
 	StringView	version;
 	Dialect		dialect{Dialect::Base};
 	StringView	announced{version};  //!< What the client is told: the version, and promises that it has asked for
+	bool		tellsChanges{false};
 };
 
-/// Version of a client that wants to know whether requests are ordered as docs/ordered-requests.md says.
+/// Versions with the promises that a client can ask for: that requests are ordered, @see docs/ordered-requests.md, and
+/// that it is told of changes, @see docs/change-news.md.
 constexpr StringLiteral OrderedVersion{"9P2000.L+ordered"};
+constexpr StringLiteral ChangesVersion{"9P2000.L+changes"};
+constexpr StringLiteral OrderedChangesVersion{"9P2000.L+ordered+changes"};
+
+/// Name to walk to for news about changes. No file can have it.
+constexpr StringLiteral ChangesName{"/changes"};
+
+/// Bit of the masks of getattr: the client asks to be told of changes of the file, and the server agrees.
+constexpr uint64 WatchAttribute = uint64{1} << 63;
 
 /// Tell whether a client asks for a promise: "9P2000.L+a+b" asks for 'a' and 'b'.
 bool
@@ -323,8 +333,12 @@ selectProtocol(StringView requestedVersion) noexcept {
 	}
 	if (requestedVersion.startsWith("9P2000.L+")) {  // Promises that are not known are left out of the answer
 		auto const version = StringView{styxe::_9P2000L::kProtocolVersion};
-		return NegotiatedVersion{version, Dialect::Linux,
-								 asksForPromise(requestedVersion, "ordered") ? StringView{OrderedVersion} : version};
+		auto const isOrdered = asksForPromise(requestedVersion, "ordered");
+		auto const tellsChanges = asksForPromise(requestedVersion, "changes");
+		auto const announced = (isOrdered && tellsChanges) ? StringView{OrderedChangesVersion}
+							 : isOrdered ? StringView{OrderedVersion}
+							 : tellsChanges ? StringView{ChangesVersion} : version;
+		return NegotiatedVersion{version, Dialect::Linux, announced, tellsChanges};
 	}
 	if (requestedVersion.startsWith(styxe::kProtocolVersion)) {
 		return NegotiatedVersion{styxe::kProtocolVersion, Dialect::Base};
@@ -352,6 +366,7 @@ struct SessionStateTransition {
 	std::optional<SessionHandler>	newHandler;  //!< The state to enter, or nothing to stay in the current one
 	std::optional<styxe::Tag>		sendAfter{};  //!< The request that has to be answered first
 	std::optional<FileWork>			work{};  //!< To be done instead of sending a response
+	bool							isHeld{false};  //!< It is answered later on, @see NewsWait
 };
 
 
@@ -511,7 +526,7 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 			return refuseVersion(messageSize);
 		}
 
-		auto const [version, sessionDialect, announced] = *negotiated;
+		auto const [version, sessionDialect, announced, tellsChanges] = *negotiated;
 		auto versionedParser = styxe::createRequestParser(version, messageSize - styxe::headerSize());
 		if (!versionedParser) {
 			return refuseVersion(messageSize);
@@ -521,7 +536,7 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 		reply() << styxe::Response::Version{messageSize, announced};
 		return transitTo<UnauthenticatedSessionHandler>(versionedParser.moveResult(), authPolicy,
 														UnversionedSessionHandler{unversionedHandler.maxMessageSize},
-														sessionDialect);
+														sessionDialect, tellsChanges);
 	}
 
 	/// The version or message size proposed is not supported: reply with 'unknown' and wait for another proposal.
@@ -535,6 +550,9 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 		return transitTo<UnversionedSessionHandler>(unversionedHandler.maxMessageSize);
 	}
 
+
+	/// Tag of the request.
+	styxe::Tag tag() const noexcept { return _tag; }
 
 	/// Writer of the response.
 	styxe::ResponseWriter& reply() noexcept { return *_responseWriter; }
@@ -887,7 +905,8 @@ protected:
 
 		reply() << styxe::Response::Attach{nodeToQid(treeId, *maybeTreeNode)};
 
-		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _server.locks(), mv(_unauthenticatedHandler));
+		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _server.locks(), _server.changes(),
+												 mv(_unauthenticatedHandler));
 	}
 
 protected:
@@ -937,6 +956,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (!maybeEntry) {
 			return responseNAK("Not attached fid");
 		}
+		if (sessionHandler.changeFeed() && req.path.size() == 1 && ChangesName.equals(*req.path.begin())) {
+			return walkToChanges(req.newfid);
+		}
 
 		if (sessionHandler.findOpened(req.fid)) {
 			return responseNAK(GenericError::BADF, "walk: fid is open");
@@ -983,6 +1005,51 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		return responseOk();
 	}
 
+
+	/// Make a fid stand for the news about changes. There is one for each session.
+	MaybeTransition
+	walkToChanges(styxe::Fid newfid) {
+		if (newfid == styxe::kNoFID || sessionHandler.isInUse(newfid)) {
+			return responseNAK("Fid already in use");
+		}
+		if (sessionHandler.hasChangesFid()) {
+			return responseNAK(GenericError::BUSY, "walk: changes");
+		}
+		if (auto prepared = session.prepareNews(); !prepared) {
+			return responseNAK(prepared.getError());
+		}
+
+		sessionHandler.setChangesFid(newfid);
+		styxe::Response::Walk response{1, {}};
+		response.qids[0] = styxe::Qid{uint64{1} << 62, 0, static_cast<byte>(styxe::QidType::FILE)};  // As no node has
+		reply() << response;
+		return responseOk();
+	}
+
+	/// Read news. This is answered when there is some.
+	MaybeTransition
+	readChanges(styxe::Request::Read const& req) {
+		if (req.count < ChangeFeed::MinRecordSize) {
+			return responseNAK(GenericError::INVAL, "read: count too small for a change");
+		}
+		if (!session.awaitNews(tag(), req.count)) {
+			return responseNAK(GenericError::BUSY, "read: changes");
+		}
+
+		auto held = SessionStateTransition{};
+		held.isHeld = true;
+		return held;
+	}
+
+	/// Send the response that was written after the read of news.
+	MaybeTransition
+	responseAfterNews() {
+		auto maybeTransition = responseOk();
+		if (auto const& wait = session.newsWait(); maybeTransition && wait) {
+			(*maybeTransition).sendAfter = (*wait).tag;
+		}
+		return maybeTransition;
+	}
 
 	/**
 	 * Open the file 'fid' names. With OTRUNC, the file is truncated first, which needs write permission.
@@ -1087,6 +1154,11 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	 */
 	MaybeTransition operator()(styxe::Request::Flush const& req) {
 		reply() << styxe::Response::Flush{};
+		if (auto& wait = session.newsWait(); wait && (*wait).tag == req.oldtag) {
+			(*wait).isOver = true;
+			return responseAfterNews();
+		}
+
 		auto maybeTransition = responseOk();
 		if (maybeTransition && session.isPending(req.oldtag)) {
 			(*maybeTransition).sendAfter = req.oldtag;
@@ -1163,6 +1235,16 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	MaybeTransition operator()(styxe::Request::Clunk const& req) {
+		if (sessionHandler.isChangesFid(req.fid)) {
+			sessionHandler.dropChangesFid();
+			if (auto& wait = session.newsWait()) {
+				(*wait).isOver = true;
+			}
+
+			reply() << styxe::Response::Clunk{};
+			return responseAfterNews();
+		}
+
 		if (!sessionHandler.clunk(req.fid)) {
 			return responseNAK("Not attached");
 		}
@@ -1173,6 +1255,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	MaybeTransition operator()(styxe::Request::Read const& req) {
+		if (sessionHandler.isChangesFid(req.fid)) {
+			return readChanges(req);
+		}
 		if (sessionHandler.isAuthFid(req.fid)) {
 			return UnauthenticatedRequestVisiter::operator()(req);
 		}
@@ -1290,9 +1375,12 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (!maybeContent)
 			return responseNAK(maybeContent.getError());
 		if (*maybeContent) {
-			return startWork(FileWork::Reply::Write, [content = *maybeContent, offset = req.offset, data = req.data]() {
+			auto started = startWork(FileWork::Reply::Write,
+									 [content = *maybeContent, offset = req.offset, data = req.data]() {
 				return content->write(offset, data);
 			});
+			(*(*started).work).written = fidEntry.nodeId;
+			return started;
 		}
 
 		auto maybeOffset = file.seekWrite(req.offset, kasofs::Filesystem::SeekDirection::FromStart);
@@ -1788,15 +1876,33 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		return responseOk();
 	}
 
+	/**
+	 * If the client is told of changes, all that are known until now are sent before this is answered. A file is watched
+	 * before its attributes are read, so that no change is missed in between.
+	 */
 	MaybeTransition operator()(styxe::_9P2000L::Request::GetAttr const& req) {
+		auto* const feed = sessionHandler.changeFeed();
+		auto isWatched = false;
+		if (feed) {
+			feed->takeChanges();
+			if (auto const maybeWatched = sessionHandler.entryByFid(req.fid);
+				maybeWatched && (req.request_mask & WatchAttribute) != 0) {
+				isWatched = feed->watch(req.fid, (*maybeWatched).nodeId);
+			}
+		}
+
 		auto maybeOk = requiresNode(req.fid, "getattr");
-		if (!maybeOk)
+		if (!maybeOk) {
+			if (isWatched) {
+				feed->unwatch(req.fid);
+			}
 			return responseNAK(maybeOk.getError());
+		}
 
 		auto [entry, node, user] = *maybeOk;
 		styxe::_9P2000L::Response::GetAttr attr{};
 		attr.qid = nodeToQid(entry.nodeId, node);
-		attr.valid = styxe::_9P2000L::AttributesMask::GET_BASIC;
+		attr.valid = styxe::_9P2000L::AttributesMask::GET_BASIC | (isWatched ? WatchAttribute : 0);
 		attr.mode = Linux::fileType(node.kind) | (node.permissions.value & 0777);
 		attr.uid = node.owner.uid;
 		attr.gid = node.owner.gid;
@@ -1810,9 +1916,12 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		attr.mtime_nsec = node.mtimeNsec;
 		attr.ctime_sec = node.mtime;  // Status changes are not tracked
 		attr.ctime_nsec = node.mtimeNsec;
+		if (isWatched) {
+			feed->setQid(entry.nodeId, attr.qid);
+		}
 
 		reply() << attr;
-		return responseOk();
+		return (feed && feed->hasNews()) ? responseAfterNews() : responseOk();
 	}
 
 	/**
@@ -2440,7 +2549,7 @@ bool
 AsyncSessionBase::isPending(styxe::Tag tag) const noexcept {
 	return std::any_of(_slots.begin(), _slots.end(), [tag](std::unique_ptr<RequestSlot> const& slot) {
 		return slot->isPending() && !slot->isAbandoned && slot->tag == tag;
-	});
+	}) || (_newsWait && (*_newsWait).tag == tag);
 }
 
 
@@ -2470,6 +2579,81 @@ AsyncSessionBase::switchState(SessionHandler&& newHandler) {
 	}
 
 	_protocolHandler = mv(newHandler);
+	if (auto* const feed = changeFeed()) {
+		feed->setListener([this]() { onNews(); });
+	}
+	if (isAttached() && _newsWait) {  // The client has attached again: its request gets an answer
+		(*_newsWait).isOver = true;
+	} else {
+		_newsWait.reset();
+	}
+}
+
+
+apsio::Result<void>
+AsyncSessionBase::prepareNews() {
+	auto const size = std::min(maxMessageSize(), MaxNewsSize);
+	if (_newsSlot.state == RequestSlot::State::Sending || _newsSlot.responseBuffer.view().size() >= size) {
+		return Ok();
+	}
+
+	auto maybeBuffer = server().memoryManager().allocate(size);
+	if (!maybeBuffer) {
+		return maybeBuffer.moveError();
+	}
+
+	_newsSlot.responseBuffer = maybeBuffer.moveResult();
+	return Ok();
+}
+
+
+bool
+AsyncSessionBase::awaitNews(styxe::Tag tag, uint32 count) noexcept {
+	if (_newsWait) {
+		return false;
+	}
+
+	_newsWait = NewsWait{tag, count};
+	return true;
+}
+
+
+apsio::Result<bool>
+AsyncSessionBase::writeNews() {
+	auto* const feed = changeFeed();
+	auto const isReady = _newsWait && ((*_newsWait).isOver || (feed && feed->hasNews()));
+	if (!isReady || _newsSlot.state == RequestSlot::State::Sending) {
+		return Ok(false);
+	}
+
+	auto const wait = *_newsWait;
+	auto buffer = _newsSlot.responseBuffer.view();
+	auto writer = ByteWriter{buffer.slice(0, std::min<size_t>(buffer.size(), maxMessageSize()))};
+	auto response = styxe::ResponseWriter{writer, wait.tag};
+	auto dataWriter = response << styxe::Response::Partial::Read{};
+	auto dest = dataWriter.viewRemainder();
+	dataWriter.update(wait.isOver ? 0 : feed->write(dest.slice(0, std::min<size_t>(dest.size(), wait.count))));
+	auto maybeResponse = response.finish();
+	if (!maybeResponse) {
+		return Error{maybeResponse.getError()};
+	}
+
+	logHeader(response.header(), "←");
+	_newsWait.reset();
+	_newsSlot.tag = wait.tag;
+	_newsSlot.response = *maybeResponse;
+	return Ok(true);
+}
+
+
+void
+AsyncSessionBase::tellOfWrite(kasofs::INode::Id id, bool hasEnded) {
+	if (!hasEnded) {
+		auto const own = ChangeFeed::OwnChanges{changeFeed()};
+		server().vfs().changed(id, kasofs::ChangeKind::Content);
+	} else if (auto const changes = _changes.lock()) {
+		changes->writtenByEnded(id);
+	}
 }
 
 
@@ -2480,9 +2664,12 @@ AsyncSessionBase::handleRequest(RequestSlot& slot, styxe::MessageHeader header, 
 	auto responseWriter = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};
 
 	try {
-		auto maybeTransition = std::visit(SessionStateHandler{header, payloadReader, responseWriter,
-															  server(), authPolicy(), _config, _client, *this},
-										  _protocolHandler);
+		auto maybeTransition = [&]() {
+			auto const own = ChangeFeed::OwnChanges{changeFeed()};
+			return std::visit(SessionStateHandler{header, payloadReader, responseWriter,
+												  server(), authPolicy(), _config, _client, *this},
+							  _protocolHandler);
+		}();
 		if (!maybeTransition) {
 			return maybeTransition.moveError();
 		}
@@ -2490,6 +2677,11 @@ AsyncSessionBase::handleRequest(RequestSlot& slot, styxe::MessageHeader header, 
 		auto& transition = *maybeTransition;
 		if (transition.work) {
 			return Ok(RequestOutcome{{}, std::nullopt, mv(transition.work)});
+		}
+		if (transition.isHeld) {
+			auto held = RequestOutcome{};
+			held.isHeld = true;
+			return Ok(mv(held));
 		}
 
 		logHeader(transition.responseHeader, "←");

@@ -39,9 +39,10 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>  // std::min
+#include <algorithm>  // std::count, std::find, std::min
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>  // std::system
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -1301,6 +1302,8 @@ TEST_F(TestSession, announcesPromisesThatAreAskedFor) {
 	};
 	for (auto const& [proposed, answer] : {Example{"9P2000.L+ordered", "9P2000.L+ordered"},
 										   Example{"9P2000.L+later+ordered+ordered", "9P2000.L+ordered"},
+										   Example{"9P2000.L+changes", "9P2000.L+changes"},
+										   Example{"9P2000.L+changes+ordered", "9P2000.L+ordered+changes"},
 										   Example{"9P2000.L+later", "9P2000.L"},
 										   Example{"9P2000.L+", "9P2000.L"},
 										   Example{"9P2000.L+orderedx", "9P2000.L"},
@@ -2732,6 +2735,433 @@ TEST_F(TestSlowDisk, withoutThreadsTheServerDoesTheWork) {
 
 
 //----------------------------------------------------------------------------------------------------------------------
+// News about changes
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr StringLiteral ChangesVersion{"9P2000.L+ordered+changes"};
+constexpr styxe::Fid NewsFid = 50;
+constexpr uint64 WatchAttribute = uint64{1} << 63;
+
+using styxe::_9P2000L::AttributesMask;
+using kasofs::ChangeKind;
+
+struct News {
+	ChangeKind	kind;
+	uint64		path;  //!< Of the qid
+	std::string	name;
+
+	bool operator== (News const& rhs) const { return kind == rhs.kind && path == rhs.path && name == rhs.name; }
+};
+
+std::ostream& operator<< (std::ostream& ostr, News const& news) {
+	return ostr << static_cast<int>(news.kind) << ' ' << news.path << " '" << news.name << '\'';
+}
+
+/// Begin to read news.
+styxe::Tag awaitNews(Client& client, uint32 count = 4096) {
+	return client.post(styxe::Request::Read{NewsFid, 0, count});
+}
+
+std::vector<News> newsOf(styxe::ResponseMessage const& response) {
+	auto const* const read = std::get_if<styxe::Response::Read>(&response);
+	if (!read) {
+		throw std::runtime_error("not news");
+	}
+
+	std::vector<News> result;
+	auto reader = ByteReader{read->data};
+	auto decoder = styxe::Decoder{reader};
+	while (reader.remaining() > 0) {
+		byte kind{};
+		styxe::Qid qid{};
+		StringView name;
+		if (!(decoder >> kind) || !(decoder >> qid) || !(decoder >> name)) {
+			throw std::runtime_error("ill-formed news");
+		}
+		result.push_back({static_cast<ChangeKind>(kind), qid.path, asString(name)});
+	}
+	return result;
+}
+
+std::vector<News> receiveNews(Client& client) { return newsOf(client.receive()); }
+
+std::vector<News> nextNews(Client& client, uint32 count = 4096) {
+	awaitNews(client, count);
+	return receiveNews(client);
+}
+
+/// Ask for attributes, and to be told of changes.
+styxe::_9P2000L::Response::GetAttr askToWatch(Client& client, styxe::Fid fid) {
+	auto const response = client.call(styxe::_9P2000L::Request::GetAttr{fid, AttributesMask::GET_BASIC | WatchAttribute});
+	return std::get<styxe::_9P2000L::Response::GetAttr>(response);
+}
+
+/// Begin to watch the file of a fid. @return Path of its qid.
+uint64 watch(Client& client, styxe::Fid fid) {
+	auto const attributes = askToWatch(client, fid);
+	EXPECT_EQ(AttributesMask::GET_BASIC | WatchAttribute, attributes.valid);
+	return attributes.qid.path;
+}
+
+/// Open the news as NewsFid.
+void openNews(Client& client) {
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, NewsFid, "/changes")));
+}
+
+bool isAnswered(Client& client) {
+	return is<styxe::_9P2000L::Response::GetAttr>(
+				client.call(styxe::_9P2000L::Request::GetAttr{RootFid, AttributesMask::GET_BASIC}));
+}
+
+styxe::_9P2000L::Request::SetAttr setMode(styxe::Fid fid, uint32 mode) {
+	styxe::_9P2000L::Request::SetAttr setattr{};
+	setattr.fid = fid;
+	setattr.valid = styxe::_9P2000L::SetAttributesMaks::SET_MODE;
+	setattr.mode = mode;
+	return setattr;
+}
+
+
+struct TestNews : public TestSession {
+	void createFile(Client& client, styxe::Fid fid, StringView name) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, fid)));
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+						client.call(styxe::_9P2000L::Request::LCreate{fid, name, LinuxReadWrite, 0644, 0})));
+	}
+
+	Client connectForNews(StringView uname = "owner") {
+		auto client = connect(uname, ChangesVersion);
+		openNews(client);
+		return client;
+	}
+
+	static bool write(Client& client, styxe::Fid fid, StringView text = "text") {
+		return is<styxe::Response::Write>(client.call(styxe::Request::Write{{fid, 0}, text.view()}));
+	}
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestNews, tellsWhatOthersChange) {
+	listen();
+	auto writer = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	createFile(writer, 2, "notes");
+	auto client = connectForNews();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "notes")));
+	auto const root = watch(client, RootFid);
+	auto const notes = watch(client, 3);
+
+	auto const tag = awaitNews(client);
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+
+	ASSERT_TRUE(write(writer, 2));
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, notes, ""}}), receiveNews(client));
+	EXPECT_EQ(tag, client.receivedTag());
+
+	awaitNews(client);
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(writer.call(setMode(2, 0600))));
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Attributes, notes, ""}}), receiveNews(client));
+
+	awaitNews(client);
+	createFile(writer, 4, "new");
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, "new"}}), receiveNews(client));
+
+	// What happens before the next read is kept
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(
+					writer.call(styxe::_9P2000L::Request::RenameAt{RootFid, "new", RootFid, "newer"})));
+	auto const news = nextNews(client);
+	EXPECT_EQ(2U, news.size());
+	EXPECT_EQ(1, std::count(news.begin(), news.end(), (News{ChangeKind::Name, root, "new"})));
+	EXPECT_EQ(1, std::count(news.begin(), news.end(), (News{ChangeKind::Name, root, "newer"})));
+}
+
+TEST_F(TestNews, ownChangesAreNotTold) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	createFile(client, 2, "notes");
+	watch(client, 2);
+	awaitNews(client);
+	EXPECT_TRUE(write(client, 2));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.call(setMode(2, 0600))));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::UnlinkAt>(
+					client.call(styxe::_9P2000L::Request::UnlinkAt{RootFid, "notes", 0})));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+}
+
+TEST_F(TestNews, filesThatAreNotWatchedAreNotTold) {
+	listen();
+	auto writer = connectForNews();
+	createFile(writer, 2, "notes");
+	auto client = connectForNews();
+	watch(writer, 2);  // Another client's interest does not count
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(3, 4)));
+	auto const notes = watch(client, 3);
+	watch(client, 3);  // Again
+	watch(client, 4);
+	awaitNews(client);
+	ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{3})));
+	ASSERT_TRUE(write(writer, 2));  // The other fid still watches it
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, notes, ""}}), receiveNews(client));
+
+	awaitNews(client);
+	ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{4})));
+	ASSERT_TRUE(write(writer, 2));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+}
+
+TEST_F(TestNews, sameChangeIsToldOnce) {
+	listen();
+	auto writer = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	createFile(writer, 2, "notes");
+	auto client = connectForNews();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "notes")));
+	auto const notes = watch(client, 3);
+	for (int i = 0; i < 10; ++i) {
+		ASSERT_TRUE(write(writer, 2));
+	}
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, notes, ""}}), nextNews(client));
+
+	ASSERT_TRUE(write(writer, 2));  // And again after it was told
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, notes, ""}}), nextNews(client));
+}
+
+TEST_F(TestNews, newsThatDoesNotFitFollows) {
+	listen();
+	auto writer = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	auto client = connectForNews();
+	auto const root = watch(client, RootFid);
+	createFile(writer, 2, "one");
+	createFile(writer, 3, "two");
+	createFile(writer, 4, "three");
+
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, "one"}}), nextNews(client, 20));
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, "two"}}), nextNews(client, 20));
+	// A name that can never fit is left out
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, ""}}), nextNews(client, 20));
+}
+
+TEST_F(TestNews, tooManyChangesAreEverything) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	auto const create = [this](size_t i) { createInVfs(StringView{("dir" + std::to_string(i)).c_str()}); };
+	for (size_t i = 0; i <= impl::ChangeFeed::MaxChanges; ++i) {
+		create(i);
+	}
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Everything, 0, ""}}), nextNews(client));
+
+	awaitNews(client);
+	create(impl::ChangeFeed::MaxChanges + 1);  // It goes on after that
+	EXPECT_EQ(1U, receiveNews(client).size());
+}
+
+TEST_F(TestNews, namesAreToldToThoseWhoMayListThem) {
+	ASSERT_TRUE(_vfs.createDirectory(_vfs.rootId(), "secret", Owner, kasofs::FilePermissions{0711}).isOk());
+	listen();
+	auto writer = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	auto client = connectForNews("other");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "secret")));
+	auto const secret = watch(client, 3);
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(writer.walk(RootFid, 2, "secret")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+					writer.call(styxe::_9P2000L::Request::LCreate{2, "plan", LinuxReadWrite, 0644, 0})));
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, secret, ""}}), nextNews(client));
+}
+
+TEST_F(TestNews, readThatWaitsHoldsNothingUp) {
+	_config.maxRequests = 1;
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	auto const tag = awaitNews(client);
+	for (int i = 0; i < 20; ++i) {
+		ASSERT_TRUE(isAnswered(client));
+	}
+	createInVfs("dir");
+	EXPECT_EQ(1U, receiveNews(client).size());
+	EXPECT_EQ(tag, client.receivedTag());
+}
+
+TEST_F(TestNews, thereIsOneReadAtATime) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	EXPECT_EQ(static_cast<uint32>(GenericError::BUSY), lerror(client.walk(RootFid, 51, "/changes")));
+	EXPECT_EQ(static_cast<uint32>(GenericError::INVAL), lerror(client.call(styxe::Request::Read{NewsFid, 0, 15})));
+	auto const tag = awaitNews(client);
+	EXPECT_EQ(static_cast<uint32>(GenericError::BUSY), lerror(client.call(styxe::Request::Read{NewsFid, 0, 64})));
+
+	createInVfs("dir");  // The first one still waits
+	EXPECT_EQ(1U, receiveNews(client).size());
+	EXPECT_EQ(tag, client.receivedTag());
+}
+
+TEST_F(TestNews, fidOfNewsIsNoFile) {
+	listen();
+	auto client = connectForNews();
+	EXPECT_NE(0U, lerror(client.walk(RootFid, NewsFid)));  // It is in use
+	EXPECT_NE(0U, lerror(client.walk(NewsFid, 51)));
+	EXPECT_NE(0U, lerror(client.call(styxe::_9P2000L::Request::LOpen{NewsFid, 0})));
+	EXPECT_NE(0U, lerror(client.call(styxe::_9P2000L::Request::GetAttr{NewsFid, AttributesMask::GET_BASIC})));
+	EXPECT_NE(0U, lerror(client.call(styxe::Request::Write{{NewsFid, 0}, StringView{"text"}.view()})));
+	EXPECT_TRUE(isAnswered(client));
+}
+
+TEST_F(TestNews, flushEndsTheRead) {
+	listen();
+	auto client = connectForNews();
+	auto const tag = awaitNews(client);
+	auto const flush = client.post(styxe::Request::Flush{tag});
+	EXPECT_TRUE(receiveNews(client).empty());
+	EXPECT_EQ(tag, client.receivedTag());
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.receive()));
+	EXPECT_EQ(flush, client.receivedTag());
+
+	watch(client, RootFid);
+	awaitNews(client);
+	createInVfs("dir");
+	EXPECT_EQ(1U, receiveNews(client).size());
+}
+
+TEST_F(TestNews, clunkEndsTheRead) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	auto const tag = awaitNews(client);
+	client.post(styxe::Request::Clunk{NewsFid});
+	EXPECT_TRUE(receiveNews(client).empty());
+	EXPECT_EQ(tag, client.receivedTag());
+	EXPECT_TRUE(is<styxe::Response::Clunk>(client.receive()));
+
+	createInVfs("dir");
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+	openNews(client);  // Nothing is lost meanwhile
+	EXPECT_EQ(1U, nextNews(client).size());
+}
+
+TEST_F(TestNews, newSessionDropsTheRead) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	awaitNews(client);
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner")));  // This sends a version request first
+	createInVfs("dir");
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+
+	openNews(client);
+	awaitNews(client);
+	runServer();
+	EXPECT_FALSE(client.hasResponse());  // What was watched before is not any more
+}
+
+TEST_F(TestNews, anotherAttachEndsTheRead) {
+	listen();
+	auto client = connectForNews();
+	auto const tag = awaitNews(client);
+	auto const attach = client.post(styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, "owner", {}},
+																	 styxe::_9P2000U::kNonUid});
+	auto tags = std::set<styxe::Tag>{};
+	client.receive();
+	tags.insert(client.receivedTag());
+	client.receive();
+	tags.insert(client.receivedTag());
+	EXPECT_EQ((std::set<styxe::Tag>{tag, attach}), tags);
+	openNews(client);
+}
+
+TEST_F(TestNews, tagOfTheReadIsInUse) {
+	listen();
+	auto client = connectForNews();
+	client.setNextTag(awaitNews(client));
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Clunk{RootFid}));
+}
+
+TEST_F(TestNews, clientThatOnlyWaitsForNewsIsIdle) {
+	_config.idleTimeout = std::chrono::milliseconds{50};
+	listen();
+	auto client = connectForNews();
+	awaitNews(client);
+	EXPECT_TRUE(client.isClosed());
+}
+
+TEST_F(TestNews, clientsHaveToAskForIt) {
+	listen();
+	auto client = connect("owner", "9P2000.L+ordered");
+	EXPECT_EQ(static_cast<uint32>(GenericError::NOENT), lerror(client.walk(RootFid, NewsFid, "/changes")));
+	EXPECT_EQ(AttributesMask::GET_BASIC, askToWatch(client, RootFid).valid);
+
+	auto other = connect("owner", "9P2000.L+changes");
+	EXPECT_EQ(AttributesMask::GET_BASIC, std::get<styxe::_9P2000L::Response::GetAttr>(
+				  other.call(styxe::_9P2000L::Request::GetAttr{RootFid, AttributesMask::GET_ALL})).valid);
+	watch(other, RootFid);
+}
+
+TEST_F(TestNews, newsIsSentBeforeAttributes) {
+	listen();
+	auto client = connectForNews();
+	watch(client, RootFid);
+	auto const read = awaitNews(client);
+	runServer();
+	createInVfs("dir");  // The server had no time to tell it yet
+	auto const getattr = client.post(styxe::_9P2000L::Request::GetAttr{RootFid, AttributesMask::GET_BASIC});
+	EXPECT_EQ(1U, receiveNews(client).size());
+	EXPECT_EQ(read, client.receivedTag());
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive()));
+	EXPECT_EQ(getattr, client.receivedTag());
+}
+
+TEST_F(TestSlowDisk, writesAreToldWhenTheyAreDone) {
+	listen();
+	auto writer = open(styxe::_9P2000L::kProtocolVersion);
+	auto client = connect("owner", ChangesVersion);
+	openNews(client);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "slow")));
+	auto const slow = watch(client, 2);
+	watch(client, RootFid);
+	awaitNews(client);
+
+	writer.post(styxe::Request::Write{{2, 1}, StringView{"text"}.view()});
+	runServer();
+	_disk->waitFor(1);
+	EXPECT_FALSE(client.hasResponse());
+	_disk->release({1});
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, slow, ""}}), receiveNews(client));
+	EXPECT_TRUE(is<styxe::Response::Write>(writer.receive()));
+
+	// A client that is gone has still written
+	awaitNews(client);
+	writer.post(styxe::Request::Write{{2, 2}, StringView{"text"}.view()});
+	runServer();
+	_disk->waitFor(2);
+	writer.disconnect();
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+	_disk->release({2});
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, slow, ""}}), receiveNews(client));
+
+	// The own writes are not told
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, LinuxReadWrite})));
+	awaitNews(client);
+	_disk->release({3});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 3}, StringView{"text"}.view()})));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
 // Authentication
 //----------------------------------------------------------------------------------------------------------------------
 
@@ -3442,6 +3872,101 @@ TEST_F(TestDiskSession, baseProtocolServesTheDisk) {
 	EXPECT_EQ("renamed", asString(client.stat(4).name));
 	ASSERT_TRUE(is<styxe::Response::Remove>(client.call(styxe::Request::Remove{4})));
 	EXPECT_FALSE(fs::exists(_disk / "renamed"));
+}
+
+/// Whether the file system of the tests can tell of changes.
+#define SKIP_WITHOUT_NEWS(client) \
+	if ((askToWatch(client, RootFid).valid & WatchAttribute) == 0) { \
+		GTEST_SKIP() << "changes of files can not be watched here"; \
+	}
+
+TEST_F(TestDiskSession, tellsWhatProgramsChange) {
+	put("notes", "text");
+	auto client = connectToDisk(ChangesVersion);
+	openNews(client);
+	SKIP_WITHOUT_NEWS(client);
+	auto const root = watch(client, RootFid);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	auto const notes = watch(client, 2);
+
+	// By another process: changes by this one are those of the server
+	auto const inShell = [this](std::string const& command) {
+		return std::system(("cd '" + _disk.string() + "' && " + command).c_str());
+	};
+	auto const has = [](std::vector<News> const& news, News const& expected) {
+		return std::find(news.begin(), news.end(), expected) != news.end();
+	};
+
+	awaitNews(client);
+	ASSERT_EQ(0, inShell("echo more >> notes"));
+	EXPECT_TRUE(has(receiveNews(client), {ChangeKind::Content, notes, ""}));
+
+	// Writing and closing are two events
+	awaitNews(client);
+	runServer();
+	if (client.hasResponse()) {
+		receiveNews(client);
+		awaitNews(client);
+		runServer();
+	}
+	ASSERT_FALSE(client.hasResponse());
+
+	// The answer to a request comes after everything that has happened before it, also if the server sees the request
+	// first. So the server has read its header already when the file is made, and then finds the rest of it first.
+	byte const header[] = {19, 0, 0, 0, 24, 0x77, 0x77};
+	byte const payload[] = {2, 0, 0, 0, 0xFF, 0x07, 0, 0, 0, 0, 0, 0};
+	client.send(wrapMemory(header));
+	runServer();
+	client.send(wrapMemory(payload));
+	ASSERT_EQ(0, inShell("touch new"));
+	EXPECT_TRUE(has(receiveNews(client), {ChangeKind::Name, root, "new"}));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive()));
+	EXPECT_EQ(0x7777, client.receivedTag());
+}
+
+TEST_F(TestDiskSession, clientsTellEachOther) {
+	put("notes", "text");
+	auto client = connectToDisk(ChangesVersion);
+	openNews(client);
+	SKIP_WITHOUT_NEWS(client);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	auto const notes = watch(client, 2);
+	auto writer = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(writer.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(writer.call(styxe::_9P2000L::Request::LOpen{2, LinuxReadWrite})));
+
+	awaitNews(client);
+	ASSERT_TRUE(is<styxe::Response::Write>(writer.call(styxe::Request::Write{{2, 0}, StringView{"TEXT"}.view()})));
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Content, notes, ""}}), receiveNews(client));
+	awaitNews(client);
+	runServer();
+	EXPECT_FALSE(client.hasResponse());  // The kernel does not tell it once more
+}
+
+TEST_F(TestDiskSession, filesThatCanNotBeWatched) {
+	if (getuid() == 0) {
+		GTEST_SKIP() << "root may read everything";
+	}
+	put("secret", "text");
+	ASSERT_EQ(0, chmod((_disk / "secret").c_str(), 0));
+	auto client = connectToDisk(ChangesVersion);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "secret")));
+	EXPECT_EQ(AttributesMask::GET_BASIC, askToWatch(client, 2).valid);
+}
+
+TEST_F(TestDiskSession, nothingWaitsForChangesAfterTheSession) {
+	{
+		auto client = connectToDisk(ChangesVersion);
+		openNews(client);
+		SKIP_WITHOUT_NEWS(client);
+		awaitNews(client);
+		runServer();
+	}
+	runServer();
+	_server.terminate();
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::seconds{5});
+	EXPECT_TRUE(_iocontext.stopped());
 }
 
 #endif  // __linux__

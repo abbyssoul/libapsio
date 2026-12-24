@@ -232,6 +232,11 @@ with `splice`, and the server's thread sends the first bytes of the response, an
   took 29% more with it: Linux still copies the data into its memory for files, and hands over one TLS record at a time.
   `O_DIRECT` and writing to a mapped file did not take less either.
 
+### News about changes
+
+A client that asks for it is told what others change, so that it can remember names and attributes for longer, see [News
+about changes](change-news.md). This works for files in memory, and on Linux for those on a disk.
+
 ### Caching by the Linux client
 
 With `cache=none`, the client asks for each part of a path again, and every request takes a round trip. Unpacking an
