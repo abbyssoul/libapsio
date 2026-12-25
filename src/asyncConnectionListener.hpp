@@ -20,6 +20,7 @@
 
 #include "asyncServerSession.hpp"
 #include "apsio/server.hpp"
+#include "handlerStorage.hpp"
 
 #include <asio/steady_timer.hpp>
 
@@ -171,6 +172,11 @@ struct AsyncServer final :
 		_address.assign(ds.address.data(), ds.address.size());
 		_service.assign(ds.service.data(), ds.service.size());
 		_boundTo = Solace::DialString{ds.protocol, asView(_address), asView(_service)};
+		asio::error_code ec;
+		_acceptor.non_blocking(true, ec);  // A peer can be gone by the time that its connection is accepted
+		if (ec) {
+			return fromAsioError(ec);
+		}
 		doAccept();
 
 		return Solace::Ok();
@@ -193,14 +199,23 @@ struct AsyncServer final :
 
 	Result<void>
 	reloadCredentials() override {
-		std::vector<std::shared_ptr<SessionType>> sessions;
-		for (auto const& weakSession : _sessions) {
-			if (auto session = weakSession.lock()) {
-				sessions.push_back(Solace::mv(session));
+		auto result = Result<void>{Solace::Ok()};
+		auto const isWithoutMemory = runsOutOfMemory([&]() {
+			std::vector<std::shared_ptr<SessionType>> sessions;
+			for (auto const& weakSession : _sessions) {
+				if (auto session = weakSession.lock()) {
+					sessions.push_back(Solace::mv(session));
+				}
 			}
+
+			result = _transport.reload(sessions);
+		});
+
+		if (isWithoutMemory) {
+			return makeError(Solace::GenericError::NOMEM, "credentials");
 		}
 
-		return _transport.reload(sessions);
+		return result;
 	}
 
 protected:
@@ -219,44 +234,105 @@ protected:
 		return {};
 	}
 
+	/**
+	 * Wait for a connection. Whatever fails, one of these goes on: doAccept, or retryAccept. Otherwise nobody could
+	 * connect any more.
+	 */
 	void doAccept() {
-		_acceptor.async_accept([self = shared_from_this(), this] (asio::error_code const& ec, Accepted&& peer) {
-			if (!_acceptor.is_open()) {  // Terminated: the server and the observer may be gone
-				return;
-			}
+#ifdef _WIN32
+		auto const accept = [this]() {
+			_acceptor.async_accept([self = shared_from_this(), this](asio::error_code const& ec, Accepted&& peer) {
+				onAccepted(ec, [&peer](asio::error_code&) { return Solace::mv(peer); });
+			});
+		};
+#else
+		// Asio's async_accept registers the connection before it calls the handler. If there is no memory for that, it
+		// destroys the handler instead, and throws
+		auto const accept = [this]() {
+			_acceptor.async_wait(asio::socket_base::wait_read, within(_acceptStorage, [self = shared_from_this(), this]
+																	  (asio::error_code const& ec) {
+				onAccepted(ec, [this](asio::error_code& error) { return Accepted{_acceptor.accept(error)}; });
+			}));
+		};
+#endif
+		if (runsOutOfMemory(accept)) {
+			retryAccept();
+		}
+	}
+
+	/// Begin a session, and wait for the next one. @param takePeer Gets the connection, or sets an error.
+	template <typename TakePeer>
+	void onAccepted(asio::error_code ec, TakePeer&& takePeer) {
+		if (!_acceptor.is_open()) {  // Terminated: the server and the observer may be gone
+			return;
+		}
+
+		auto const isWithoutMemory = runsOutOfMemory([&]() {
 			if (ec) {
-				observer().onError(_boundTo, fromAsioError(ec));
-				retryAccept();
 				return;
 			}
 
-			_retryDelay = MinRetryDelay;
-			startSession(Solace::mv(peer));
-			doAccept();
+			auto peer = takePeer(ec);
+			if (!ec) {
+				_retryDelay = MinRetryDelay;
+				startSession(Solace::mv(peer));
+			}
 		});
+		if (isWithoutMemory) {
+			ec = asio::error::no_memory;
+		}
+
+		// The peer has left already
+		auto const isGone = (ec == asio::error::would_block || ec == asio::error::try_again);
+		if (ec && !isGone) {
+			report(fromAsioError(ec));
+		}
+		if (!_acceptor.is_open()) {  // The observer has terminated this
+			return;
+		}
+		if (ec && !isGone) {
+			retryAccept();
+		} else {
+			doAccept();
+		}
 	}
 
 	/// Accept again after a while: an error such as running out of file descriptors passes, but not at once.
 	void retryAccept() {
-		_retryTimer.expires_after(_retryDelay);
-		_retryDelay = std::min(_retryDelay * 2, MaxRetryDelay);
-		_retryTimer.async_wait([self = shared_from_this(), this] (asio::error_code const& ec) {
-			if (!ec && _acceptor.is_open()) {
-				doAccept();
-			}
+		auto const isWithoutMemory = runsOutOfMemory([this]() {
+			_retryTimer.expires_after(_retryDelay);
+			_retryDelay = std::min(_retryDelay * 2, MaxRetryDelay);
+			_retryTimer.async_wait(within(_acceptStorage, [self = shared_from_this(), this]
+														  (asio::error_code const& ec) {
+				if (!ec && _acceptor.is_open()) {
+					doAccept();
+				}
+			}));
 		});
+		if (isWithoutMemory) {  // Not even for a timer: do not wait
+			postWithin(_acceptStorage, _server.iocontext(), [self = shared_from_this(), this]() {
+				if (_acceptor.is_open()) {
+					doAccept();
+				}
+			});
+		}
 	}
 
+	void report(Error const& error) {
+		runsOutOfMemory([&]() { observer().onError(_boundTo, error); });
+	}
+
+	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
 	void startSession(Accepted&& peer) {
 		if (connectionCount() >= _config.maxConnections) {  // The peer is dropped: its connection closes
-			observer().onError(_boundTo, makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
+			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
 			return;
 		}
 
 		sendWithoutDelay(peer);
 		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, _connectionToken);
 		if (!session) {
-			observer().onError(_boundTo, session.getError());
+			report(session.getError());
 			return;
 		}
 
@@ -264,8 +340,11 @@ protected:
 						_sessions.end());
 		_sessions.emplace_back(*session);
 
-		(*session)->start();
-		observer().onSessionAccepted(_boundTo, session.moveResult());
+		// The observer comes first: a session can end as soon as it starts
+		guarded(*session, [&]() {
+			observer().onSessionAccepted(_boundTo, *session);
+			(*session)->start();
+		})();
 	}
 
 	/// Number of sessions that have not ended: each holds a reference to the token, as does this listener.
@@ -288,6 +367,7 @@ private:
 	SocketFile					_socketFile;
 
 	asio::steady_timer			_retryTimer;
+	OperationStorage			_acceptStorage;  //!< For either: accepting, or waiting for the timer
 	Delay						_retryDelay{MinRetryDelay};
 	std::vector<std::weak_ptr<SessionType>>	_sessions;
 	std::shared_ptr<void>		_connectionToken{std::make_shared<char>()};

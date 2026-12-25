@@ -68,6 +68,10 @@ struct ChangeHub {
 	void
 	writtenByEnded(kasofs::INode::Id id) const;
 
+	/// Tell clients to forget what they know of all files, as some changes were lost.
+	void
+	forgetEverything() const noexcept;
+
 private:
 	friend struct ChangeFeed;
 
@@ -97,7 +101,7 @@ struct ChangeFeed {
 
 	/// The owning session outlives the feed. Notification runs inside a VFS operation and must not use the VFS.
 	struct Listener {
-		virtual void onNews() = 0;
+		virtual void onNews() noexcept = 0;
 
 	protected:
 		~Listener() = default;

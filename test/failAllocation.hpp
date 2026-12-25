@@ -31,10 +31,27 @@
 /// Whether allocations of this thread fail.
 inline thread_local bool failAllocation = false;
 
+/// If not zero, the allocation of this thread that fails: 1 is the next one.
+inline thread_local unsigned long failingAllocation = 0;  // NOLINT(runtime/int): it only counts
+
+/// Whether all allocations after that one fail too.
+inline thread_local bool failsFromThereOn = false;
+
+
+inline bool
+isAllocationToFail() noexcept {
+	if (failingAllocation > 0 && --failingAllocation == 0) {
+		failAllocation = failsFromThereOn;
+		return true;
+	}
+
+	return failAllocation;
+}
+
 
 [[gnu::noinline]] void*
 operator new (std::size_t size) {
-	if (!failAllocation) {
+	if (!isAllocationToFail()) {
 		if (auto* memory = std::malloc(size ? size : 1)) {
 			return memory;
 		}
@@ -63,7 +80,7 @@ extern "C" void* __wrap_aligned_alloc(std::size_t alignment, std::size_t size);
 
 void*
 __wrap_aligned_alloc(std::size_t alignment, std::size_t size) {
-	return failAllocation ? nullptr : __real_aligned_alloc(alignment, size);
+	return isAllocationToFail() ? nullptr : __real_aligned_alloc(alignment, size);
 }
 #endif
 

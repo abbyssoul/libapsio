@@ -378,8 +378,8 @@ struct Transport<TlsProtocol> {
 		}
 
 		context = maybeContext.moveResult();
-		for (auto const& session : sessions) {
-			session->recheckPeer(*context);
+		for (auto const& session : sessions) {  // One whose client can not be checked has to end
+			guarded(session, [&]() { session->recheckPeer(*context); })();
 		}
 
 		return Ok();

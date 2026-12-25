@@ -103,8 +103,12 @@ ForwardedSession::make(TlsSocket&& client,
 
 void
 ForwardedSession::start() {
+	if (_isTerminated) {  // By the observer that was told of it
+		return;
+	}
+
 	expectProgress();
-	_client.asyncAccept([self = shared_from_this(), this](asio::error_code const& ec) {
+	_client.asyncAccept(completion(_requestsStorage, [this](asio::error_code const& ec) {
 		if (_isTerminated) {
 			return;
 		}
@@ -115,28 +119,28 @@ ForwardedSession::start() {
 
 		_client.identifyPeer();
 		connect();
-	});
+	}));
 }
 
 
 void
 ForwardedSession::connect() {
 	auto const& user = _client.user();
-	auto const path = _directory + '/' + user;
-	if (!isSocketName(user) || path.size() > MaxSocketPathLength) {
+	_backendPath = _directory + '/' + user;
+	if (!isSocketName(user) || _backendPath.size() > MaxSocketPathLength) {
 		std::clog << "Forwarding refused: a user can not have this name" << std::endl;
 		terminate();
 		return;
 	}
 
 	expectProgress();
-	_backend.async_connect(asio::local::stream_protocol::endpoint{path},
-						   [self = shared_from_this(), this, path](asio::error_code const& ec) {
+	_backend.async_connect(asio::local::stream_protocol::endpoint{_backendPath},
+						   completion(_requestsStorage, [this](asio::error_code const& ec) {
 		if (_isTerminated) {
 			return;
 		}
 		if (ec) {
-			std::clog << "Forwarding refused: user '" << _client.user() << "' has no server at '" << path << "': "
+			std::clog << "Forwarding refused: user '" << _client.user() << "' has no server at '" << _backendPath << "': "
 					  << ec.message() << std::endl;
 			terminate();
 			return;
@@ -147,11 +151,11 @@ ForwardedSession::connect() {
 			return;
 		}
 
-		std::clog << "Forwarding user '" << _client.user() << "' to '" << path << '\'' << std::endl;
+		std::clog << "Forwarding user '" << _client.user() << "' to '" << _backendPath << '\'' << std::endl;
 		cancelDeadline();
 		copyRequests();
 		copyResponses();
-	});
+	}));
 }
 
 
@@ -171,7 +175,7 @@ ForwardedSession::handOver() {
 
 	auto const answer = std::make_shared<std::remove_const_t<decltype(HandOverMessage)>>();
 	asio::async_read(_backend, asio::buffer(*answer),
-					 [self = shared_from_this(), this, answer, refuse](asio::error_code const& ec, std::size_t) {
+					 completion(_requestsStorage, [this, answer, refuse](asio::error_code const& ec, std::size_t) {
 		if (_isTerminated) {
 			return;
 		}
@@ -194,12 +198,13 @@ ForwardedSession::handOver() {
 			return;
 		}
 
-		_backend.async_wait(asio::socket_base::wait_read, [self, this](asio::error_code const& waitError) {
+		_backend.async_wait(asio::socket_base::wait_read,
+							completion(_requestsStorage, [this](asio::error_code const& waitError) {
 			if (!_isTerminated) {
 				terminate("server of the user", waitError ? waitError : asio::error::eof);
 			}
-		});
-	});
+		}));
+	}));
 #endif
 }
 
@@ -219,7 +224,7 @@ ForwardedSession::closeHandedOver() noexcept {
 void
 ForwardedSession::copyRequests() {
 	_client.async_read_some(asio_buffer(_requests.view()),
-							[self = shared_from_this(), this](asio::error_code const& ec, std::size_t size) {
+							completion(_requestsStorage, [this](asio::error_code const& ec, std::size_t size) {
 		if (_isTerminated) {
 			return;
 		}
@@ -230,20 +235,20 @@ ForwardedSession::copyRequests() {
 
 		// There is no time limit: the other server takes no more requests while it is busy, and has limits of its own
 		asio::async_write(_backend, asio::buffer(_requests.view().dataAddress(), size),
-						  [self, this](asio::error_code const& writeError, std::size_t) {
+						  completion(_requestsStorage, [this](asio::error_code const& writeError, std::size_t) {
 			// If the other server has closed the connection, its last responses still have to reach the client
 			if (!_isTerminated && !writeError) {
 				copyRequests();
 			}
-		});
-	});
+		}));
+	}));
 }
 
 
 void
 ForwardedSession::copyResponses() {
 	_backend.async_read_some(asio_buffer(_responses.view()),
-							 [self = shared_from_this(), this](asio::error_code const& ec, std::size_t size) {
+							 completion(_responsesStorage, [this](asio::error_code const& ec, std::size_t size) {
 		if (_isTerminated) {
 			return;
 		}
@@ -254,7 +259,7 @@ ForwardedSession::copyResponses() {
 
 		expectProgress();
 		asio::async_write(_client, asio::buffer(_responses.view().dataAddress(), size),
-						  [self, this](asio::error_code const& writeError, std::size_t) {
+						  completion(_responsesStorage, [this](asio::error_code const& writeError, std::size_t) {
 			if (_isTerminated) {
 				return;
 			}
@@ -265,8 +270,8 @@ ForwardedSession::copyResponses() {
 
 			cancelDeadline();
 			copyResponses();
-		});
-	});
+		}));
+	}));
 }
 
 
@@ -279,9 +284,9 @@ ForwardedSession::expectProgress() {
 
 	_deadline.expires_after(_timeout);
 	_deadline.async_wait([weakSelf = weak_from_this(), this, id = _deadlineId](asio::error_code const& ec) {
-		auto const self = weakSelf.lock();
+		auto self = weakSelf.lock();
 		if (self && !ec && !_isTerminated && id == _deadlineId) {
-			terminate("client", asio::error::timed_out);
+			guarded(mv(self), [this]() { terminate("client", asio::error::timed_out); })();
 		}
 	});
 }
@@ -313,6 +318,13 @@ ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
 }
 
 
+void
+ForwardedSession::endWithoutMemory() {
+	std::clog << "Forwarding ended: no memory" << std::endl;
+	terminate();
+}
+
+
 apsio::Result<void>
 ForwardedSession::terminate() {
 	if (_isTerminated) {
@@ -322,7 +334,7 @@ ForwardedSession::terminate() {
 
 	cancelDeadline();
 	_connectionToken.reset();
-	observer().onSessionTerminated(shared_from_this());
+	runsOutOfMemory([this]() { observer().onSessionTerminated(shared_from_this()); });
 
 	asio::error_code ec;
 	_backend.close(ec);

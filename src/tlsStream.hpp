@@ -25,7 +25,11 @@
 
 #include <solace/utils.hpp>
 
+#include <asio/associated_allocator.hpp>
+#include <asio/bind_allocator.hpp>
+#include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/ssl.hpp>
 
 #include <memory>
@@ -82,9 +86,11 @@ struct TlsStream {
 	void
 	async_handshake(asio::ssl::stream_base::handshake_type type, Handler&& handler) {
 		auto operation = [type](TlsStream& self, size_t&, asio::error_code& ec) { return self.handshake(type, ec); };
-		begin(operation, [handler = Solace::fwd<Handler>(handler)](asio::error_code const& ec, size_t) mutable {
+		auto const allocator = asio::get_associated_allocator(handler);
+		auto withoutSize = [handler = Solace::fwd<Handler>(handler)](asio::error_code const& ec, size_t) mutable {
 			handler(ec);
-		});
+		};
+		begin(operation, asio::bind_allocator(allocator, Solace::mv(withoutSize)));
 	}
 
 	template <typename Buffers, typename Handler>
@@ -135,7 +141,8 @@ private:
 		return {};
 	}
 
-	/// Begin an operation. Its handler is not called from here, as with every operation of Asio.
+	/// Begin an operation. Its handler is not called from here, as with every operation of Asio. All steps use the
+	/// allocator of the handler, @see within.
 	template <typename Operation, typename Handler>
 	void
 	begin(Operation operation, Handler&& handler) {
@@ -147,17 +154,19 @@ private:
 			return;
 		}
 
-		asio::post(_socket.get_executor(), [handler = Solace::fwd<Handler>(handler), ec, size]() mutable {
-			handler(ec, size);
-		});
+		// The executor of a socket can stand for any other, and does not use the allocator
+		auto& iocontext = static_cast<asio::io_context&>(_socket.get_executor().context());
+		auto const allocator = asio::get_associated_allocator(handler);
+		auto complete = [handler = Solace::fwd<Handler>(handler), ec, size]() mutable { handler(ec, size); };
+		asio::post(iocontext, asio::bind_allocator(allocator, Solace::mv(complete)));
 	}
 
 	template <typename Operation, typename Handler>
 	void
 	wait(Next next, Operation operation, Handler&& handler) {
 		auto const event = (next == Next::Readable) ? asio::socket_base::wait_read : asio::socket_base::wait_write;
-		_socket.async_wait(event, [this, operation, handler = Solace::fwd<Handler>(handler)]
-								  (asio::error_code ec) mutable {
+		auto const allocator = asio::get_associated_allocator(handler);
+		auto goOn = [this, operation, handler = Solace::fwd<Handler>(handler)](asio::error_code ec) mutable {
 			size_t size = 0;
 			auto const then = ec ? Next::Done : operation(*this, size, ec);
 			if (then != Next::Done) {
@@ -165,7 +174,8 @@ private:
 			} else {
 				handler(ec, size);
 			}
-		});
+		};
+		_socket.async_wait(event, asio::bind_allocator(allocator, Solace::mv(goOn)));
 	}
 
 	next_layer_type					_socket;

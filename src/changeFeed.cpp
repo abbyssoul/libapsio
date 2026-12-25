@@ -15,6 +15,8 @@
 */
 #include "changeFeed.hpp"
 
+#include "handlerStorage.hpp"
+
 #include <solace/byteWriter.hpp>
 
 #include <asio/error.hpp>
@@ -34,8 +36,9 @@ using namespace apsio::impl;
 #if defined(ASIO_HAS_POSIX_STREAM_DESCRIPTOR)
 
 struct apsio::impl::TreeNews : public std::enable_shared_from_this<TreeNews> {
-	TreeNews(asio::io_context& iocontext, kasofs::Vfs& vfs, int descriptor)
+	TreeNews(asio::io_context& iocontext, ChangeHub const& hub, kasofs::Vfs& vfs, int descriptor)
 		: _descriptor{iocontext, descriptor}
+		, _hub{hub}
 		, _vfs{vfs}
 	{}
 
@@ -45,21 +48,27 @@ struct apsio::impl::TreeNews : public std::enable_shared_from_this<TreeNews> {
 	TreeNews& operator= (TreeNews const&) = delete;
 
 	void wait() {
+		// This may be gone before the handler is, so the handler shares the storage
+		auto& storage = *_storage;
 		_descriptor.async_wait(asio::posix::descriptor_base::wait_read,
-							   [weakSelf = weak_from_this()](asio::error_code const& ec) {
+							   within(storage, [weakSelf = weak_from_this(), kept = _storage](asio::error_code const& ec) {
 			auto const self = weakSelf.lock();
 			if (!self || ec) {
 				return;
 			}
 
-			self->_vfs.takeChanges();
+			if (runsOutOfMemory([&self]() { self->_vfs.takeChanges(); })) {
+				self->_hub.forgetEverything();  // Nobody knows what was lost
+			}
 			self->wait();
-		});
+		}));
 	}
 
 private:
 	asio::posix::stream_descriptor	_descriptor;
+	ChangeHub const&				_hub;  //!< Shared by all who hold this
 	kasofs::Vfs&					_vfs;
+	std::shared_ptr<HandlerStorage>	_storage{std::make_shared<HandlerStorage>()};
 };
 
 
@@ -71,7 +80,7 @@ ChangeHub::newsOf(int descriptor) {
 	}
 
 	try {
-		auto news = std::make_shared<TreeNews>(_iocontext, _vfs, descriptor);
+		auto news = std::make_shared<TreeNews>(_iocontext, *this, _vfs, descriptor);
 		news->wait();
 		known = news;
 		return news;
@@ -100,13 +109,26 @@ ChangeHub::writtenByEnded(kasofs::INode::Id id) const {
 }
 
 
+void
+ChangeHub::forgetEverything() const noexcept {
+	for (auto* const feed : _feeds) {
+		feed->onChange({kasofs::ChangeKind::Everything, kasofs::INode::Id{0, 0}});
+	}
+}
+
+
 ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs::User user)
 	: _hub{mv(hub)}
 	, _vfs{vfs}
 	, _user{user}
 {
 	_hub->_feeds.push_back(this);
-	_observer = _vfs.addObserver([this](kasofs::Change const& change) noexcept { onChange(change); });
+	try {
+		_observer = _vfs.addObserver([this](kasofs::Change const& change) noexcept { onChange(change); });
+	} catch (...) {
+		_hub->_feeds.pop_back();  // There will be no destructor to do that
+		throw;
+	}
 }
 
 
@@ -209,12 +231,12 @@ ChangeFeed::onChange(kasofs::Change const& change) noexcept {
 				_order.emplace_back(record, node->second.qid);
 			}
 		}
-
-		if (_listener) {
-			_listener->onNews();
-		}
 	} catch (std::exception const&) {  // No memory: this one can not be told, so everything has to be forgotten
 		forgetAll();
+	}
+
+	if (_listener) {
+		_listener->onNews();
 	}
 }
 

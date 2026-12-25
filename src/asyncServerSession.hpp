@@ -474,6 +474,9 @@ struct AsyncSessionBase
 
 	Result<void> terminate() override = 0;
 
+	/// End the session, as there was no memory to go on. @see guarded
+	void endWithoutMemory();
+
 	void logError(asio::error_code const& ec) const;
 	void logError(Error const& ec) const;
 
@@ -657,7 +660,8 @@ public:
 
 	/**
 	 * End the session. Operations in progress are cancelled: their handlers still run, or are destroyed, later on,
-	 * but no longer use the server, its VFS or the observer, which may be gone by then.
+	 * but no longer use the server, its VFS or the observer, which may be gone by then. It ends even if there is no
+	 * memory: nothing would end it later.
 	 */
 	Result<void> terminate() override {
 		if (_isTerminated) {
@@ -669,9 +673,9 @@ public:
 		_sendDeadline.timer.cancel();
 		abandonWork();
 		_workGuard.reset();
-		resetState();
+		runsOutOfMemory([this]() { resetState(); });
 		_connectionToken.reset();
-		observer().onSessionTerminated(shared_from_this());
+		runsOutOfMemory([this]() { observer().onSessionTerminated(shared_from_this()); });
 
 		asio::error_code ec;
 		if (_isThreadSending) {
@@ -690,6 +694,10 @@ public:
 	}
 
 	void start() override {
+		if (_isTerminated) {  // By the observer that was told of it
+			return;
+		}
+
 		if constexpr (HasHandshake<Socket>::value) {
 			doHandshake();
 		} else {
@@ -707,6 +715,13 @@ public:
 	}
 
 protected:
+
+	/// A handler for an operation of this session, that uses the given storage. @see guarded, within
+	template <size_t Size, typename Handler>
+	auto
+	completion(ReservedStorage<Size>& storage, Handler&& handler) noexcept {
+		return within(storage, guarded(shared_from_this(), Solace::fwd<Handler>(handler)));
+	}
 
 	/// The TCP or Unix socket of the connection.
 	static auto&
@@ -765,24 +780,29 @@ protected:
 		deadline.id += 1;  // A wait that has expired already, but whose handler has yet to run, does not count
 		deadline.wakesAt = deadline.at;
 		deadline.timer.expires_at(*deadline.at);
+		// It does not keep the session alive, so it can not use storage of the session
 		deadline.timer.async_wait([weakSelf = weak_from_this(), this, &deadline, id = deadline.id]
 								  (asio::error_code const& ec) {
-			auto const self = weakSelf.lock();
+			auto self = weakSelf.lock();
 			if (!self || ec || _isTerminated || id != deadline.id) {
 				return;
 			}
 
-			deadline.wakesAt.reset();
-			if (!deadline.at) {
-				return;
-			}
-			if (std::chrono::steady_clock::now() < *deadline.at) {
-				wakeAtDeadline(deadline);
-				return;
-			}
-
-			terminate(makeError(Solace::SystemErrors::TIMEDOUT, "session"));
+			guarded(Solace::mv(self), [this, &deadline]() { onTimer(deadline); })();
 		});
+	}
+
+	void onTimer(Deadline& deadline) {
+		deadline.wakesAt.reset();
+		if (!deadline.at) {
+			return;
+		}
+		if (std::chrono::steady_clock::now() < *deadline.at) {
+			wakeAtDeadline(deadline);
+			return;
+		}
+
+		terminate(makeError(Solace::SystemErrors::TIMEDOUT, "session"));
 	}
 
 	void terminate(Error const& ec) {
@@ -830,7 +850,7 @@ protected:
 	/// Agree on keys and verify the client. There is no 9P before that.
 	void doHandshake() {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
-		_channel.asyncAccept([self = shared_from_this(), this](asio::error_code const& ec) {
+		_channel.asyncAccept(completion(_receiveStorage, [this](asio::error_code const& ec) {
 			if (_isTerminated) {
 				return;
 			}
@@ -842,34 +862,38 @@ protected:
 			_channel.identifyPeer();
 			_client.peer = peerOf(_channel);
 			doRead();
-		});
+		}));
 	}
 
 	/**
 	 * Fill a buffer with what the client sends. If little is missing, more is received than that, for the next call: a
 	 * client can send several small requests at once, and each of them is received in two parts.
+	 * @param handler Need not keep the session alive.
 	 */
 	template <typename Handler>
 	void
 	receive(Solace::MutableMemoryView dest, Handler&& handler) {
 		auto missing = takeReceived(dest);
 		if (missing.empty()) {
-			asio::post(server().iocontext(), [handler = Solace::fwd<Handler>(handler)]() mutable { handler({}); });
+			postWithin(_receiveStorage, server().iocontext(),
+					   guarded(shared_from_this(), [handler = Solace::fwd<Handler>(handler)]() mutable {
+						   handler({});
+					   }));
 		} else if (missing.size() >= _received.size()) {
-			asio::async_read(_channel, asio_buffer(missing), [handler = Solace::fwd<Handler>(handler)]
-							 (asio::error_code const& ec, std::size_t) mutable { handler(ec); });
+			asio::async_read(_channel, asio_buffer(missing),
+							 completion(_receiveStorage, [handler = Solace::fwd<Handler>(handler)]
+										(asio::error_code const& ec, std::size_t) mutable { handler(ec); }));
 		} else {
-			// The handler owns the session, so all of this is still there when it is called
 			asio::async_read(_channel, asio::buffer(_received), asio::transfer_at_least(missing.size()),
-							 [this, missing, handler = Solace::fwd<Handler>(handler)]
-							 (asio::error_code const& ec, std::size_t bytesRead) mutable {
+							 completion(_receiveStorage, [this, missing, handler = Solace::fwd<Handler>(handler)]
+										(asio::error_code const& ec, std::size_t bytesRead) mutable {
 				if (!ec) {
 					std::memcpy(missing.dataAddress(), _received.data(), missing.size());
 					_receivedBegin = missing.size();
 					_receivedEnd = bytesRead;
 				}
 				handler(ec);
-			});
+			}));
 		}
 	}
 
@@ -911,7 +935,7 @@ protected:
 		_receiving = *maybeSlot;
 		_receiving->state = RequestSlot::State::Receiving;
 		receive(Solace::wrapMemory(_headerStorage),  // read fixed-size message header
-				[self = shared_from_this(), this] (asio::error_code const& ec) {
+				[this] (asio::error_code const& ec) {
 					if (_isTerminated) {
 						return;
 					}
@@ -959,6 +983,7 @@ protected:
 		server().buffers().take(size, shared_from_this());
 	}
 
+	/// The pool calls this for any session, so it has a guard of its own.
 	void onBuffer(Result<LentBuffer>&& maybeBuffer) override {
 		if (_isTerminated) {
 			return;
@@ -968,13 +993,15 @@ protected:
 			return;
 		}
 
-		if (_bufferUse == BufferUse::Request) {
-			_receiving->largeRequest = maybeBuffer.moveResult();
-			receivePayload(_bufferHeader);
-		} else {
-			_receiving->largeResponse = maybeBuffer.moveResult();
-			handle(_bufferHeader);
-		}
+		guarded(shared_from_this(), [&]() {
+			if (_bufferUse == BufferUse::Request) {
+				_receiving->largeRequest = maybeBuffer.moveResult();
+				receivePayload(_bufferHeader);
+			} else {
+				_receiving->largeResponse = maybeBuffer.moveResult();
+				handle(_bufferHeader);
+			}
+		})();
 	}
 
 	void readPayload(styxe::MessageHeader header) {
@@ -989,7 +1016,7 @@ protected:
 	void receivePayload(styxe::MessageHeader header) {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
 		auto const payload = _receiving->requestView().slice(0, header.payloadSize());
-		auto	   onPayload = [self = shared_from_this(), this, header](asio::error_code const& ec) {
+		auto	   onPayload = [this, header](asio::error_code const& ec) {
 			if (_isTerminated) {
 				return;
 			}
@@ -1087,19 +1114,17 @@ protected:
 		}
 	}
 
-	void onNews() override {
+	void onNews() noexcept override {
 		if (_isTerminated || _isNewsPosted || !_newsWait) {
 			return;
 		}
 
 		// Not at once: the VFS is in the middle of something, and more changes may follow
-		asio::post(server().iocontext(), [weakSelf = weak_from_this(), this]() {
-			if (auto const self = weakSelf.lock()) {
-				_isNewsPosted = false;
-				sendNews();
-			}
-		});
 		_isNewsPosted = true;
+		postWithin(_newsStorage, server().iocontext(), guarded(shared_from_this(), [this]() {
+			_isNewsPosted = false;
+			sendNews();
+		}));
 	}
 
 	/// Start work, or hold it back: fsync covers the writes that arrived before it, so clients need not wait for those.
@@ -1145,9 +1170,9 @@ protected:
 		auto job = [self = shared_from_this(), this, &slot, &iocontext = server().iocontext()]() mutable {
 			auto outcome = Solace::mv(*slot.work).run(slot.isAbandoned);
 			postWithin(slot.resultStorage, iocontext,
-					   [self = Solace::mv(self), this, &slot, outcome = Solace::mv(outcome)]() mutable {
+					   guarded(Solace::mv(self), [this, &slot, outcome = Solace::mv(outcome)]() mutable {
 						   onWorkDone(slot, Solace::mv(outcome));
-					   });
+					   }));
 		};
 
 		try {
@@ -1236,7 +1261,8 @@ protected:
 			constexpr auto PrefixSize = styxe::ReadResponsePrefix::capacity();
 			_largeResponse			  = {slot.response.slice(0, PrefixSize), &*slot.work->piped,
 										 slot.response.slice(PrefixSize, slot.response.size())};
-			asio::post(server().iocontext(), [self = shared_from_this(), this]() { writeLargeResponse({}); });
+			postWithin(_sendStorage, server().iocontext(),
+					   guarded(shared_from_this(), [this]() { writeLargeResponse({}); }));
 			return;
 		}
 		if (slot.response.size() >= MinPipedSize && canSendOnThread()) {
@@ -1246,9 +1272,9 @@ protected:
 		}
 
 		asio::async_write(_channel, asio_buffer(slot.response),
-				[self = shared_from_this(), this](asio::error_code const& ec, std::size_t /*bytesWriten*/) {
+				completion(_sendStorage, [this](asio::error_code const& ec, std::size_t /*bytesWriten*/) {
 					onResponseSent(ec);
-				});
+				}));
 	}
 
 	/// Whether there are other threads that can send to this connection.
@@ -1297,7 +1323,7 @@ protected:
 				ec = _largeResponse.sendTo(socket);
 			}
 
-			postWithin(_sentStorage, guard.get_executor().context(), [self = Solace::mv(self), this, ec]() {
+			postWithin(_sendStorage, guard.get_executor().context(), guarded(Solace::mv(self), [this, ec]() {
 				_isThreadSending = false;
 				if (_isTerminated) {
 					asio::error_code ignored;
@@ -1305,7 +1331,7 @@ protected:
 				} else {
 					onPartSent(ec);
 				}
-			});
+			}));
 		};
 
 		_isThreadSending = true;
@@ -1321,9 +1347,9 @@ protected:
 	void onPartSent(asio::error_code const& ec) {
 		if (ec == asio::error::would_block || ec == asio::error::try_again) {
 			socketOf(_channel).async_wait(asio::socket_base::wait_write,
-										  [self = shared_from_this(), this](asio::error_code const& waitError) {
+										  completion(_sendStorage, [this](asio::error_code const& waitError) {
 				writeLargeResponse(waitError);
-			});
+			}));
 			return;
 		}
 
@@ -1366,7 +1392,9 @@ private:
 	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
 	PipedMessage			_largeResponse{};  //!< What is left of the first one, if it is large or in a pipe
 	bool					_isThreadSending{false};  //!< Another thread uses the socket and the large response
-	HandlerStorage			_sentStorage;  //!< For that thread to tell that it is done, even without memory
+	OperationStorage		_receiveStorage;  //!< For the handshake, and then for what receives
+	OperationStorage		_sendStorage;  //!< For what sends: one after another, on whatever thread
+	HandlerStorage			_newsStorage;  //!< Used while _isNewsPosted
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	RequestSlot*				_lastWrite{nullptr};  //!< Head of the outstanding writes, newest first
 	/// The payload stays in _receiving until earlier writes (attributes) or all work (version) finish.

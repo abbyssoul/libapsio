@@ -19,6 +19,9 @@
 
 #include <asio/error.hpp>
 
+#include <new>  // std::bad_alloc
+#include <system_error>
+
 
 using namespace Solace;
 using namespace apsio::impl;
@@ -26,14 +29,27 @@ using namespace apsio::impl;
 
 namespace /*anonimous*/ {
 
+/// Text of an error. It is empty if there is no memory for it: that may be the very error that is to be logged.
+String
+textOf(std::error_category const& category, int code) noexcept {
+	try {
+		auto const text = category.message(code);
+		auto maybeString = makeString(text.data(), text.size());
+		if (maybeString) {
+			return maybeString.moveResult();
+		}
+	} catch (std::bad_alloc const&) {  // The code of the error has to do
+	}
+
+	return String{};
+}
+
+
 struct GenericErrorDomain final : public ErrorDomain {
 
     StringView name() const noexcept override { return std::generic_category().name(); }
 
-    String message(int code) const noexcept override {
-        auto const str = std::generic_category().message(code);
-		return makeString(str.data(), str.size()).unwrap();
-    }
+    String message(int code) const noexcept override { return textOf(std::generic_category(), code); }
 };
 
 
@@ -41,24 +57,14 @@ struct SystemErrorDomain final : public ErrorDomain {
 
     StringView name() const noexcept override { return std::system_category().name(); }
 
-    String message(int code) const noexcept override {
-        auto const str = std::system_category().message(code);
-		auto maybeString = makeString(str.data(), str.size());
-
-		return maybeString
-				? maybeString.moveResult()
-				: String{};
-    }
+    String message(int code) const noexcept override { return textOf(std::system_category(), code); }
 };
 
 struct AsioSystemErrorDomain final : public ErrorDomain {
 
     StringView name() const noexcept override { return asio::system_category().name(); }
 
-    String message(int code) const noexcept override {
-        auto const str = asio::system_category().message(code);
-		return makeString(str.data(), str.size()).unwrap();
-    }
+    String message(int code) const noexcept override { return textOf(asio::system_category(), code); }
 };
 
 

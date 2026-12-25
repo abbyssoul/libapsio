@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_FORWARDEDSESSION_HPP
 #define APSIO_SRC_FORWARDEDSESSION_HPP
 
+#include "handlerStorage.hpp"
 #include "tls.hpp"
 
 #include <solace/memoryResource.hpp>
@@ -82,10 +83,20 @@ public:
 	/// End the session: handlers that run later no longer use the server or the observer, which may be gone by then.
 	Result<void> terminate() override;
 
+	/// End the session, as there was no memory to go on. @see guarded
+	void endWithoutMemory();
+
 	/// End the session unless its client is accepted with new settings of the listener.
 	void recheckPeer(TlsContext const& credentials);
 
 private:
+	/// A handler for an operation of this session, that uses the given storage. @see guarded, within
+	template <typename Handler>
+	auto
+	completion(OperationStorage& storage, Handler&& handler) noexcept {
+		return within(storage, guarded(shared_from_this(), Solace::fwd<Handler>(handler)));
+	}
+
 	void connect();
 
 	/// Let the other server have the connection, if it wants to. Otherwise connect to it again, and copy everything.
@@ -108,9 +119,12 @@ private:
 	Solace::uint64							_deadlineId{0};
 	std::chrono::milliseconds				_timeout;  //!< Zero means no limit
 	std::string								_directory;
+	std::string								_backendPath;  //!< Socket of the other server, once the user is known
 	std::shared_ptr<void>					_connectionToken;  //!< Counts the session as a connection of its listener
 	Solace::MemoryResource					_requests;
 	Solace::MemoryResource					_responses;
+	OperationStorage						_requestsStorage;  //!< For what copies requests, and all that comes before
+	OperationStorage						_responsesStorage;
 	bool									_isRefused{false};  //!< Whether the other server did not take the connection
 	int										_handedOver{-1};  //!< The connection, once the other server has it too
 	bool									_isTerminated{false};

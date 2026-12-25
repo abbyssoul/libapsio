@@ -25,11 +25,15 @@
 
 #include "apsio/server.hpp"
 
+#include "handlerStorage.hpp"  // runsOutOfMemory
 #include "pipes.hpp"  // NoSigPipe
 
 #include <solace/utils.hpp>
 
+#include <asio/associated_allocator.hpp>
+#include <asio/bind_allocator.hpp>
 #include <asio/generic/stream_protocol.hpp>
+#include <asio/io_context.hpp>
 #include <asio/local/stream_protocol.hpp>
 #include <asio/post.hpp>
 
@@ -93,18 +97,24 @@ struct GatewaySocket {
 	template <typename Handler>
 	void
 	asyncAccept(Handler&& handler) {
+		auto const allocator = asio::get_associated_allocator(handler);
 		if (!_isGateway) {
-			asio::post(get_executor(), [handler = Solace::fwd<Handler>(handler)]() mutable { handler({}); });
+			// The executor of a socket can stand for any other, and does not use the allocator
+			auto& iocontext = static_cast<asio::io_context&>(get_executor().context());
+			asio::post(iocontext, asio::bind_allocator(allocator, [handler = Solace::fwd<Handler>(handler)]() mutable {
+				handler(asio::error_code{});
+			}));
 			return;
 		}
 
 		_connection.async_wait(asio::socket_base::wait_read,
-							   [this, handler = Solace::fwd<Handler>(handler)](asio::error_code ec) mutable {
-			if (!ec) {
-				ec = takeConnection();
+							   asio::bind_allocator(allocator, [this, handler = Solace::fwd<Handler>(handler)]
+															   (asio::error_code ec) mutable {
+			if (!ec && runsOutOfMemory([&]() { ec = takeConnection(); })) {
+				ec = asio::error::no_memory;
 			}
 			handler(ec);
-		});
+		}));
 	}
 
 	void identifyPeer() noexcept {}  // Known from the beginning
@@ -120,11 +130,13 @@ struct GatewaySocket {
 	template <typename Buffers, typename Handler>
 	void
 	async_read_some(Buffers const& buffers, Handler&& handler) {
-		_connection.async_read_some(buffers, [this, handler = Solace::fwd<Handler>(handler)]
-											 (asio::error_code const& ec, size_t size) mutable {
+		auto const allocator = asio::get_associated_allocator(handler);
+		_connection.async_read_some(buffers,
+									asio::bind_allocator(allocator, [this, handler = Solace::fwd<Handler>(handler)]
+																	(asio::error_code const& ec, size_t size) mutable {
 			// The kernel reports what is no data as this error. The handler, which keeps this alive, was not called yet
 			handler(ec.value() == EIO && _control.is_open() ? endOfData() : ec, size);
-		});
+		}));
 	}
 
 	template <typename Buffers, typename Handler>

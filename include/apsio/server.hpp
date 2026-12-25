@@ -151,7 +151,7 @@ struct Observer {
 	virtual ~Observer();
 
 	/**
-	 * Event handler: A new session has been created by a listener.
+	 * Event handler: A new session has been created by a listener. It starts after this call, unless it is terminated.
 	 * A session keeps itself alive until it is terminated. An observer that stores sessions can terminate them.
 	 * @param listenerInterface Dialstring passed to the listener to identify listener interface. Its text is only
 	 * valid during the call.

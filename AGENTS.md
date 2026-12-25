@@ -26,6 +26,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   An ill-formed request (another dialect's message, or one the session state does not accept, such as a walk
   before attach) closes the connection without a reply. This is the maintainer's security decision: do not turn
   it into `Rerror` replies.
+- Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Wrap
+  handlers of a session in `completion`, or `guarded`, see `src/handlerStorage.hpp`. `noexcept` functions must not
+  allocate, not even for the text of a log message. `test_serverAllocation` checks it: extend it with new operations.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after

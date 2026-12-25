@@ -145,7 +145,10 @@ GatewaySocket::takeConnection() {
 		(address.ss_family == AF_INET || address.ss_family == AF_INET6) && isProtected(descriptor)) {
 		_control = mv(_connection);
 		_connection = next_layer_type{_control.get_executor()};
-		_connection.assign({address.ss_family, IPPROTO_TCP}, descriptor, ec);
+		auto const assign = [&]() { _connection.assign({address.ss_family, IPPROTO_TCP}, descriptor, ec); };
+		if (runsOutOfMemory(assign)) {  // Then the descriptor is still ours to close
+			ec = asio::error::no_memory;
+		}
 	}
 	if (ec) {
 		::close(descriptor);

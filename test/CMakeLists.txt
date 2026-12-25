@@ -48,7 +48,7 @@ add_test(
 # Fault injection replaces the allocation functions of a program and must not affect other tests.
 set(ALLOCATION_TESTS test_bufferAllocation)
 if (NOT WIN32)
-  list(APPEND ALLOCATION_TESTS test_threadAllocation)
+  list(APPEND ALLOCATION_TESTS test_serverAllocation test_threadAllocation)
 endif()
 
 foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
@@ -63,5 +63,9 @@ foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
   add_dependencies(test_${PROJECT_NAME} ${ALLOCATION_TEST})
   add_test(NAME ${ALLOCATION_TEST} COMMAND ${ALLOCATION_TEST})
 endforeach()
+if (NOT WIN32 AND APSIO_WITH_TLS)
+  target_compile_definitions(test_serverAllocation PRIVATE APSIO_WITH_TLS)
+  target_link_libraries(test_serverAllocation PRIVATE OpenSSL::SSL)
+endif()
 # With a shared library, its internals have to be part of the test
 target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp)

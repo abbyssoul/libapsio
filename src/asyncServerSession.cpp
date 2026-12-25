@@ -497,7 +497,10 @@ SessionProtocolHandler::clunk(styxe::Fid fid) {
 void
 SessionProtocolHandler::clunkAll() {
 	while (!_fidToEntry.empty()) {
-		clunk(_fidToEntry.begin()->first);
+		auto const fid = _fidToEntry.begin()->first;
+		if (runsOutOfMemory([&]() { clunk(fid); })) {
+			forget(fid);  // Its file stays if it was to be removed. Others must not be locked out in any case
+		}
 	}
 }
 
@@ -2834,6 +2837,13 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 				logHeader(transition.responseHeader, "←");
 				return transition.response;
 			});
+}
+
+
+void
+AsyncSessionBase::endWithoutMemory() {
+	runsOutOfMemory([this]() { logError(makeError(GenericError::NOMEM, "session")); });
+	terminate();
 }
 
 

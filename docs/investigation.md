@@ -8,6 +8,9 @@ fixed: neither to wait nor to be served allocates any more. The same could happe
 work, and telling that does not allocate any more either. Giving work to another thread takes two small allocations for
 each request. Nothing shows yet that this matters, so it stays as it is.
 
+The server's own thread still allocates in many places. A third of these allocations ended the server for all clients if
+one of them failed. Now that costs at most the connection that it was for.
+
 ## How it was measured
 
 [allocation-probe](allocation-probe/) has the program and its results before
@@ -113,8 +116,58 @@ is two allocations, 112 bytes together, for each request, which also passes two 
 **Measure first:** profile a server that is busy with small reads of files. Only if allocation shows up there is it worth
 trying. Then compare speed and memory with real files, also when a request is cancelled and when the server ends.
 
+## The server's own thread
+
+Here the question is not how often it allocates, but what a failure costs. `test/test_serverAllocation.cpp` serves a
+client, and lets each allocation of this thread fail in turn: first only that one, then that one and all after it, until
+the client is gone. After each, a client that was connected before must still be served, a new one must be accepted, and
+the first one must have got an answer or a closed connection. At the end, the server must be able to stop.
+
+**Before,** on a Unix socket, 24 of the 73 allocations ended the server. A handler threw, the exception left
+`io_context::run`, and apsiod exits then. Requests themselves were guarded already, but not what is around them: to
+accept, to begin a session, to receive, to send and to set timers.
+
+**Now** none does, over a Unix socket, TLS by the kernel and by OpenSSL, and a gateway that copies or hands over: 79 to
+113 allocations each. The number varies a little, as Asio uses memory again. Reading the certificates again is tested in
+the same way.
+
+### Two measures
+
+- **Operations have their storage in advance:** what receives, what sends and what accepts. This is not to save time. An
+  operation such as `asio::async_read` has several steps. If one can not allocate, Asio destroys the handler without
+  calling it, so the session would never learn of it. 512 bytes are enough for each, and the compiler checks that. It
+  takes 1 KiB more for each session.
+- **Handlers have a guard:** `guarded` in `src/handlerStorage.hpp` ends the session if its handler runs out of memory.
+  It lets other exceptions pass, as those are mistakes in the program.
+
+### What else it found
+
+- **Accepting:** `async_accept` allocates for the new connection before it calls the handler. If that failed, nobody could
+  connect any more, even if the exception was caught. Now the listener waits until there is a connection, and then accepts
+  it. On Windows, Asio can not wait for that, and does not allocate there, so it still uses `async_accept`.
+- **The end of a session** must not stop halfway, as it is not tried again. It would leave locks, and count as a
+  connection for ever.
+- **The text of an error** was allocated in a function that is `noexcept`. So to log that there is no memory could end
+  the server. Now such an error is logged with its number only.
+- **To stop watching a file on a disk** allocated in the same way, in `HostFS::unwatch` of libkasofs. A client that has
+  asked for [news about changes](change-news.md) only had to disconnect. This needs the libkasofs with that fix.
+- **News about changes** for which there was no memory was only told together with the next change, or not at all if the
+  kernel had reported it. Now the client is told at once to forget everything.
+- **An observer** is now told of a session before it starts. A session that ended at once was reported as ended first, and
+  then as accepted, so `SimpleServer` and apsiod kept it for ever.
+
+### What it still costs
+
+- The client whose session ends has to connect again. It can not tell if its last request was done.
+- A file that was to be removed when it is closed (`ORCLOSE`) can stay, if there is no memory to look up its name.
+- With no memory at all for a while, new connections are closed, or wait. The listener tries again after 10 ms to 1 s.
+
 ## Not covered
 
-Sockets, timers, TLS, and executors other than these. The server's own thread also allocates in other places while it
-handles requests, and what happens if that fails was not examined. How Asio uses allocators is described in
-[its documentation](https://think-async.com/Asio/asio-1.38.2/doc/asio/overview/core/allocation.html).
+- **Other systems than Linux** are not tested in this way as far as Asio's own allocations go. There, a TLS connection
+  is `asio::ssl::stream`, which uses the storage as well, but nobody has tried what happens if it fails.
+- **Memory that is not from `new`:** a failure of `malloc` in OpenSSL, or in the C library.
+- **Applications:** the handlers of apsiod for signals are its own.
+- **The start:** if there is no memory to begin with, `listen` can throw.
+- Executors other than those above. How Asio uses allocators is described in
+  [its documentation](https://think-async.com/Asio/asio-1.38.2/doc/asio/overview/core/allocation.html).

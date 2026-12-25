@@ -302,13 +302,18 @@ frame is sent. If a handler fails after it began to write, the partial response 
 the format of the dialect.
 
 A handler either completes the response, enters a new session state, or fails in a way that has no response. The last
-closes the connection. So does running out of memory while a request is handled, which ends that session only.
+closes the connection.
+
+So does running out of memory, whatever the session was doing. Other sessions and the listener go on. Operations on a
+socket have their storage in advance, as Asio drops a handler if a later step can not allocate, and the handlers have a
+guard that ends the session. To end it needs no memory. [Allocations](investigation.md#the-servers-own-thread) has the
+reasons, and what it costs.
 
 ## Terminating a session
 
 A session ends when the client disconnects, sends an ill-formed request or exceeds a deadline, or when `terminate` is
 called. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
-with `ORCLOSE`. Then `Observer::onSessionTerminated` is called and the socket is closed.
+with `ORCLOSE`, unless there is no memory to look up its name. Then `Observer::onSessionTerminated` is called and the socket is closed.
 
 Handlers of cancelled operations still run later. They see that the session has ended and touch nothing else.
 
