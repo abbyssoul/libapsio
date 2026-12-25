@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_PIPES_HPP
 #define APSIO_SRC_PIPES_HPP
 
+#include <solace/inplaceVector.hpp>
 #include <solace/memoryView.hpp>
 #include <solace/types.hpp>
 
@@ -97,10 +98,9 @@ private:
 
 	void giveBack(PipedData::Ends pipe, bool isEmpty) noexcept;
 
-	mutable std::mutex				_mutex;
-	PipedData::Ends					_idle[MaxPipes]{};
-	size_t							_idleCount{0};
-	size_t							_count{0};  //!< Pipes in use and idle ones
+	mutable std::mutex									_mutex;
+	Solace::InplaceVector<PipedData::Ends, MaxPipes>	_idle;
+	size_t												_count{0};  //!< Pipes in use and idle ones
 };
 
 

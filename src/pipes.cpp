@@ -73,7 +73,7 @@ PipedData::~PipedData() {
 size_t
 PipePool::idleCount() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
-	return _idleCount;
+	return _idle.size();
 }
 
 
@@ -114,8 +114,8 @@ sendFrom(MemoryView& data, int socket, int flags) noexcept {
 
 
 PipePool::~PipePool() {
-	while (_idleCount) {
-		closeEnds(_idle[--_idleCount]);
+	for (auto const& ends : _idle) {
+		closeEnds(ends);
 	}
 }
 
@@ -124,8 +124,9 @@ std::optional<PipedData>
 PipePool::take() noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	auto ends = PipedData::Ends{};
-	if (_idleCount) {
-		ends = _idle[--_idleCount];
+	if (!_idle.empty()) {
+		ends = *(_idle.end() - 1);
+		_idle.pop_back();
 	} else {
 		int pipe[2];
 		if (_count >= MaxPipes || ::pipe2(pipe, O_CLOEXEC) != 0) {
@@ -147,12 +148,11 @@ PipePool::take() noexcept {
 void
 PipePool::giveBack(PipedData::Ends pipe, bool isEmpty) noexcept {
 	auto const lock = std::lock_guard{_mutex};
-	if (isEmpty) {
-		_idle[_idleCount++] = pipe;
-	} else {
-		closeEnds(pipe);
-		_count -= 1;
+	if (isEmpty && _idle.push_back(pipe).isOk()) {
+		return;
 	}
+	closeEnds(pipe);
+	_count -= 1;
 }
 
 

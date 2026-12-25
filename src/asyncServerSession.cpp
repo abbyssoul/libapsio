@@ -19,6 +19,7 @@
 
 #include <styxe/styxe.hpp>
 
+#include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
@@ -1896,21 +1897,19 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto currentId = from.nodeId;
 		auto linkId = from.linkId;
 
-		if (path.size() > styxe::kMaxWalkElements) {
-			return makeError(GenericError::INVAL, "walk: too many path elements");
-		}
-		StringView names[styxe::kMaxWalkElements];
-		size_t count = 0;
+		InplaceVector<StringView, styxe::kMaxWalkElements> names;
 		for (auto name : path) {
-			names[count++] = name;
+			if (!names.push_back(name)) {
+				return makeError(GenericError::INVAL, "walk: too many path elements");
+			}
 		}
 
 		auto const addQid = [&walked](kasofs::INode::Id id, kasofs::INode const& node) {
 			static_cast<void>(walked.qids.push_back(nodeToQid(id, node)));
 		};
 		auto const isParent = [](StringView name) { return kasofs::Vfs::kParentDir.equals(name); };
-		auto const* const end = names + count;
-		for (auto const* next = names; next != end;) {
+		auto const* const end = names.end();
+		for (auto const* next = names.begin(); next != end;) {
 			if (!isParent(*next)) {  // Walk down as far as possible at once: each walk looks at the node it starts from
 				auto const* const last = std::find_if(next, end, isParent);
 				auto step = vfs.walk(user, currentId, arrayView(next, static_cast<size_t>(last - next)),
