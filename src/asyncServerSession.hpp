@@ -21,9 +21,9 @@
 #include "apsio/server.hpp"
 
 #include "authFile.hpp"
+#include "buffers.hpp"
 #include "changeFeed.hpp"
 #include "hostAccounts.hpp"
-#include "ioThreads.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
 
@@ -39,6 +39,7 @@
 #include <asio/local/stream_protocol.hpp>
 
 #include <asio/executor_work_guard.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
@@ -395,7 +396,7 @@ struct NewsWait {
 };
 
 
-/// A request that is worked on, with its response. The buffers are kept for further requests.
+/// A request that is worked on, with its response. Small buffers are kept for further requests, large ones are lent.
 struct RequestSlot {
 	enum class State {
 		Free,
@@ -412,8 +413,27 @@ struct RequestSlot {
 
 	bool isPending() const noexcept { return state == State::Working || state == State::Waiting; }
 
+	/// Where the request is received.
+	Solace::MutableMemoryView
+	requestView() noexcept { return largeRequest.empty() ? requestBuffer.view() : largeRequest.view(); }
+
+	/// Where the response is written.
+	Solace::MutableMemoryView
+	responseView() noexcept { return largeResponse.empty() ? responseBuffer.view() : largeResponse.view(); }
+
+	/// The request is done. Whatever it has borrowed goes back.
+	void release() noexcept {
+		state = State::Free;
+		response = {};
+		piped.reset();
+		largeRequest.giveBack();
+		largeResponse.giveBack();
+	}
+
 	Solace::MemoryResource	requestBuffer;
 	Solace::MemoryResource	responseBuffer;
+	LentBuffer				largeRequest{};  //!< Used instead of requestBuffer if there is one
+	LentBuffer				largeResponse{};  //!< Used instead of responseBuffer if there is one
 	State					state{State::Free};
 	styxe::Tag				tag{styxe::kNoTag};
 	styxe::Tag				waitsFor{styxe::kNoTag};
@@ -462,6 +482,12 @@ struct AsyncSessionBase :
 	bool
 	isPending(styxe::Tag tag) const noexcept;
 
+	/// Messages up to this size use the buffers of the session. For others, it borrows one.
+	static constexpr styxe::size_type SmallMessageSize = Server::BaseConfig::InitialMessageSize;
+
+	/// At least the size of a read or a write, or of its response, without the data.
+	static constexpr size_t MaxFixedPart = 24;
+
 	/// Largest answer to a read of news.
 	static constexpr styxe::size_type MaxNewsSize = 8192;
 
@@ -481,7 +507,10 @@ struct AsyncSessionBase :
 	std::optional<NewsWait>&
 	newsWait() noexcept { return _newsWait; }
 
-	/// Reads of fewer bytes are copied. That is quicker than to use a pipe, which also takes another thread.
+	/**
+	 * Reads of fewer bytes are copied. That is quicker than to use a pipe, which also takes another thread. For the same
+	 * reason, the thread of the server sends smaller responses itself.
+	 */
 	static constexpr size_t MinPipedSize = 128 * 1024;
 
 	/// A pipe for data that is read, or a null pointer if it has to be copied, as the connection needs it in memory.
@@ -530,9 +559,21 @@ protected:
 	Result<RequestSlot*>
 	findSlot();
 
-	/// Allocate buffers for the largest message that may be received or sent now, unless they are large enough.
+	/// Allocate the small buffers of a slot, unless they are large enough.
 	Result<void>
 	fitBuffers(RequestSlot& slot);
+
+	/// The part of the buffer for a response that may be used: the size negotiated bounds it, whatever writes it.
+	Solace::MutableMemoryView
+	responseSpace(RequestSlot& slot) const noexcept;
+
+	/// Size of the largest request that is accepted now. Before a client has attached, it can not borrow much.
+	size_t
+	largestRequest() const noexcept;
+
+	/// Room that a response needs, or less if it is small in any case.
+	size_t
+	responseSizeOf(styxe::MessageHeader header, Solace::MemoryView payload) const noexcept;
 
 	/// Size of the largest message that may be received or sent now: what was negotiated, if anything was.
 	styxe::size_type
@@ -609,6 +650,11 @@ public:
 		_client.peer = peerOf(_channel);
 	}
 
+	/// Handlers are destroyed without being called if the IO context is. Then this can be all that closes the socket.
+	~AsyncSession() override {
+		asio::error_code ignored;
+		_channel.close(ignored);
+	}
 
 	/**
 	 * End the session. Operations in progress are cancelled: their handlers still run, or are destroyed, later on,
@@ -629,6 +675,13 @@ public:
 		observer().onSessionTerminated(shared_from_this());
 
 		asio::error_code ec;
+		if (_isThreadSending) {
+			// It notices, and then the socket is closed. If that was done now, another connection could get the same
+			// descriptor, and the thread would send the data of this client to that one
+			socketOf(_channel).shutdown(asio::socket_base::shutdown_both, ec);
+			return Solace::Ok();
+		}
+
 		_channel.close(ec);
 		if (ec) {
 			return fromAsioError(ec);
@@ -835,7 +888,7 @@ protected:
 
 	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
 	void doRead() {
-		if (_isTerminated || _receiving || _whenWorkIsDone || _whenWritesAreDone) {
+		if (_isTerminated || _receiving || _isAwaitingBuffer || _whenWorkIsDone || _whenWritesAreDone) {
 			return;
 		}
 
@@ -877,7 +930,7 @@ protected:
 					}
 
 					auto const header = *maybeHeader;
-					if (header.messageSize > maxMessageSize()) {  // Ill-formed: do not wait for the rest of it
+					if (header.messageSize > largestRequest()) {  // Ill-formed: do not wait for the rest of it
 						terminate(makeError(Solace::SystemErrors::MSGSIZE, "request"));
 						return;
 					}
@@ -898,9 +951,45 @@ protected:
 														: isIdle ? _config.idleTimeout : NoDeadline));
 	}
 
+	/**
+	 * Borrow a buffer for a large message, then go on. Until then no other request is read, so that all are handled in
+	 * their order, and each session waits for one buffer at most.
+	 * @param size Size of the message.
+	 * @param dest Where to put the buffer. It stays empty if the message is small.
+	 */
+	template <typename Handler>
+	void
+	borrowBuffer(size_t size, LentBuffer& dest, Handler&& handler) {
+		if (size <= SmallMessageSize) {
+			handler();
+			return;
+		}
+
+		_isAwaitingBuffer = true;
+		server().buffers().take(size, [self = shared_from_this(), this, &dest, handler = Solace::fwd<Handler>(handler)]
+								(Result<LentBuffer>&& maybeBuffer) mutable {
+			if (_isTerminated) {
+				return;
+			}
+			_isAwaitingBuffer = false;
+			if (!maybeBuffer) {
+				terminate(maybeBuffer.getError());
+				return;
+			}
+
+			dest = maybeBuffer.moveResult();
+			handler();
+		});
+	}
+
 	void readPayload(styxe::MessageHeader header) {
+		expectWithin(_receiveDeadline, untilAttached(NoDeadline));  // It is not the client who takes time for a buffer
+		borrowBuffer(header.payloadSize(), _receiving->largeRequest, [this, header]() { receivePayload(header); });
+	}
+
+	void receivePayload(styxe::MessageHeader header) {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
-		auto const payload = _receiving->requestBuffer.view().slice(0, header.payloadSize());
+		auto const payload = _receiving->requestView().slice(0, header.payloadSize());
 		auto onPayload = [self = shared_from_this(), this, header, bytesRead = payload.size()]
 						 (asio::error_code const& ec) {
 			if (_isTerminated) {
@@ -955,7 +1044,13 @@ protected:
 		}
 
 		slot.tag = header.tag;
-		auto maybeOutcome = handleRequest(slot, header, slot.requestBuffer.view().slice(0, payloadSize));
+		auto const payload = slot.requestView().slice(0, payloadSize);
+		borrowBuffer(responseSizeOf(header, payload), slot.largeResponse,
+					 [this, &slot, header, payload]() { handle(slot, header, payload); });
+	}
+
+	void handle(RequestSlot& slot, styxe::MessageHeader header, Solace::MemoryView payload) {
+		auto maybeOutcome = handleRequest(slot, header, payload);
 		if (!maybeOutcome) {
 			terminate(maybeOutcome.getError());
 			return;
@@ -964,7 +1059,7 @@ protected:
 		auto& outcome = *maybeOutcome;
 		slot.response = outcome.response;
 		if (outcome.isHeld) {
-			slot.state = RequestSlot::State::Free;
+			slot.release();
 			sendNews();
 			doRead();
 		} else if (outcome.work) {
@@ -1078,7 +1173,7 @@ protected:
 		};
 
 		try {
-			server().ioThreads().run(Solace::mv(job));
+			asio::post(server().workers().files, Solace::mv(job));
 		} catch (std::exception const&) {
 			terminate(makeError(Solace::GenericError::AGAIN, "no threads for files"));
 		}
@@ -1089,11 +1184,11 @@ protected:
 		for (auto const& slot : _slots) {
 			if (slot->heldWork) {
 				slot->heldWork.reset();
-				slot->state = RequestSlot::State::Free;
+				slot->release();
 			} else if (slot->state == RequestSlot::State::Working) {
 				slot->isAbandoned = true;
 			} else if (slot->state == RequestSlot::State::Waiting) {
-				slot->state = RequestSlot::State::Free;
+				slot->release();
 			}
 		}
 	}
@@ -1113,8 +1208,7 @@ protected:
 		}
 
 		if (slot.isAbandoned) {
-			slot.piped.reset();
-			slot.state = RequestSlot::State::Free;
+			slot.release();
 		} else {
 			auto maybeResponse = finishRequest(slot, reply, Solace::mv(outcome));
 			if (!maybeResponse) {
@@ -1140,6 +1234,7 @@ protected:
 	/// Send a response after those that are to be sent already, and then the ones that wait for it.
 	void sendResponse(RequestSlot& slot) {
 		slot.state = RequestSlot::State::Sending;
+		slot.largeRequest.giveBack();
 		_responses.push_back(&slot);
 		if (_responses.size() == 1) {
 			writeResponse();
@@ -1158,9 +1253,14 @@ protected:
 		auto const& slot = *_responses.front();
 		if (slot.piped) {
 			constexpr auto PrefixSize = styxe::ReadResponsePrefix::capacity();
-			_pipedResponse = {slot.response.slice(0, PrefixSize), slot.piped.get(),
+			_largeResponse = {slot.response.slice(0, PrefixSize), slot.piped.get(),
 							  slot.response.slice(PrefixSize, slot.response.size())};
-			asio::post(server().iocontext(), [self = shared_from_this(), this]() { writePipedResponse({}); });
+			asio::post(server().iocontext(), [self = shared_from_this(), this]() { writeLargeResponse({}); });
+			return;
+		}
+		if (slot.response.size() >= MinPipedSize && canSendOnThread()) {
+			_largeResponse = {slot.response};
+			writeLargeResponse({});
 			return;
 		}
 
@@ -1170,8 +1270,24 @@ protected:
 				});
 	}
 
-	/// Send what the socket takes of a response whose data is in a pipe, and the rest when it takes more.
-	void writePipedResponse(asio::error_code ec) {
+	/// Whether there are other threads that can send to this connection.
+	bool canSendOnThread() noexcept {
+#if defined(__linux__)
+		if (!server().workers().sends) {
+			return false;
+		}
+		if constexpr (HasHandshake<Socket>::value) {
+			return _channel.canSendFromThread();
+		} else {
+			return true;
+		}
+#else
+		return false;
+#endif
+	}
+
+	/// Send what the socket takes of a response that is large or in a pipe, and the rest when it takes more.
+	void writeLargeResponse(asio::error_code ec) {
 		if (_isTerminated) {
 			return;
 		}
@@ -1180,13 +1296,52 @@ protected:
 		if (!ec && !socket.native_non_blocking()) {
 			socket.native_non_blocking(true, ec);
 		}
-		if (!ec) {
-			ec = _pipedResponse.sendTo(socket.native_handle());
+		if (!ec && canSendOnThread()) {
+			sendOnThread();
+			return;
 		}
+
+		onPartSent(ec ? ec : _largeResponse.sendTo(socket.native_handle()));
+	}
+
+	/// Have another thread do what writeLargeResponse does. It never waits for the client.
+	void sendOnThread() {
+		// The IO context has to run until this is done, even if the session has ended meanwhile: the socket is closed then
+		auto job = [self = shared_from_this(), this, socket = socketOf(_channel).native_handle(),
+					guard = asio::make_work_guard(server().iocontext())]() mutable {
+			auto ec = asio::error_code{};
+			if constexpr (HasHandshake<Socket>::value) {
+				ec = _channel.sendFromThread(_largeResponse, socket);
+			} else {
+				ec = _largeResponse.sendTo(socket);
+			}
+
+			asio::post(guard.get_executor(), [self = Solace::mv(self), this, ec]() {
+				_isThreadSending = false;
+				if (_isTerminated) {
+					asio::error_code ignored;
+					_channel.close(ignored);
+				} else {
+					onPartSent(ec);
+				}
+			});
+		};
+
+		_isThreadSending = true;
+		try {
+			asio::post(server().workers().sends, Solace::mv(job));
+		} catch (std::exception const&) {
+			_isThreadSending = false;
+			terminate(makeError(Solace::GenericError::AGAIN, "no threads to send"));
+		}
+	}
+
+	/// Wait until the socket takes more of a large response, unless it was sent whole.
+	void onPartSent(asio::error_code const& ec) {
 		if (ec == asio::error::would_block || ec == asio::error::try_again) {
-			socket.async_wait(asio::socket_base::wait_write,
-							  [self = shared_from_this(), this](asio::error_code const& waitError) {
-				writePipedResponse(waitError);
+			socketOf(_channel).async_wait(asio::socket_base::wait_write,
+										  [self = shared_from_this(), this](asio::error_code const& waitError) {
+				writeLargeResponse(waitError);
 			});
 			return;
 		}
@@ -1204,8 +1359,7 @@ protected:
 		}
 
 		expectWithin(_sendDeadline, NoDeadline);
-		_responses.front()->piped.reset();
-		_responses.front()->state = RequestSlot::State::Free;
+		_responses.front()->release();
 		_responses.pop_front();
 		if (!_responses.empty()) {
 			writeResponse();
@@ -1225,8 +1379,10 @@ private:
 	size_t					_receivedEnd{0};
 	RequestSlot*			_receiving{nullptr};  //!< Request that is received now
 	bool					_isAwaitingRequest{false};  //!< Nothing of the next request has arrived
+	bool					_isAwaitingBuffer{false};  //!< The request received last needs one that is not there yet
 	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
-	PipedMessage			_pipedResponse{};  //!< What is left of the first one, if its data is in a pipe
+	PipedMessage			_largeResponse{};  //!< What is left of the first one, if it is large or in a pipe
+	bool					_isThreadSending{false};  //!< Another thread uses the socket and the large response
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	std::function<void()>	_whenWorkIsDone{};  //!< What the next request, if it has been received, waits for
 	std::function<void()>	_whenWritesAreDone{};  //!< The same, but it only waits for writes
@@ -1274,12 +1430,12 @@ spawnSession(typename Protocol::socket&& channel,
 {
 	logConnection(channel);
 
-	auto& memoryManager = server.memoryManager();
+	auto& buffers = server.buffers();
 	// TODO(abbyssoul): Review memory allocation strategy used
-	// Larger buffers are allocated when a client has negotiated their size, @see AsyncSessionBase::fitBuffers
+	// For large messages, a session borrows a buffer, @see AsyncSession::borrowBuffer
 	auto const bufferSize = std::min(config.maxMessageSize, Server::BaseConfig::InitialMessageSize);
-	auto inBuf  = memoryManager.allocate(bufferSize);
-	auto outBuf = memoryManager.allocate(bufferSize);
+	auto inBuf  = buffers.allocate(bufferSize);
+	auto outBuf = buffers.allocate(bufferSize);
 	if (!inBuf)
 		return inBuf.moveError();
 	if (!outBuf)

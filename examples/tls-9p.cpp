@@ -27,6 +27,7 @@
 #include <solace/posixErrorDomain.hpp>
 
 #include <asio/signal_set.hpp>
+#include <asio/thread_pool.hpp>
 
 #include <csignal>
 #include <functional>
@@ -41,6 +42,10 @@ namespace {
 
 /// Memory for messages of all clients: up to 16 MiB for each client, if it has many requests at a time.
 constexpr Solace::MemoryManager::size_type MaxBufferMemory = 256 * 1024 * 1024;
+
+/// Threads for the server, which starts none itself: some to wait for the disk, and some to encrypt what is large.
+constexpr std::size_t MaxWaitingForDisk = 16;
+constexpr std::size_t MaxSending = 2;
 
 
 /// Allow as many open files as an administrator permits: each file that a client uses takes one or two.
@@ -107,7 +112,10 @@ serve(char const* address, std::string const& directory, char const* domain, cha
 
 	auto memory = Solace::MemoryManager{MaxBufferMemory};
 	asio::io_context iocontext;
-	auto server = apsio::SimpleServer{iocontext, vfs, memory};
+	asio::thread_pool fileThreads{MaxWaitingForDisk};  // After what they work for, so that they end before it does
+	asio::thread_pool sendThreads{MaxSending};
+	auto server = apsio::SimpleServer{iocontext, vfs, memory,
+			apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}};
 	auto maybeListener = server.listen(*endpoint, Solace::mv(config));
 	if (!maybeListener)
 		return maybeListener.moveError();

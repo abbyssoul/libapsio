@@ -1,0 +1,136 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libapsio: buffers for large messages, lent to the sessions that work on one.
+ *	@file		src/buffers.hpp
+ ******************************************************************************/
+#pragma once
+#ifndef APSIO_SRC_BUFFERS_HPP
+#define APSIO_SRC_BUFFERS_HPP
+
+#include "apsio/server.hpp"
+
+#include <solace/memoryManager.hpp>
+#include <solace/memoryResource.hpp>
+
+#include <asio/io_context.hpp>
+
+#include <deque>
+#include <functional>
+#include <memory>
+#include <vector>
+
+
+namespace apsio {
+namespace impl {
+
+struct BufferPool;
+
+/// A buffer that goes back to its pool when it is destroyed. If the pool is gone by then, the memory is freed.
+struct LentBuffer {
+	LentBuffer() noexcept = default;
+	LentBuffer(Solace::MemoryResource&& memory, std::weak_ptr<BufferPool> pool) noexcept;
+	~LentBuffer();
+
+	LentBuffer(LentBuffer&& rhs) noexcept = default;
+	LentBuffer& operator= (LentBuffer&& rhs) noexcept;
+
+	LentBuffer(LentBuffer const&) = delete;
+	LentBuffer& operator= (LentBuffer const&) = delete;
+
+	bool empty() const noexcept { return _memory.empty(); }
+
+	Solace::MutableMemoryView view() noexcept { return _memory.view(); }
+
+	/// Return the memory now, if there is any.
+	void giveBack() noexcept;
+
+private:
+	Solace::MemoryResource		_memory{};
+	std::weak_ptr<BufferPool>	_pool{};
+};
+
+
+/**
+ * Lends buffers for large messages to the sessions of a server. A session has one only while it works on such a message,
+ * so the memory depends on the work in progress, not on the number of clients.
+ *
+ * Without memory, sessions wait in line. As each waits for one buffer at a time, one that wants many does not keep the
+ * others from getting theirs. It is used by the thread of the server only.
+ */
+struct BufferPool : public std::enable_shared_from_this<BufferPool> {
+	using size_type = Solace::MemoryManager::size_type;
+
+	/// Called with a buffer, or an error if there can not be one.
+	using Receiver = std::function<void(Result<LentBuffer>&&)>;
+
+	/// Most memory kept for further messages. To get it from the system each time takes longer than to fill it.
+	static constexpr size_type MaxIdleSize = 32 * 1024 * 1024;
+
+	/// Sizes are multiples of this, so that a buffer fits more than one message.
+	static constexpr size_type SizeStep = 64 * 1024;
+
+	BufferPool(asio::io_context& iocontext, Solace::MemoryManager& memoryManager) noexcept;
+
+	BufferPool(BufferPool const&) = delete;
+	BufferPool& operator= (BufferPool const&) = delete;
+
+	/**
+	 * Get a buffer, now or later.
+	 * @param size Number of bytes needed. The buffer can be larger.
+	 * @param receiver Called at once if there is memory and nobody else waits for some. Otherwise it is called when
+	 * others have given back enough, or with an error if nobody has any and there still is too little.
+	 */
+	void take(size_type size, Receiver receiver);
+
+	/// Allocate memory for something else than a large message. What is kept here is freed if it is needed for that.
+	Result<Solace::MemoryResource>
+	allocate(size_type size) noexcept;
+
+	/// Memory that is kept for further messages.
+	size_type idleSize() const noexcept { return _idleSize; }
+
+	/// Number of buffers that are in use.
+	size_t lentCount() const noexcept { return _lentCount; }
+
+private:
+	friend struct LentBuffer;
+
+	struct Waiting {
+		size_type	size;
+		Receiver	receiver;
+	};
+
+	Result<LentBuffer>
+	tryTake(size_type size);
+
+	void giveBack(Solace::MemoryResource&& memory) noexcept;
+
+	/// Give those who wait what there is, in the order in which they came.
+	void serve();
+
+	asio::io_context&						_iocontext;
+	Solace::MemoryManager&					_memoryManager;
+	std::vector<Solace::MemoryResource>		_idle;  //!< The last one was used last: the processor may still have it cached
+	size_type								_idleSize{0};
+	size_type								_lentSize{0};
+	size_t									_lentCount{0};
+	std::deque<Waiting>						_waiting;
+};
+
+}  // namespace impl
+}  // namespace apsio
+#endif  // APSIO_SRC_BUFFERS_HPP

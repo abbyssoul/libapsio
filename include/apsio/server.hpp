@@ -25,6 +25,7 @@
 #include <solace/optional.hpp>
 #include <solace/posixErrorDomain.hpp>
 
+#include <asio/any_io_executor.hpp>
 #include <asio/io_context.hpp>
 
 #include <chrono>
@@ -81,14 +82,38 @@ struct TlsConfig {
 };
 
 namespace impl {
+struct BufferPool;
 struct ChangeHub;
-struct IoThreads;
 struct LockTable;
 struct PipePool;
 }  // namespace impl
 
 /**
- * Active session esteblished and managed by the server.
+ * Threads of the application that a server may use, such as those of an asio::thread_pool. The library starts none: the
+ * application decides how many there are, and what else they do. Each of these is optional, and both can be the same.
+ * It is better if they are not: slow disks can keep all threads for files waiting, and then nothing large is sent.
+ *
+ * Lifetime: the threads can work for sessions that have ended, or whose server is gone. Join them, or destroy their
+ * pool, while the IO context and the memory manager of the server still exist. Declare the pool after those.
+ */
+struct Workers {
+	/**
+	 * Wait for the content of files, if their driver supports it, @see kasofs::Filesystem::share. Without these, a slow
+	 * disk delays every session.
+	 */
+	asio::any_io_executor	files{};
+
+	/**
+	 * Send large responses, and encrypt them if the kernel does the TLS of the connection. They never wait for a client,
+	 * so there is no use for more of them than processors. Without these, the thread of the server sends everything,
+	 * and small requests of others wait meanwhile. Only used on Linux. If OpenSSL encrypts, the server's thread does it.
+	 */
+	asio::any_io_executor	sends{};
+};
+
+
+/**
+ * Active session established and managed by the server.
  */
 struct Session {
 	virtual ~Session();
@@ -135,7 +160,7 @@ struct Observer {
 	virtual void onSessionAccepted(Solace::DialString listenerInterface, std::shared_ptr<Session> newSession) = 0;
 
 	/**
-	 * Event hadler: An error occured when attempting to accept a new session. The listener goes on accepting.
+	 * Event handler: An error occurred when attempting to accept a new session. The listener goes on accepting.
 	 * @param listenerInterface Dialstring passed to the listener to identify listener interface. Its text is only
 	 * valid during the call.
 	 * @param error Error details.
@@ -153,17 +178,17 @@ struct Observer {
 
 
 /**
- * Server is IPC handler that recieve request and spawns a session with appropriate protocol
+ * Server is IPC handler that receive request and spawns a session with appropriate protocol
  * to handle communications.
  *
  * Threads: a server, its VFS, listeners, sessions and observer share state without synchronization. Run the IO context
- * on one thread, and use all of them only from that thread. The server has threads of its own that only wait for the
- * content of files, if their driver supports it, @see kasofs::Filesystem::share.
+ * on one thread, and use all of them only from that thread. The server starts no threads. It can use some of the
+ * application for what would hold up that one, @see Workers.
  *
  * Lifetime: listeners and sessions refer to the server, the VFS and the observer until they are terminated. Terminate
  * them before any of those is destroyed, @see SimpleServer::terminate. The memory manager must outlive the IO context,
  * as a cancelled operation keeps its session's buffers until its handler runs or is destroyed. The IO context must
- * outlive the server. To destroy the server takes as long as the reads and writes of files that have begun.
+ * outlive the server, and the threads that work for it, @see Workers.
  */
 struct Server {
 
@@ -197,10 +222,11 @@ struct Server {
 
 		/**
 		 * Max size in bytes of a message, its header included. Clients may negotiate a smaller one. Large messages matter
-		 * for speed: a client that waits for each response gets at most this much per round trip. A session has
-		 * two buffers of the size that was negotiated for each request it works on, @see maxRequests. The server's memory
-		 * manager limits them all together: without memory for its first request, a session ends.
-		 * Solace::getSystemHeapMemoryManager allows 16 MiB, which is enough for 7 clients that use this default.
+		 * for speed: a client that waits for each response gets at most this much per round trip. A session has two
+		 * buffers of up to InitialMessageSize for each request it works on, @see maxRequests. For a larger message, it
+		 * borrows one from the server until that is dealt with. The server's memory manager limits them all together:
+		 * a session waits until there is one, and ends if there can not be.
+		 * Solace::getSystemHeapMemoryManager allows 16 MiB, which is enough for about 13 large messages at once.
 		 */
 		Solace::uint32		maxMessageSize{1024 * 1024};
 
@@ -332,19 +358,15 @@ struct Server {
 
 public:
 
-	/// Number of threads that wait for files, unless another one is given.
-	static constexpr Solace::uint16 DefaultIoThreads = 16;
-
 	/**
 	 * Construct a new instance of a server.
 	 * @param iocontext IO context used for communications.
 	 * @param vfs Filesystem to be served by the server instance.
-	 * @param memManager Memory manager used for mmeory allocation.
-	 * @param ioThreads Number of threads that wait for files, for all sessions together. They are started when they are
-	 * first needed. With none, a slow disk delays every session.
+	 * @param memManager Memory manager used for memory allocation.
+	 * @param workers Threads of the application to use. By default the one that runs the IO context does everything.
 	 */
 	Server(asio::io_context& iocontext, kasofs::Vfs& vfs, Solace::MemoryManager& memManager,
-		   Solace::uint16 ioThreads = DefaultIoThreads);
+		   Workers workers = {});
 
 	asio::io_context& iocontext() noexcept { return _iocontext; }
 	asio::io_context const& iocontext() const noexcept { return _iocontext; }
@@ -358,8 +380,11 @@ public:
 	/// Byte-range locks that clients hold on the files served.
 	impl::LockTable& locks() noexcept { return *_locks; }
 
-	/// Threads that wait for files.
-	impl::IoThreads& ioThreads() noexcept { return *_ioThreads; }
+	/// Threads of the application that this server may use.
+	Workers const& workers() const noexcept { return _workers; }
+
+	/// Buffers for large messages.
+	impl::BufferPool& buffers() noexcept { return *_buffers; }
 
 	/// Pipes that carry the content of files to clients without copying it.
 	impl::PipePool& pipes() noexcept { return *_pipes; }
@@ -368,7 +393,7 @@ public:
 	std::shared_ptr<impl::ChangeHub> const& changes() const noexcept { return _changes; }
 
 	/**
-	 * Begin listening for incomming connections using given configuration
+	 * Begin listening for incoming connections using given configuration
 	 * @param endpoint Endpoint to listen on for connections: "tcp:<numeric address>:<port>",
 	 * "tls:<numeric address>:<port>" or "unix:<path>".
 	 * The path of a Unix socket must not exist. It is removed when the listener is terminated.
@@ -390,8 +415,9 @@ private:
 	/// Shared pointer, as it can own a type that is private to the library.
 	std::shared_ptr<impl::LockTable>	_locks;
 	std::shared_ptr<impl::ChangeHub>	_changes;
-	std::shared_ptr<impl::PipePool>		_pipes;  //!< Before the threads, whose work can use it
-	std::shared_ptr<impl::IoThreads>	_ioThreads;
+	std::shared_ptr<impl::PipePool>		_pipes;
+	std::shared_ptr<impl::BufferPool>	_buffers;
+	Workers								_workers;
 };
 
 }  // end of namespace apsio

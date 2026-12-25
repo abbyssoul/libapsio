@@ -170,10 +170,19 @@ TlsStream::read(asio::mutable_buffer buffer, size_t& size, asio::error_code& ec)
 		}
 	}
 
+	// The client can ask for new keys. Nothing may be sent with the old ones after it was told of the new ones
+	auto const lock = canSendFromThread() ? std::unique_lock{*_sending} : std::unique_lock<std::mutex>{};
 	auto const guard = NoSigPipe{};  // It can have to answer
 	ERR_clear_error();
 	errno = 0;
 	return resultOf(SSL_read_ex(_ssl.get(), buffer.data(), buffer.size(), &size), ec);
+}
+
+
+asio::error_code
+TlsStream::sendFromThread(PipedMessage& message, int socket) noexcept {
+	auto const lock = std::lock_guard{*_sending};
+	return message.sendTo(socket);
 }
 
 

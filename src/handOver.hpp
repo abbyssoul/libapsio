@@ -81,6 +81,12 @@ struct GatewaySocket {
 	/// Whether something may be sent past this object.
 	static constexpr bool sendsInKernel() noexcept { return true; }
 
+	/// Whether another thread may send while this one receives. OpenSSL is not involved here.
+	static constexpr bool canSendFromThread() noexcept { return true; }
+
+	static asio::error_code
+	sendFromThread(PipedMessage& message, int socket) noexcept { return message.sendTo(socket); }
+
 	static constexpr bool isEndOfStream(asio::error_code const&) noexcept { return false; }
 
 	/// Find out what the peer wants. The handler has to keep this object alive.

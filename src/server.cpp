@@ -39,14 +39,15 @@ static_assert(std::is_move_assignable_v<Server::Config>);
 static_assert(std::is_move_constructible_v<Server::Config>);
 
 
-Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, uint16 ioThreads)
+Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers)
 	: _iocontext{iocontext}
 	, _memManager{memManager}
 	, _vfs{vfs}
 	, _locks{std::make_shared<impl::LockTable>()}
 	, _changes{std::make_shared<impl::ChangeHub>(iocontext, vfs)}
 	, _pipes{std::make_shared<impl::PipePool>()}
-	, _ioThreads{std::make_shared<impl::IoThreads>(ioThreads)}
+	, _buffers{std::make_shared<impl::BufferPool>(iocontext, memManager)}
+	, _workers{mv(workers)}
 {}
 
 

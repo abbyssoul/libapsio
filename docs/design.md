@@ -10,7 +10,8 @@ sessions and observer share state without locks, so use them only from that thre
 on it too, except for the content of files: a slow one delays every session.
 
 A session reads a request, handles it, sends the response and reads the next one. If a read, write or `fsync` has to wait
-for a disk, one of the server's I/O threads does that, and the session reads the next request at once:
+for a disk, a thread of the application does that, if it gave the server any, and the session reads the next request at
+once:
 
 - **What is handed over:** only `kasofs::SharedContent`, which does not refer to the VFS, and a buffer that nothing else
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
@@ -28,8 +29,27 @@ for a disk, one of the server's I/O threads does that, and the session reads the
 - **`version`** ends the session. Work that has not begun is dropped, the rest is waited for, and nothing but the
   `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun.
 - **A tag that is in use** makes a request ill-formed.
-- **Limits:** a session works on `maxRequests` at once. The server has 16 I/O threads for all sessions unless its
-  constructor is given another number. They start when they are first needed. With 0, it does everything on one thread.
+- **Limits:** a session works on `maxRequests` at once.
+
+### Threads of the application
+
+The library starts no threads. The application decides how many there are, and passes them to the constructor of the
+server as `Workers`: two executors, such as those of an `asio::thread_pool`. Without them, the server does everything on
+its own thread, which is enough for files in memory.
+
+- **`files`** wait for disks, so there can be more of them than processors. apsiod has 16 unless it is told otherwise.
+- **`sends`** send the responses of 128 KiB or more, on Linux. When the kernel encrypts, that is most of the work of a
+  large read, and several processors can share it, while the server's thread goes on with small requests. They never
+  wait for a client: when the socket is full, the server's thread waits for it, and then hands over the rest. When
+  OpenSSL encrypts, its state can not be shared, so the server's thread sends.
+- **Two of them**, because threads that wait for a slow disk would leave none to send. They can still be the same.
+- **Order of a session:** one response is sent at a time, whichever thread sends it.
+- **When a session ends** while a thread sends for it, the socket is shut down at once, but closed only when that thread
+  is done. Its descriptor could otherwise be that of another client by then, who would get the data.
+- **Changed keys:** with TLS 1.3 a client can ask for new keys at any time. OpenSSL answers that while it reads, so
+  reading and sending by a thread exclude each other.
+- **Lifetime:** work refers to the session, the `io_context` and the memory manager. Join the threads, or destroy their
+  pool, before those: declare the pool after them.
 
 Everything else that touches a disk still runs on the server's thread: lookups, listings, `open`, `create`, `rename`,
 attributes and truncation. These are short unless the disk is very slow or not reachable.
@@ -220,19 +240,20 @@ A `kasofs::HostFS`, or any driver that keeps a tree, is mounted in the VFS. What
 
 ### Sending files without copies
 
-A large read of a file on a disk does not need a buffer. On Linux, an I/O thread moves the pages of the file into a pipe
-with `splice`, and the server's thread sends the first bytes of the response, and then the pipe to the socket.
+A large read of a file on a disk does not need a buffer. On Linux, a thread for files moves the pages of the file into
+a pipe with `splice`. Then a thread for sends, or the server's own if there is none, sends the first bytes of the
+response, and then the pipe to the socket.
 
 - **Why a pipe, and not `sendfile`:** the response begins with the size of the data, which is only certain when the data
   is there, as a file can become shorter at any time. It also keeps the disk away from the server's thread.
 - **When:** the driver supports it, 128 KiB or more are there to be read, and nothing but the kernel has to encrypt.
   Smaller reads are quicker with a copy. What does not fit into the pipe is copied too.
-- **Whole:** a response is sent for as long as the socket takes data. When the kernel encrypts, 1 MiB can take more than half
-  a millisecond, and other clients wait. Sending 256 KiB at a time shortened that, but made large reads slower: up to
-  a half over TCP, where nothing is encrypted, and 10-20% with TLS.
+- **Whole:** a response is sent for as long as the socket takes data. When the kernel encrypts, 1 MiB can take more than
+  half a millisecond, and other clients wait, unless there are threads to send. Sending 256 KiB at a time shortened
+  that, but made large reads slower: up to a half over TCP, where nothing is encrypted, and 10-20% with TLS.
 - **Pipes** are shared by all sessions, at most 32 of 1 MiB, as Linux limits their size for each user. Without a free
-  one, an I/O thread copies the data into the buffer of the response. A pipe that still has data when its session ends
-  is closed, never used again.
+  one, a thread for files copies the data into the buffer of the response. A pipe that still has data when its session
+  ends is closed, never used again.
 - **Changes:** the data is that of the file at the time of sending, not of reading. If somebody writes to the file
   meanwhile, a client can get some of the new data, as with NFS.
 - **Writes** are copied. `splice` from the socket to a file saved 15% of the processor time without encryption, but
@@ -272,15 +293,23 @@ Handlers of cancelled operations still run later. They see that the session has 
 ## Resource management
 
 - **Order of destruction.** Listeners and sessions refer to the server, the VFS and the observer. Terminate them before
-  any of those is destroyed: `SimpleServer::terminate` does it, and so does its destructor. Declare the VFS first. The
-  destructor of the server also waits for reads and writes that have begun.
-- **Message buffers** come from the server's `MemoryManager`, two for each request that a session works on at once. They
-  have up to 8 KiB until the client negotiates more, so that a client has to get past the handshake to make the server use
-  more. A session keeps its buffers until it ends. With the defaults that is 2 MiB, and up to 16 MiB for one that had 8
-  requests at once. If there is no memory for one more request, the session waits for one in progress. If there is none
-  even for the first, it ends. The default manager of `SimpleServer` allows 16 MiB together: give it a larger one to
-  serve more than a few clients. The manager must outlive the `io_context`, as a cancelled operation keeps its buffers
-  until its handler is run or destroyed.
+  any of those is destroyed: `SimpleServer::terminate` does it, and so does its destructor. Declare the VFS first.
+  Threads of the application come after the `io_context` and the memory manager, see
+  [Threads of the application](#threads-of-the-application).
+- **Message buffers** come from the server's `MemoryManager`. A session has two of up to 8 KiB for each request that it
+  works on at once, which it keeps. For a larger message it borrows one from the server: for a write until the data is
+  written, and for a read or a listing until the response is sent. So the memory depends on the work in progress, not on
+  the number of clients. The server keeps up to 32 MiB of large buffers for the next messages, unless the memory is
+  needed. Like pipes, they are shared by all sessions: a response only contains what was written for it.
+- **Without memory** for a large message, sessions wait in line until others give some back. Each waits for one buffer at
+  a time and reads no further request meanwhile, so requests stay in order, and a client that sends many does not keep
+  others from their turn. A client that sends or receives slowly keeps a buffer for `requestTimeout` at most. If nobody
+  has any and it still does not fit, the session ends. An eighth of the memory is not lent, for new sessions.
+- **Before a client has attached**, its requests can not be larger than an authentication exchange needs: a larger one
+  ends the connection. So strangers can not take the memory of others.
+- **The limit:** the default manager of `SimpleServer` allows 16 MiB together. Give it a larger one to serve many clients
+  that move large files at once. The manager must outlive the `io_context`, as a cancelled operation keeps its buffers
+  until its handler is run or destroyed. The C library may keep freed memory for the process, to use it again.
 - **Standard containers** hold fids, open files and locks. They allocate as a client uses more of them, up to the
   configured limits. The size of the served files is limited by their driver, and the number of files and directories
   by the `maxNodes` of the VFS. The number of names is not limited: 9P2000.L clients can make many links to one file.

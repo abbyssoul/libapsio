@@ -906,7 +906,7 @@ protected:
 protected:
 
 	/// Whether there are other threads to wait for files.
-	bool hasIoThreads() const noexcept { return _server.ioThreads().isEnabled(); }
+	bool hasFileThreads() const noexcept { return static_cast<bool>(_server.workers().files); }
 
 	Server::BaseConfig const&		config;
 
@@ -1221,7 +1221,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	shareContent(kasofs::File& file, kasofs::Permissions op) {
 		using Shared = std::shared_ptr<kasofs::SharedContent>;
 
-		return hasIoThreads()
+		return hasFileThreads()
 				? file.share(op)
 				: kasofs::Result<Shared>{types::okTag, Shared{}};
 	}
@@ -1290,7 +1290,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 		}
 
-		if (!isLarge || !hasIoThreads()) {  // A large copy would delay all other clients
+		if (!isLarge || !hasFileThreads()) {  // A large copy would delay all other clients
 			auto maybeAtOnce = file.readAtOnce(req.offset, dest);
 			if (!maybeAtOnce)
 				return responseNAK(maybeAtOnce.getError());
@@ -2606,13 +2606,13 @@ AsyncSessionBase::isPending(styxe::Tag tag) const noexcept {
 
 apsio::Result<void>
 AsyncSessionBase::fitBuffers(RequestSlot& slot) {
-	auto const size = maxMessageSize();
+	auto const size = std::min(maxMessageSize(), SmallMessageSize);
 	for (auto* buffer : {&slot.requestBuffer, &slot.responseBuffer}) {
 		if (buffer->view().size() >= size) {
 			continue;
 		}
 
-		auto maybeBuffer = server().memoryManager().allocate(size);
+		auto maybeBuffer = server().buffers().allocate(size);
 		if (!maybeBuffer) {
 			return maybeBuffer.moveError();
 		}
@@ -2620,6 +2620,46 @@ AsyncSessionBase::fitBuffers(RequestSlot& slot) {
 	}
 
 	return Ok();
+}
+
+
+MutableMemoryView
+AsyncSessionBase::responseSpace(RequestSlot& slot) const noexcept {
+	auto space = slot.responseView();
+	return space.slice(0, std::min<size_t>(space.size(), maxMessageSize()));
+}
+
+
+size_t
+AsyncSessionBase::largestRequest() const noexcept {
+	auto const size = size_t{maxMessageSize()};
+	if (isAttached()) {
+		return size;
+	}
+
+	auto const maxProof = size_t{_config.maxExchangeSize} + MaxFixedPart;
+	return std::min(size, std::max<size_t>(SmallMessageSize, maxProof));
+}
+
+
+size_t
+AsyncSessionBase::responseSizeOf(styxe::MessageHeader header, MemoryView payload) const noexcept {
+	auto const isReading = header.type == styxe::messageCodeOf<styxe::Request::Read>()
+			|| header.type == styxe::messageCodeOf<styxe::_9P2000L::Request::ReadDir>();
+	if (header.type == styxe::messageCodeOf<styxe::_9P2000E::Request::ShortRead>()) {
+		return std::min<size_t>(MaxShortReadSize + MaxFixedPart, maxMessageSize());
+	}
+	if (!isReading || !isAttached()) {  // Whatever else is asked for is small
+		return 0;
+	}
+
+	auto fid = uint32{0};
+	auto offset = uint64{0};
+	auto count = uint32{0};
+	auto reader = ByteReader{payload};
+	auto const isRead = reader.readLE(fid) && reader.readLE(offset) && reader.readLE(count);
+
+	return isRead ? std::min<size_t>(size_t{count} + MaxFixedPart, maxMessageSize()) : 0;
 }
 
 
@@ -2648,7 +2688,7 @@ AsyncSessionBase::prepareNews() {
 		return Ok();
 	}
 
-	auto maybeBuffer = server().memoryManager().allocate(size);
+	auto maybeBuffer = server().buffers().allocate(size);
 	if (!maybeBuffer) {
 		return maybeBuffer.moveError();
 	}
@@ -2712,7 +2752,7 @@ apsio::Result<RequestOutcome>
 AsyncSessionBase::handleRequest(RequestSlot& slot, styxe::MessageHeader header, MemoryView payload) {
 	auto payloadReader = ByteReader{payload};
 	// The size negotiated bounds every response, whatever writes it
-	auto responseWriter = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};
+	auto responseWriter = ByteWriter{responseSpace(slot)};
 
 	try {
 		auto maybeTransition = [&]() {
@@ -2768,7 +2808,7 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 		}
 
 		auto const prefix = (*maybePrefix).data();
-		auto response = slot.responseBuffer.view().slice(0, prefix.size() + inBuffer);
+		auto response = responseSpace(slot).slice(0, prefix.size() + inBuffer);
 		auto written = response.write(prefix);
 		if (!written) {
 			return written.moveError();
@@ -2780,7 +2820,7 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 		return Ok(MemoryView{response});
 	}
 
-	auto writer = ByteWriter{slot.responseBuffer.view().slice(0, maxMessageSize())};
+	auto writer = ByteWriter{responseSpace(slot)};
 	auto visiter = StyxeRequestVisiter{slot.tag, writer, *handler, server(), _config, _client, *this};
 	return visiter.finish(reply, mv(outcome))
 			.then([this](SessionStateTransition const& transition) {

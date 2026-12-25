@@ -145,12 +145,13 @@ PipePool::giveBack(PipedData::Ends pipe, bool isEmpty) noexcept {
 
 asio::error_code
 PipedMessage::sendTo(int socket) noexcept {
-	auto const hasMore = data->size > 0 || !tail.empty();
+	auto const isPiped = data && data->size > 0;
+	auto const hasMore = isPiped || !tail.empty();
 	if (auto const ec = sendFrom(head, socket, hasMore ? MSG_MORE : 0)) {
 		return ec;
 	}
 
-	if (data->size > 0) {
+	if (isPiped) {
 		auto const guard = NoSigPipe{};
 		while (data->size > 0) {
 			auto const flags = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | (tail.empty() ? 0 : SPLICE_F_MORE);

@@ -23,6 +23,7 @@
 #include "asio_utils.hpp"
 #include "asyncServerSession.hpp"
 #include "authFile.hpp"
+#include "buffers.hpp"
 #include "hostUser.hpp"
 #include "tempDirectory.hpp"
 
@@ -34,7 +35,9 @@
 
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
+#include <asio/thread_pool.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
@@ -45,11 +48,13 @@
 #include <cstdlib>  // std::system
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>  // std::bad_alloc
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -60,6 +65,7 @@
 
 #ifndef _WIN32
 #include <sys/resource.h>  // setrlimit
+#include <sys/socket.h>  // socketpair
 #include <sys/stat.h>  // chmod
 #include <unistd.h>  // dup
 #endif
@@ -581,15 +587,28 @@ constexpr uint32 RamFsCapacity = 64 * 1024;
 
 
 struct TestSession : public ::testing::Test {
-	static constexpr uint16 IoThreads = 2;
+	static constexpr uint16 FileThreads = 2;
+
+	/// @param sendsOnThread Whether the server has another thread to send large responses.
+	explicit TestSession(bool sendsOnThread = false) {
+		if (sendsOnThread) {
+			_sendThread.emplace(1);
+			_server.emplace(_iocontext, _vfs, getSystemHeapMemoryManager(),
+							Workers{_fileThreads.get_executor(), (*_sendThread).get_executor()});
+		} else {
+			_server.emplace(_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{_fileThreads.get_executor(), {}});
+		}
+	}
 
 	void TearDown() override {
-		_server.terminate();
+		server().terminate();
 		_iocontext.poll();
 	}
 
 	/// Start listening. With 'createsFiles', a 9P create of a regular file makes a RamFS node.
-	void listen(bool createsFiles = true) { listen(_server, createsFiles); }
+	void listen(bool createsFiles = true) { listen(server(), createsFiles); }
+
+	SimpleServer& server() noexcept { return *_server; }
 
 	void listen(SimpleServer& server, bool createsFiles) {
 		auto maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(RamFsCapacity);
@@ -692,7 +711,9 @@ struct TestSession : public ::testing::Test {
 protected:
 	asio::io_context	_iocontext;
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0755}};
-	SimpleServer		_server{_iocontext, _vfs, getSystemHeapMemoryManager(), IoThreads};
+	asio::thread_pool	_fileThreads{FileThreads};
+	std::optional<asio::thread_pool>	_sendThread;
+	std::optional<SimpleServer>			_server;
 	std::shared_ptr<Server::ConnectionListener>	_listener;
 
 	TempDirectory		_directory;
@@ -2303,7 +2324,7 @@ TEST_F(TestSession, timersDoNotOutliveTheServer) {
 	auto client = connect();
 	EXPECT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid})));
 
-	_server.terminate();
+	server().terminate();
 	auto const begin = std::chrono::steady_clock::now();
 	_iocontext.restart();
 	_iocontext.run_for(std::chrono::seconds{10});  // Returns when nothing is left to wait for
@@ -2426,6 +2447,18 @@ struct TestSlowDisk : public TestSession {
 		} else {
 			EXPECT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
 		}
+		return client;
+	}
+
+	static constexpr styxe::size_type LargeMessageSize = 1024 * 1024;
+	static constexpr uint32 LargeCount = 500000;  //!< Only one of these fits into 1 MiB, beside what is left for others
+
+	/// The same, with a client that can receive large messages.
+	Client openLarge() {
+		auto client = Client{_iocontext, _socketPath, styxe::kProtocolVersion, LargeMessageSize};
+		EXPECT_TRUE(is<styxe::Response::Attach>(client.attach("owner", {}, LargeMessageSize)));
+		EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "slow")));
+		EXPECT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
 		return client;
 	}
 
@@ -2586,7 +2619,7 @@ TEST_F(TestSlowDisk, sessionCanEndWhileAttributesWait) {
 	client.post(setTime(1234));
 	runServer();
 	_disk->waitFor(1);
-	_server.terminate();
+	server().terminate();
 	_disk->release({1});
 	runServer();
 	EXPECT_TRUE(client.isClosed());
@@ -2655,7 +2688,7 @@ TEST_F(TestSlowDisk, numberOfRequestsAtOnceIsLimited) {
 
 TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 	static auto memory = MemoryManager{3 * MaxMessageSize};  // Two buffers for one request, and half of another
-	SimpleServer server{_iocontext, _vfs, memory};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
 	listen(server, true);
 	auto client = open();
 	beginRead(client, 1);
@@ -2671,9 +2704,124 @@ TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 	runServer();
 }
 
+TEST_F(TestSlowDisk, sessionsWaitForLargeBuffersInLine) {
+	static auto memory = MemoryManager{LargeMessageSize};
+	{
+		SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+		listen(server, true);
+		auto first = openLarge();
+		auto second = openLarge();
+		auto third = openLarge();
+		auto small = open();
+		first.post(styxe::Request::Read{2, 1, LargeCount});
+		runServer();
+		_disk->waitFor(1);
+
+		second.post(styxe::Request::Read{2, 2, LargeCount});
+		second.post(styxe::Request::Stat{RootFid});
+		runServer();
+		third.post(styxe::Request::Read{2, 3, LargeCount});
+		runServer();
+		EXPECT_FALSE(second.hasResponse());  // Not even the second one: requests are handled in order
+		EXPECT_EQ(1U, server.buffers().lentCount());
+		EXPECT_TRUE(isAnswering(small));
+		EXPECT_TRUE(isAnswering(first));
+
+		_disk->release({1});
+		EXPECT_EQ(std::string(LargeCount, '1'), receiveData(first));
+		runServer();
+		_disk->waitFor(2);
+		EXPECT_FALSE(_disk->hasBegun(3));
+		EXPECT_TRUE(is<styxe::Response::Stat>(second.receive()));
+
+		_disk->release({2, 3});
+		EXPECT_EQ(std::string(LargeCount, '2'), receiveData(second));
+		EXPECT_EQ(std::string(LargeCount, '3'), receiveData(third));
+		runServer();
+		EXPECT_EQ(0U, server.buffers().lentCount());
+		server.terminate();
+		runServer();
+	}
+	EXPECT_EQ(0U, memory.size());
+}
+
+TEST_F(TestSlowDisk, clientsThatLeaveDoNotKeepOthersWaiting) {
+	static auto memory = MemoryManager{LargeMessageSize};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	listen(server, true);
+	auto last = openLarge();
+	{
+		auto first = openLarge();
+		auto second = openLarge();
+		first.post(styxe::Request::Read{2, 1, LargeCount});
+		runServer();
+		_disk->waitFor(1);
+		second.post(styxe::Request::Read{2, 2, LargeCount});
+		runServer();
+		last.post(styxe::Request::Read{2, 3, LargeCount});
+		runServer();
+	}
+	runServer();
+
+	_disk->release({1, 2, 3});
+	EXPECT_EQ(std::string(LargeCount, '3'), receiveData(last));
+	runServer();
+	EXPECT_EQ(0U, server.buffers().lentCount());
+	server.terminate();
+	runServer();
+}
+
+TEST_F(TestSlowDisk, serverCanEndWhileSessionsWaitForBuffers) {
+	static auto memory = MemoryManager{LargeMessageSize};
+	{
+		SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+		listen(server, true);
+		auto first = openLarge();
+		auto second = openLarge();
+		first.post(styxe::Request::Read{2, 1, LargeCount});
+		runServer();
+		_disk->waitFor(1);
+		second.post(styxe::Request::Read{2, 2, LargeCount});
+		runServer();
+		EXPECT_EQ(1U, server.buffers().lentCount());
+
+		server.terminate();
+		EXPECT_TRUE(second.isClosed());
+	}
+	_disk->release({1});
+	for (int i = 0; i < 1000 && memory.size() > 0; ++i) {  // The thread needs a moment to notice
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		_iocontext.restart();
+		_iocontext.poll();
+	}
+	EXPECT_EQ(0U, memory.size());
+	EXPECT_FALSE(_disk->hasBegun(2));
+}
+
+TEST_F(TestSlowDisk, withoutMemoryForALargeMessageSessionEnds) {
+	static auto memory = MemoryManager{LargeCount};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	listen(server, true);
+	auto client = openLarge();
+	auto other = openLarge();
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Read{2, 1, LargeCount}));
+	EXPECT_TRUE(isAnswering(other));
+	server.terminate();
+	runServer();
+}
+
+TEST_F(TestSlowDisk, strangersCanNotBorrowLargeBuffers) {
+	listen();
+	auto client = Client{_iocontext, _socketPath, styxe::kProtocolVersion, LargeMessageSize};
+	ASSERT_TRUE(is<styxe::Response::Version>(client.negotiate(styxe::kProtocolVersion, LargeMessageSize)));
+	byte const header[] = {0, 0, 2, 0, 104, 1, 0};  // An attach of 128 KiB
+	client.send(wrapMemory(header));
+	EXPECT_TRUE(client.isClosed());
+}
+
 TEST_F(TestSlowDisk, atLeastOneRequestIsNeeded) {
 	_config.maxRequests = 0;
-	EXPECT_TRUE(_server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}}, mv(_config)).isError());
+	EXPECT_TRUE(server().listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}}, mv(_config)).isError());
 }
 
 TEST_F(TestSlowDisk, newSessionWaitsForTheOldOne) {
@@ -2718,7 +2866,7 @@ TEST_F(TestSlowDisk, serverCanEndDuringWork) {
 	auto client = std::unique_ptr<Client>{};
 	auto release = std::thread{};
 	{
-		SimpleServer server{_iocontext, _vfs};
+		SimpleServer server{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{_fileThreads.get_executor(), {}}};
 		listen(server, true);
 		client = std::make_unique<Client>(open());
 		beginRead(*client, 1);
@@ -2776,7 +2924,7 @@ TEST_F(TestSlowDisk, waitingClientIsNotIdle) {
 }
 
 TEST_F(TestSlowDisk, withoutThreadsTheServerDoesTheWork) {
-	SimpleServer server{_iocontext, _vfs, getSystemHeapMemoryManager(), 0};
+	SimpleServer server{_iocontext, _vfs};
 	listen(server, true);
 	auto client = open();
 	EXPECT_EQ("SSSS", readAll(client, 2, 4));
@@ -3507,6 +3655,7 @@ struct CurrentUser final : public Auth::Strategy {
 
 
 struct TestDiskSession : public TestSession {
+	using TestSession::TestSession;
 
 	void SetUp() override {
 		fs::create_directory(_disk);
@@ -3582,8 +3731,10 @@ TEST_F(TestDiskSession, linuxFilesAreThoseOfTheDisk) {
 	EXPECT_LT(0U, std::get<styxe::_9P2000L::Response::StatFS>(stats).blocks);
 }
 
-/// Reads that are large enough for the server not to copy the data.
-struct TestLargeReads : public TestDiskSession {
+/// Reads that are large enough for the server not to copy the data. The parameter tells whether another thread sends.
+struct TestLargeReads : public TestDiskSession, public ::testing::WithParamInterface<bool> {
+	TestLargeReads() : TestDiskSession{GetParam()} {}
+
 	static constexpr styxe::size_type LargeMessageSize = 1024 * 1024;
 	static constexpr uint32 MaxCount = LargeMessageSize - 11;
 
@@ -3616,7 +3767,7 @@ struct TestLargeReads : public TestDiskSession {
 };
 
 
-TEST_F(TestLargeReads, haveTheContentOfTheFile) {
+TEST_P(TestLargeReads, haveTheContentOfTheFile) {
 	auto const content = pattern(3 * 1024 * 1024 + 123, 1);
 	put("big", content);
 	auto client = openFile("big");
@@ -3632,22 +3783,22 @@ TEST_F(TestLargeReads, haveTheContentOfTheFile) {
 		}
 	}
 #if defined(__linux__)
-	EXPECT_LT(0U, _server.pipes().idleCount());  // They were used
+	EXPECT_LT(0U, server().pipes().idleCount());  // They were used
 #endif
 }
 
-TEST_F(TestLargeReads, smallFilesNeedNoPipe) {
+TEST_P(TestLargeReads, smallFilesNeedNoPipe) {
 	auto const content = pattern(4096, 7);
 	put("small", content);
 	auto client = openFile("small");
 	EXPECT_TRUE(content == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
-	EXPECT_EQ(0U, _server.pipes().idleCount());
+	EXPECT_EQ(0U, server().pipes().idleCount());
 
 	put("small", pattern(1024 * 1024, 8));  // It has grown since it was opened
 	EXPECT_TRUE(pattern(1024 * 1024, 8).substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
 }
 
-TEST_F(TestLargeReads, filesCanHaveMoreThanTheirSize) {
+TEST_P(TestLargeReads, filesCanHaveMoreThanTheirSize) {
 	auto maybeDriver = kasofs::HostFS::make("/proc/self");
 	ASSERT_TRUE(maybeDriver.isOk());
 	auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
@@ -3662,7 +3813,7 @@ TEST_F(TestLargeReads, filesCanHaveMoreThanTheirSize) {
 	EXPECT_EQ(0U, dataOf(client.call(styxe::Request::Read{2, 0, MaxCount})).find("Name:"));
 }
 
-TEST_F(TestLargeReads, requestsArriveTogether) {
+TEST_P(TestLargeReads, requestsArriveTogether) {
 	auto const content = pattern(1024 * 1024, 9);
 	put("big", content);
 	auto client = openFile("big");
@@ -3695,7 +3846,7 @@ TEST_F(TestLargeReads, requestsArriveTogether) {
 	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
 }
 
-TEST_F(TestLargeReads, manyAtOnceForASlowClient) {
+TEST_P(TestLargeReads, manyAtOnceForASlowClient) {
 	constexpr size_t NRequests = 24;  // More than the server works on at once
 	constexpr uint32 Count = 300000;
 	auto const content = pattern(NRequests * Count, 2);
@@ -3721,7 +3872,7 @@ TEST_F(TestLargeReads, manyAtOnceForASlowClient) {
 	}
 }
 
-TEST_F(TestLargeReads, nothingIsLeftForOthersWhenAClientIsGone) {
+TEST_P(TestLargeReads, nothingIsLeftForOthersWhenAClientIsGone) {
 	auto const secret = std::string(4 * 1024 * 1024, 'S');
 	auto const content = pattern(4 * 1024 * 1024, 3);
 	put("secret", secret);
@@ -3750,31 +3901,31 @@ TEST_F(TestLargeReads, nothingIsLeftForOthersWhenAClientIsGone) {
 	}
 }
 
-TEST_F(TestLargeReads, withoutAPipeDataIsCopied) {
+TEST_P(TestLargeReads, withoutAPipeDataIsCopied) {
 	auto const content = pattern(1024 * 1024, 4);
 	put("big", content);
 	std::vector<std::shared_ptr<impl::PipedData>> all;
-	while (auto pipe = _server.pipes().take()) {
+	while (auto pipe = server().pipes().take()) {
 		all.push_back(mv(pipe));
 	}
 	EXPECT_GE(impl::PipePool::MaxPipes, all.size());
 
 	auto client = openFile("big");
 	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->call(styxe::Request::Read{2, 0, MaxCount})));
-	EXPECT_EQ(0U, _server.pipes().idleCount());
+	EXPECT_EQ(0U, server().pipes().idleCount());
 
 	auto const count = all.size();
 	all.clear();
-	EXPECT_EQ(count, _server.pipes().idleCount());
+	EXPECT_EQ(count, server().pipes().idleCount());
 }
 
-TEST_F(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
+TEST_P(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
 	auto const disk = std::make_shared<SlowFs::Disk>();
 	auto const maybeFs = _vfs.registerFilesystem<CachedFs>(disk);
 	ASSERT_TRUE(maybeFs.isOk());
 	ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "cached", *maybeFs, 0, Owner, kasofs::FilePermissions{0666}).isOk());
 	std::vector<std::shared_ptr<impl::PipedData>> all;
-	while (auto pipe = _server.pipes().take()) {
+	while (auto pipe = server().pipes().take()) {
 		all.push_back(mv(pipe));
 	}
 
@@ -3792,22 +3943,119 @@ TEST_F(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
 	EXPECT_EQ("", dataOf(client.call(styxe::Request::Read{2, CachedFs::FileSize, MaxCount})));
 }
 
-TEST_F(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
-	auto pipe = _server.pipes().take();
+TEST_P(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
+	auto pipe = server().pipes().take();
 	if (!pipe) {
 		GTEST_SKIP() << "Not supported by this system";
 	}
 	ASSERT_EQ(1, ::write(pipe->input(), "x", 1));
 	pipe->size = 1;
 	pipe.reset();
-	EXPECT_EQ(0U, _server.pipes().idleCount());
+	EXPECT_EQ(0U, server().pipes().idleCount());
 
-	pipe = _server.pipes().take();
+	pipe = server().pipes().take();
 	ASSERT_TRUE(pipe != nullptr);
 	pipe->isBroken = true;
 	pipe.reset();
-	EXPECT_EQ(0U, _server.pipes().idleCount());
+	EXPECT_EQ(0U, server().pipes().idleCount());
 }
+
+INSTANTIATE_TEST_SUITE_P(ByServer, TestLargeReads, ::testing::Values(false));
+INSTANTIATE_TEST_SUITE_P(ByThread, TestLargeReads, ::testing::Values(true));
+
+
+#if defined(__linux__)
+
+/// The only thread that sends does nothing until it is told to.
+struct TestSendThread : public TestLargeReads {
+	void SetUp() override {
+		TestLargeReads::SetUp();
+		asio::post(*_sendThread, [told = _mayGoOn.get_future().share()]() { told.wait(); });
+	}
+
+	void TearDown() override {
+		goOn();
+		TestLargeReads::TearDown();
+	}
+
+	void goOn() {
+		if (!_goesOn) {
+			_goesOn = true;
+			_mayGoOn.set_value();
+		}
+	}
+
+	/// Let the server work until it has given a response to the thread.
+	void requestLarge(Client& client) {
+		client.post(styxe::Request::Read{2, 0, MaxCount});
+		_iocontext.run_for(std::chrono::milliseconds{50});
+	}
+
+	std::promise<void>	_mayGoOn;
+	bool				_goesOn{false};
+};
+
+TEST_P(TestSendThread, onlyDelaysLargeResponses) {
+	auto const content = pattern(1024 * 1024, 11);
+	put("big", content);
+	auto client = openFile("big");
+	auto other = openFile("big");
+	requestLarge(*client);
+	EXPECT_FALSE(client->hasResponse());
+	EXPECT_TRUE(content.substr(5, 100) == dataOf(other->call(styxe::Request::Read{2, 5, 100})));
+	EXPECT_FALSE(client->hasResponse());
+
+	goOn();
+	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->receive()));
+}
+
+TEST_P(TestSendThread, copiesAreSentByItToo) {
+	auto const content = pattern(1024 * 1024, 12);
+	put("big", content);
+	std::vector<std::shared_ptr<impl::PipedData>> all;
+	while (auto pipe = server().pipes().take()) {
+		all.push_back(mv(pipe));
+	}
+
+	auto client = openFile("big");
+	requestLarge(*client);
+	EXPECT_FALSE(client->hasResponse());
+	goOn();
+	EXPECT_TRUE(content.substr(0, MaxCount) == dataOf(client->receive()));
+}
+
+TEST_P(TestSendThread, descriptorIsNotUsedAgainWhileItMaySend) {
+	put("secret", std::string(1024 * 1024, 'S'));
+	auto client = openFile("secret");
+	requestLarge(*client);
+	server().terminate();
+	EXPECT_TRUE(client->isClosed());  // The client does not have to wait for the thread
+
+	// If the socket was closed now, one of these would have its number, and get the data
+	int pairs[16][2];
+	for (auto& pair : pairs) {
+		ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+	}
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::milliseconds{20});
+	EXPECT_FALSE(_iocontext.stopped());
+
+	goOn();
+	_iocontext.run_for(std::chrono::seconds{5});
+	EXPECT_TRUE(_iocontext.stopped());  // The socket is closed, and nothing is left to do
+	for (auto const& pair : pairs) {
+		char probe;
+		EXPECT_EQ(-1, ::read(pair[0], &probe, 1));
+		EXPECT_EQ(-1, ::read(pair[1], &probe, 1));
+		::close(pair[0]);
+		::close(pair[1]);
+	}
+}
+
+INSTANTIATE_TEST_SUITE_P(ByThread, TestSendThread, ::testing::Values(true));
+
+#endif  // __linux__
+
 
 TEST_F(TestDiskSession, qidsBelongToTheFiles) {
 	put("a", "1");
@@ -4146,7 +4394,7 @@ TEST_F(TestDiskSession, nothingWaitsForChangesAfterTheSession) {
 		runServer();
 	}
 	runServer();
-	_server.terminate();
+	server().terminate();
 	_iocontext.restart();
 	_iocontext.run_for(std::chrono::seconds{5});
 	EXPECT_TRUE(_iocontext.stopped());

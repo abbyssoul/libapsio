@@ -193,7 +193,18 @@ Then use any 9P client, such as `9p` of [plan9port](https://9fans.github.io/plan
 Stop the server with Ctrl-C: it closes its sessions and removes the socket.
 
 A server, its VFS, listeners and sessions are not synchronized: run the `io_context` on one thread, and use them only
-from that thread. The server starts threads of its own to wait for files.
+from that thread.
+
+The library starts no threads. A server of files on a disk should be given some, or a slow disk delays every client. The
+application makes the pools, and decides how many threads there are:
+```c++
+asio::io_context iocontext;
+asio::thread_pool fileThreads{16};  // Wait for the disk
+asio::thread_pool sendThreads{4};   // Send large responses, and encrypt them if the kernel does the TLS
+auto server = apsio::SimpleServer{iocontext, vfs, memory,
+		apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}};
+```
+Both are optional, see [Execution model](docs/design.md#execution-model).
 
 See [examples](examples/README.md) for servers that serve files named on their command line, or serve over TLS.
 

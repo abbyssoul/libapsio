@@ -101,11 +101,11 @@ private:
 };
 
 
-/// Sends a message whose middle part is in a pipe. It can stop at any byte when the socket takes no more, and continue.
+/// Sends a message, whose middle part can be in a pipe. It can stop at any byte when the socket is full, and continue.
 struct PipedMessage {
 	Solace::MemoryView	head;
-	PipedData*			data{nullptr};
-	Solace::MemoryView	tail;
+	PipedData*			data{nullptr};  //!< If there is one
+	Solace::MemoryView	tail{};
 
 	/**
 	 * Send as much as possible without waiting.

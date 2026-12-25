@@ -21,6 +21,7 @@
 #include <apsio/simpleServer.hpp>    // Class being tested.
 
 #include "asio_utils.hpp"
+#include "buffers.hpp"
 #include "forwardedSession.hpp"
 #include "handOver.hpp"
 #include "pipes.hpp"
@@ -37,6 +38,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
 #include <asio/ssl.hpp>
+#include <asio/thread_pool.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
@@ -228,6 +230,13 @@ struct TlsClient {
 			}
 			rest = rest.slice(part.size(), rest.size());
 		}
+
+		return receiveResponse();
+	}
+
+	/// Wait for a response, which is in 'payload' then.
+	/// @return Its type, or 0 if the connection was closed.
+	byte receiveResponse() {
 		if (!receive(styxe::headerSize())) {
 			return 0;
 		}
@@ -307,6 +316,12 @@ private:
 
 
 struct TestTls : public ::testing::Test {
+	/// @param sendsOnThreads Whether the server has other threads to send large responses.
+	explicit TestTls(bool sendsOnThreads = false)
+		: _apsio{_iocontext, _vfs, getSystemHeapMemoryManager(),
+				 Workers{_threads.get_executor(),
+						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}}}
+	{}
 
 	void SetUp() override {
 		_server.writeTo(file("server.crt"), file("server.key"));
@@ -398,7 +413,8 @@ struct TestTls : public ::testing::Test {
 
 	asio::io_context	_iocontext;
 	kasofs::Vfs			_vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0777}};
-	SimpleServer		_apsio{_iocontext, _vfs};
+	asio::thread_pool	_threads{4};
+	SimpleServer		_apsio;
 
 	TlsConfig							_tls;
 	std::string							_forwardTo;
@@ -696,7 +712,7 @@ TEST_F(TestTls, serverCanEndDuringHandshake) {
 	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 }
 
-TEST_F(TestTls, memoryForLargeMessagesIsTakenWhenNegotiated) {
+TEST_F(TestTls, memoryForLargeMessagesIsOnlyBorrowed) {
 	listen();
 	auto const mine = issueFor(_me);
 	auto const& memory = getSystemHeapMemoryManager();
@@ -707,7 +723,11 @@ TEST_F(TestTls, memoryForLargeMessagesIsTakenWhenNegotiated) {
 	EXPECT_LE(memory.size() - before, 2 * Server::BaseConfig::InitialMessageSize);
 
 	ASSERT_EQ(Outcome::Attached, client.attach(_me, LargeMessage));
-	EXPECT_GE(memory.size() - before, 2 * LargeMessage);
+	EXPECT_LE(memory.size() - before, 2 * Server::BaseConfig::InitialMessageSize);
+
+	expectLargeMessagesAreServed();
+	EXPECT_EQ(0U, _apsio.buffers().lentCount());
+	EXPECT_LE(LargeMessage, _apsio.buffers().idleSize());  // It was used, and is kept for anybody
 }
 
 void
@@ -787,15 +807,23 @@ hasKernelTls() {
 }
 
 
-/// Serves files of a disk. The parameter tells whether the kernel may encrypt.
-struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<bool> {
+/// Who encrypts, and who sends.
+struct Sender {
+	bool	isKernel;
+	bool	isThread;
+};
+
+/// Serves files of a disk.
+struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<Sender> {
+	TestTlsFiles() : TestTls{GetParam().isThread} {}
+
 	void SetUp() override {
-		if (GetParam() && !hasKernelTls()) {
+		if (GetParam().isKernel && !hasKernelTls()) {
 			GTEST_SKIP() << "The kernel has no TLS: sudo modprobe tls";
 		}
 
 		TestTls::SetUp();
-		_tls.usesKernel = GetParam();
+		_tls.usesKernel = GetParam().isKernel;
 		_strategy = std::make_unique<AnyoneIsMe>();
 		std::filesystem::create_directory(file("disk"));
 		auto maybeDriver = kasofs::HostFS::make(asView(file("disk")));
@@ -851,7 +879,8 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 		}
 	}
 #if !defined(OPENSSL_NO_KTLS)
-	EXPECT_EQ(GetParam(), _apsio.pipes().idleCount() > 0);  // What is not encrypted by the kernel must not be spliced
+	// What is not encrypted by the kernel must not be spliced
+	EXPECT_EQ(GetParam().isKernel, _apsio.pipes().idleCount() > 0);
 #else
 	EXPECT_EQ(0U, _apsio.pipes().idleCount());
 #endif
@@ -906,7 +935,7 @@ TEST_P(TestTlsFiles, keysCanBeChanged) {
 	expectRead(*client, 0, LargeMessage);
 	ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
 	auto const isAlive = client->isAlive();
-	if (!GetParam()) {
+	if (!GetParam().isKernel) {
 		EXPECT_TRUE(isAlive);
 	}
 	if (isAlive) {  // Not every kernel and OpenSSL can do it. Then the connection ends, but nothing else happens
@@ -916,8 +945,42 @@ TEST_P(TestTlsFiles, keysCanBeChanged) {
 	expectRead(*openFile(), 0, LargeMessage);
 }
 
-INSTANTIATE_TEST_SUITE_P(Kernel, TestTlsFiles, ::testing::Values(true));
-INSTANTIATE_TEST_SUITE_P(Library, TestTlsFiles, ::testing::Values(false));
+TEST_P(TestTlsFiles, keysCanBeChangedWhileDataIsSent) {
+	for (int i = 0; i < 10; ++i) {
+		auto client = openFile();
+		byte buffer[256];
+		auto writer = ByteWriter{wrapMemory(buffer)};
+		for (styxe::Tag tag = 1; tag <= 5; ++tag) {
+			auto request = styxe::RequestWriter{writer, tag};
+			request << styxe::Request::Read{2, 0, LargeMessage};
+			ASSERT_TRUE(request.finish().isOk());
+		}
+		auto const requests = writer.viewWritten();
+		auto const last = requests.size() / 5 * 4;
+		ASSERT_TRUE(client->send(requests.slice(0, last)));
+		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{i % 4});
+		ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
+		if (!client->send(requests.slice(last, requests.size()))) {  // The new keys go with this
+			continue;
+		}
+
+		// As with keysCanBeChanged, the connection may end. But what arrives is good
+		int count = 0;
+		while (count < 5 && client->receiveResponse() == styxe::messageCodeOf<styxe::Response::Read>()) {
+			ASSERT_EQ(LargeMessage - 11 + sizeof(uint32), client->payloadSize);
+			ASSERT_EQ(0, memcmp(_content.data(), client->payload() + sizeof(uint32), LargeMessage - 11));
+			++count;
+		}
+		if (!GetParam().isKernel) {
+			EXPECT_EQ(5, count);
+		}
+	}
+}
+
+INSTANTIATE_TEST_SUITE_P(Kernel, TestTlsFiles, ::testing::Values(Sender{true, false}));
+INSTANTIATE_TEST_SUITE_P(KernelOnThreads, TestTlsFiles, ::testing::Values(Sender{true, true}));
+INSTANTIATE_TEST_SUITE_P(Library, TestTlsFiles, ::testing::Values(Sender{false, false}));
+INSTANTIATE_TEST_SUITE_P(LibraryOnThreads, TestTlsFiles, ::testing::Values(Sender{false, true}));
 
 #endif  // __linux__
 
@@ -930,6 +993,8 @@ namespace {
 
 /// A TLS endpoint that passes connections on, and the server of one user.
 struct TestForwarding : public TestTls {
+	using TestTls::TestTls;
+
 	void SetUp() override {
 		TestTls::SetUp();
 		_forwardTo = file("sockets");
@@ -958,11 +1023,18 @@ struct TestForwarding : public TestTls {
 	bool	_takesConnections{false};
 };
 
-/// The parameter tells whether the server of the user takes the connections of its clients over.
-struct TestForwardingTo : public TestForwarding, public ::testing::WithParamInterface<bool> {
+/// The server of a user, and whether it uses other threads to send.
+struct Backend {
+	bool	takesConnections;
+	bool	sendsOnThreads;
+};
+
+struct TestForwardingTo : public TestForwarding, public ::testing::WithParamInterface<Backend> {
+	TestForwardingTo() : TestForwarding{GetParam().sendsOnThreads} {}
+
 	void SetUp() override {
 		TestForwarding::SetUp();
-		_takesConnections = GetParam();
+		_takesConnections = GetParam().takesConnections;
 	}
 };
 
@@ -1071,8 +1143,9 @@ TEST_P(TestForwardingTo, stalledHandshakeIsEnded) {
 	EXPECT_TRUE(idle.isAlive());  // Only the server of the user limits how long it can be idle
 }
 
-INSTANTIATE_TEST_SUITE_P(Copies, TestForwardingTo, ::testing::Values(false));
-INSTANTIATE_TEST_SUITE_P(HandsOver, TestForwardingTo, ::testing::Values(true));
+INSTANTIATE_TEST_SUITE_P(Copies, TestForwardingTo, ::testing::Values(Backend{false, false}));
+INSTANTIATE_TEST_SUITE_P(HandsOver, TestForwardingTo, ::testing::Values(Backend{true, false}));
+INSTANTIATE_TEST_SUITE_P(HandsOverToThreads, TestForwardingTo, ::testing::Values(Backend{true, true}));
 
 TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
 	_tls.usesKernel = false;  // The server of the user does not answer an offer to take the connection

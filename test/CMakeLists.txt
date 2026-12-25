@@ -3,6 +3,7 @@ set(TEST_SOURCE_FILES
         ci/teamcity_gtest.cpp
         main_gtest.cpp
         test_auth.cpp
+        test_buffers.cpp
         test_hostAccounts.cpp
         test_lockTable.cpp
         test_regularFs.cpp

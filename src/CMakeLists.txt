@@ -8,6 +8,7 @@ set(SOURCE_FILES
     handOver.cpp
     hostAccounts.cpp
     lockTable.cpp
+    buffers.cpp
     pipes.cpp
     server.cpp
     simpleServer.cpp

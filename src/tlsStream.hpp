@@ -21,12 +21,15 @@
 #ifndef APSIO_SRC_TLSSTREAM_HPP
 #define APSIO_SRC_TLSSTREAM_HPP
 
+#include "pipes.hpp"  // PipedMessage
+
 #include <solace/utils.hpp>
 
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl.hpp>
 
 #include <memory>
+#include <mutex>
 
 
 namespace apsio {
@@ -63,6 +66,12 @@ struct TlsStream {
 
 	/// Whether the kernel decrypts what is received from the socket.
 	bool receivesInKernel() const noexcept { return _receivesInKernel; }
+
+	/// Whether another thread may send while this one receives. OpenSSL can not do that, so the kernel has to do both.
+	bool canSendFromThread() const noexcept { return _sendsInKernel && _receivesInKernel; }
+
+	/// Send what the socket takes of a message. This is for another thread, if canSendFromThread.
+	asio::error_code sendFromThread(PipedMessage& message, int socket) noexcept;
 
 	/// Whether another process can go on with the socket: the kernel does all the work, and nothing was received yet.
 	bool canBeHandedOver() const noexcept {
@@ -161,6 +170,7 @@ private:
 
 	next_layer_type					_socket;
 	std::unique_ptr<SSL, Deleter>	_ssl;
+	std::unique_ptr<std::mutex>		_sending{std::make_unique<std::mutex>()};  //!< Held to send, or to change keys
 	bool							_sendsInKernel{false};
 	bool							_receivesInKernel{false};
 };
@@ -172,6 +182,8 @@ struct TlsStream : public asio::ssl::stream<asio::ip::tcp::socket> {
 
 	static constexpr bool sendsInKernel() noexcept { return false; }
 	static constexpr bool receivesInKernel() noexcept { return false; }
+	static constexpr bool canSendFromThread() noexcept { return false; }
+	static asio::error_code sendFromThread(PipedMessage&, int) noexcept { return asio::error::operation_not_supported; }
 	static constexpr bool canBeHandedOver() noexcept { return false; }
 };
 
