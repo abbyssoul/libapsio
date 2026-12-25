@@ -49,5 +49,7 @@ What it does not promise:
 
 `selectProtocol` in `src/asyncServerSession.cpp` has the names. Tests are in `test/test_session.cpp`:
 `announcesPromisesThatAreAskedFor`, `requestsSentTogetherTakeEffectInOrder`, `requestsThatFollowAFailedWalkAreErrors`,
-`clunkDoesNotBreakAnEarlierRead`, `syncCoversWritesThatArrivedBefore` and `attributesChangeAfterWritesThatArrivedBefore`.
+`clunkDoesNotBreakAnEarlierRead`, `syncCoversWritesThatArrivedBefore`, `attributesChangeAfterWritesThatArrivedBefore` and
+`requestsAfterThemFindWhatTheyLeave`. The last one is about files that another thread creates, renames and removes: the
+server reads the next request when that is done.
 libapsio keeps this order for every client, also for those that do not ask, and for `Twstat` too.

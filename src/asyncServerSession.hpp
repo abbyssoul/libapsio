@@ -222,6 +222,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		, _treeHold{vfs.hold(id)}
 		, _locks{locks}
 		, _lockSession{locks.newSession()}
+		, _attachment{changes->attach()}
 		, _feed{tellsChanges() ? std::make_unique<ChangeFeed>(changes, vfs, user) : nullptr}
 	{
 		hashFid(fid, FidEntry{id, id, kasofs::NoLink});
@@ -338,6 +339,7 @@ private:
 	std::unordered_map<styxe::Fid, OpenedFile>	_openedNodes;
 	std::unordered_set<styxe::Fid>					_removeOnClunk;
 
+	ChangeHub::Attachment							_attachment;
 	std::unique_ptr<ChangeFeed>						_feed;
 	std::optional<styxe::Fid>						_changesFid;
 };
@@ -363,11 +365,26 @@ static_assert(std::is_move_constructible_v<SessionHandler>);
 
 
 /**
+ * An operation on names, or to open a file: what can wait for the disk. The session does nothing else until it is
+ * finished, as further requests can depend on it.
+ */
+struct NamesWork {
+	virtual ~NamesWork() = default;
+
+	/// Do it, on any thread.
+	virtual void run() noexcept = 0;
+
+	/// Finish it for a session that has ended, and has nobody to answer: other clients have to be told.
+	virtual void finishEnded() = 0;
+};
+
+
+/**
  * One file operation. The slot owns the work and both buffers until the worker posts its result.
  * The driver shares the file across clunks. Only this request owns its pipe, through the last send.
  */
 struct FileWork {
-	enum class Reply { Read, Write, FSync };
+	enum class Reply { Read, Write, FSync, Names };
 	using Outcome = Result<Solace::uint64>;
 
 	/// Consume the file reference on the worker, even on cancellation or a driver exception.
@@ -380,6 +397,7 @@ struct FileWork {
 	Solace::MemoryView					   data{};	   //!< Write from the request buffer
 	std::optional<PipedData>			   piped{};	   //!< First part of a large read
 	std::optional<kasofs::INode::Id>	   written{};  //!< Notify watchers even if a write only partly succeeded
+	std::unique_ptr<NamesWork>			   names{};	   //!< Instead of all of the above
 };
 
 
@@ -446,6 +464,7 @@ struct RequestSlot {
 	std::atomic<bool>		isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	std::optional<FileWork> work{};				 //!< Only the worker uses the content and pipe until completion
 	RequestSlot*			priorWrite{nullptr};  //!< Previous outstanding write, for writes and fsyncs only
+	ReservedMemory			ownMemory{};  //!< Of the slot itself. The first one is counted with its session
 	HandlerStorage			resultStorage;  //!< The worker has to be able to tell that it is done, even without memory
 };
 
@@ -554,6 +573,10 @@ protected:
 	Result<bool>
 	writeNews();
 
+	/// Finish work on names after the session has ended.
+	void
+	finishEnded(RequestSlot& slot);
+
 	/// Tell other clients that a write was made. After the session has ended, the VFS is not used.
 	void
 	tellOfWrite(kasofs::INode::Id id, bool hasEnded);
@@ -567,6 +590,10 @@ protected:
 	/// A slot for the next request, or nullptr if one of those in use has to become free first.
 	Result<RequestSlot*>
 	findSlot();
+
+	/// What findSlot returns if there is no memory for one.
+	Result<RequestSlot*>
+	withoutSlot(Error&& reason) const;
 
 	/// Allocate the small buffers of a slot, unless they are large enough.
 	Result<void>
@@ -635,6 +662,18 @@ struct HasHandshake<Socket, std::void_t<decltype(&Socket::identifyPeer)>> : std:
 
 /// Bytes that were written to a socket and that its peer has not acknowledged, or 0 if the system does not tell.
 int unacknowledgedSize(asio::detail::socket_type socket) noexcept;
+
+#if defined(__linux__)
+/// Longest delay of an acknowledgement in microseconds, TCP_DELACK_MAX_US. Few C libraries have it yet.
+inline constexpr int AckDelayOption = 46;
+#endif
+
+/**
+ * Acknowledge what arrives next without delay, on systems where prepareConnection can not limit the delay. The kernel
+ * forgets this when data flows the other way, so it has to be asked for after each response. It helps less than a limit:
+ * the kernel only does it for a few packets after a pause.
+ */
+void acknowledgeAtOnce(asio::detail::socket_type socket) noexcept;
 
 
 template<typename ProtocolType>
@@ -926,7 +965,7 @@ protected:
 
 	/// Wait for the next request, unless that is done already, or as many as allowed are worked on.
 	void doRead() {
-		if (_isTerminated || _receiving) {
+		if (_isTerminated || _receiving || _isNamesWorkPending) {
 			return;
 		}
 
@@ -1102,6 +1141,7 @@ protected:
 			sendNews();
 			doRead();
 		} else if (outcome.work) {
+			_isNamesWorkPending = (outcome.work->names != nullptr);
 			startWorkInOrder(slot, Solace::mv(*outcome.work));
 			doRead();
 		} else if (outcome.sendAfter) {
@@ -1217,9 +1257,13 @@ protected:
 			tellOfWrite(*written, _isTerminated);
 		}
 		if (_isTerminated) {
+			finishEnded(slot);
 			return;
 		}
 
+		if (slot.work->names) {
+			_isNamesWorkPending = false;
+		}
 		_workCount -= 1;
 		if (_workCount == 0) {
 			_workGuard.reset();
@@ -1274,6 +1318,21 @@ protected:
 			return _channel.isHandedOver();
 		} else {
 			return !std::is_same_v<Socket, asio::local::stream_protocol::socket>;
+		}
+	}
+
+	/**
+	 * Whether the kernel decrypts what arrives. It hands over whole records only, and one is larger than what a client
+	 * may send after a pause. The client then waits for an acknowledgement, which the kernel delays by 40 ms, as nobody
+	 * has read anything.
+	 */
+	bool needsWholeRecords() const noexcept {
+		if constexpr (requires { _channel.isHandedOver(); }) {
+			return _channel.isHandedOver();
+		} else if constexpr (requires { _channel.receivesInKernel(); }) {
+			return _channel.receivesInKernel();
+		} else {
+			return false;
 		}
 	}
 
@@ -1415,6 +1474,9 @@ protected:
 		}
 
 		expectWithin(_sendDeadline, NoDeadline);
+		if (needsWholeRecords()) {
+			acknowledgeAtOnce(socketOf(_channel).native_handle());
+		}
 		server().sendGate()->onWritten(*this);
 		_responses.front()->release();
 		_responses.pop_front();
@@ -1445,6 +1507,7 @@ private:
 	OperationStorage		_receiveStorage;  //!< For the handshake, and then for what receives
 	OperationStorage		_sendStorage;  //!< For what sends: one after another, on whatever thread
 	HandlerStorage			_newsStorage;  //!< Used while _isNewsPosted
+	bool					_isNamesWorkPending{false};  //!< No request is received until it is done
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	RequestSlot*				_lastWrite{nullptr};  //!< Head of the outstanding writes, newest first
 	/// The payload stays in _receiving until earlier writes (attributes) or all work (version) finish.

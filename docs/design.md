@@ -7,7 +7,7 @@ I/O. This document follows a connection from the configuration of the server to 
 
 A `Server` runs on one `asio::io_context`, which must be run by **one thread**. The server, its VFS, listeners,
 sessions and observer share state without locks, so use them only from that thread. Drivers and account lookups run
-on it too, except for the content of files: a slow one delays every session.
+on it too, except for the content and the names of files: a slow one delays every session.
 
 A session reads a request, handles it, sends the response and reads the next one. If a read, write or `fsync` has to wait
 for a disk, a thread of the application does that, if it gave the server any, and the session reads the next request at
@@ -17,17 +17,22 @@ once:
   uses meanwhile. A driver without `share`, such as `RamFS`, is used on the server's thread. So is data that the kernel
   has in memory already, as handing it over would take longer than to read it, unless it is 128 KiB or more: to copy that
   would delay all other clients.
+- **Names too:** to open, create, link, rename or remove a file waits for the disk in the same way, for example when the
+  journal of the file system is busy. A thread does that with a `kasofs::Vfs::Operation`, and the server's thread
+  finishes it: it alone uses the tables of the VFS. The session reads no further request until then, as the next one is
+  to find what this one leaves. Other sessions go on, and so do reads and writes that began earlier.
 - **Without a copy:** a read of 128 KiB or more from a disk goes through a pipe to the socket, see
   [Sending files without copies](#sending-files-without-copies).
-- **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for a
-  response first. `fsync` waits for the writes of the session that arrived before it. So do requests that change attributes, as a
-  late write would change the time again, and until then nothing after them is read: one slow write can hold up the
-  session this way, but only for clients that did not wait for it. Everything else takes effect in the order of arrival,
-  so a client can send `walk`, `open`, `read` and `clunk` of a new fid together, in one round trip. A client can ask
-  whether this holds, see [ordered requests](ordered-requests.md).
+- **Order:** responses are sent as they become ready. A client that needs an order between reads and writes waits for
+  a response first. `fsync` waits for the writes of the session that arrived before it. So do requests that change
+  attributes, as a late write would change the time again, and until then nothing after them is read: one slow write
+  can hold up the session this way, but only for clients that did not wait for it. Everything else takes effect in the
+  order of arrival, so a client can send `walk`, `open`, `read` and `clunk` of a new fid together, in one round trip.
+  A client can ask whether this holds, see [ordered requests](ordered-requests.md).
 - **`flush`** cancels nothing: it is answered after the request it names, as 9P allows.
 - **`version`** ends the session. Work that has not begun is dropped, the rest is waited for, and nothing but the
-  `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun.
+  `version` is answered. A disconnect drops work in the same way, so a late write can only be one that had begun. Work on
+  names is not dropped: it was asked for in order. Other clients are told of it as usual.
 - **A tag that is in use** makes a request ill-formed.
 - **Limits:** a session works on `maxRequests` at once.
 
@@ -73,8 +78,13 @@ its own thread, which is enough for files in memory.
 - **Lifetime:** work refers to the session, the `io_context` and the memory manager. Join the threads, or destroy their
   pool, before those: declare the pool after them.
 
-Everything else that touches a disk still runs on the server's thread: lookups, listings, `open`, `create`, `rename`,
-attributes and truncation. These are short unless the disk is very slow or not reachable.
+Everything else that touches a disk still runs on the server's thread: lookups, listings, and changes of attributes,
+which include the size. So do `wstat`, the short requests of 9P2000.e, and the removal of a file that was opened with
+`ORCLOSE`. These are short unless the disk is very slow or not reachable.
+
+To close a file can take as long as to remove it: the disk frees a removed file only when nobody uses it any more. The
+driver is not part of this library, so the application has to give `kasofs::HostFS::make` a function that closes files on
+its threads. Without one, that is done on the server's thread.
 
 ## Configuration
 
@@ -312,6 +322,13 @@ client has acknowledged nearly everything, or after half a second, so slow clien
 take a response begins with the turn. Responses that wait are in the memory of the server, within its limit, and not in
 that of the sockets.
 
+The system delays the acknowledgement of what arrives by 40 ms or more, in case there is an answer to send it with. A
+client that has paused can send about 14 KiB at first, and then waits for it. So 40 ms would be added to every large
+write after a pause, and to handshakes. `prepareConnection` limits the delay to 2 ms, which needs Linux 6.15. On older
+ones, the server asks for quick acknowledgements after each response when the kernel decrypts, which helps less: the
+kernel does that for a few packets only. When the server is so busy that answers take longer than 2 ms, there are more
+packets, which costs up to 8% of the smallest requests.
+
 A handler either completes the response, enters a new session state, or fails in a way that has no response. The last
 closes the connection.
 
@@ -343,10 +360,12 @@ Handlers of cancelled operations still run later. They see that the session has 
   a time and reads no further request meanwhile, so requests stay in order, and a client that sends many does not keep
   others from their turn. A client that sends or receives slowly keeps a buffer for `requestTimeout` at most. If nobody
   has any and it still does not fit, the session ends. An eighth of the memory is not lent, for new sessions.
-- **A session counts its own size** too, and what OpenSSL has for it: about 55 KiB for a TLS client that has one request
-  at a time, 27 KiB for others. The manager does not allocate that, so `BufferPool::reserve` only keeps account. Sessions
-  can take up to seven eighths of the limit. Then new ones are refused, so that there is something left for large
-  messages. Open files, and the data that waits in sockets, are not counted.
+- **A session counts its own size** too, and what OpenSSL has for it. A TLS client is about 60 KiB when it has connected,
+  and 76 KiB once a request was worked on by another thread, as the session has room to receive the next one meanwhile.
+  Others are 27 and 43 KiB. The manager does not allocate all of that, so `BufferPool::reserve` only keeps account.
+  `TestTlsFiles.memoryOfSessionsIsCounted` compares it with what is really allocated. Sessions can take up to seven
+  eighths of the limit. Then new ones are refused, and those that exist work on fewer requests at once, so that there is
+  something left for large messages. Open files, and the data that waits in sockets, are not counted.
 - **Before a client has attached**, its requests can not be larger than an authentication exchange needs: a larger one
   ends the connection. So strangers can not take the memory of others.
 - **The limit:** the default manager of `SimpleServer` allows 16 MiB together. Give it a larger one to serve many clients

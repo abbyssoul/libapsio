@@ -310,6 +310,25 @@ setTcpOption([[maybe_unused]] asio::ip::tcp::socket& connection, [[maybe_unused]
 #endif
 }
 
+
+/**
+ * Do not let clients wait for acknowledgements for long. After a pause, one can send about 14 KiB, less than a record of
+ * TLS. If more has to follow for the server to have anything to read or answer, it waits for the acknowledgement, which
+ * systems delay by 40 ms or more in case there is an answer to send it with.
+ */
+void
+limitAckDelay([[maybe_unused]] asio::ip::tcp::socket& connection) noexcept {
+#if defined(__linux__)
+	// The least that is possible depends on how often the clock of the kernel ticks. Before Linux 6.15, nothing is
+	for (int const microseconds : {2000, 8000, 20000}) {
+		if (::setsockopt(connection.native_handle(), IPPROTO_TCP, apsio::impl::AckDelayOption, &microseconds,
+						 sizeof(microseconds)) == 0) {
+			break;
+		}
+	}
+#endif
+}
+
 }  // anonymous namespace
 
 
@@ -318,6 +337,7 @@ apsio::impl::prepareConnection(asio::ip::tcp::socket& connection) noexcept {
 	asio::error_code ignored;  // The peer may be gone already
 	connection.set_option(asio::ip::tcp::no_delay{true}, ignored);
 	connection.set_option(asio::socket_base::keep_alive{true}, ignored);
+	limitAckDelay(connection);
 	// By default, the system waits for two hours. On Windows it still does
 #if defined(TCP_KEEPIDLE)
 	setTcpOption(connection, TCP_KEEPIDLE, KeepAliveIdle);

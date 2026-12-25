@@ -2744,6 +2744,39 @@ TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 	runServer();
 }
 
+/// Without that, sessions that need a large buffer would end when the others have many requests in progress
+TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
+	static auto memory = MemoryManager{LargeMessageSize};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	listen(server, true);
+	auto large = openLarge();
+	auto others = std::vector<Client>{};
+	for (int i = 0; i < 8; ++i) {
+		others.push_back(open());
+	}
+	for (auto& client : others) {
+		for (uint16 i = 0; i < _config.maxRequests; ++i) {
+			client.post(styxe::Request::Read{2, 1, 4});
+		}
+		runServer();
+	}
+	EXPECT_GT(memory.size() + server.buffers().reservedSize(), LargeMessageSize / 4 * 3);
+
+	large.post(styxe::Request::Read{2, 2, 60000});
+	runServer();
+	EXPECT_EQ(1U, server.buffers().lentCount());
+	_disk->release({1, 2});
+	EXPECT_EQ(std::string(60000, '2'), receiveData(large));
+	for (auto& client : others) {
+		for (uint16 i = 0; i < _config.maxRequests; ++i) {
+			EXPECT_EQ("1111", receiveData(client));
+		}
+	}
+
+	server.terminate();
+	runServer();
+}
+
 TEST_F(TestSlowDisk, sessionsWaitForLargeBuffersInLine) {
 	static auto memory = MemoryManager{LargeMessageSize};
 	{
@@ -3728,16 +3761,19 @@ struct TestDiskSession : public TestSession {
 	using TestSession::TestSession;
 
 	void SetUp() override {
-		fs::create_directory(_disk);
 		auto maybeDriver = kasofs::HostFS::make(StringView{_disk.c_str()});
 		ASSERT_TRUE(maybeDriver.isOk());
-		auto const maybeId = _vfs.registerFilesystem(maybeDriver.moveResult());
+		auto const maybeId = _vfs.registerFilesystem(wrapDriver(maybeDriver.moveResult()));
 		ASSERT_TRUE(maybeId.isOk());
 		ASSERT_TRUE(_vfs.mount(_vfs.rootId(), "disk", *maybeId).isOk());
 
 		_strategy = std::make_unique<CurrentUser>();
 		listen(false);
 	}
+
+	/// Get the driver to mount.
+	virtual std::unique_ptr<kasofs::Filesystem>
+	wrapDriver(std::unique_ptr<kasofs::HostFS>&& host) { return mv(host); }
 
 	/// A client whose root is the disk.
 	Client connectToDisk(StringView version = styxe::_9P2000L::kProtocolVersion) {
@@ -3761,7 +3797,12 @@ struct TestDiskSession : public TestSession {
 		return std::get<styxe::_9P2000L::Response::GetAttr>(response);
 	}
 
-	fs::path _disk{_directory.file("disk")};
+	static fs::path makeDirectory(fs::path path) {
+		fs::create_directory(path);
+		return path;
+	}
+
+	fs::path _disk{makeDirectory(_directory.file("disk"))};
 };
 
 }  // anonymous namespace
@@ -4468,6 +4509,344 @@ TEST_F(TestDiskSession, nothingWaitsForChangesAfterTheSession) {
 	_iocontext.restart();
 	_iocontext.run_for(std::chrono::seconds{5});
 	EXPECT_TRUE(_iocontext.stopped());
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Operations on names that wait for a disk
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Files of the host, on a disk that takes its time for operations on names and to open files.
+struct SlowTree final : public kasofs::TreeFilesystem {
+	using INode = kasofs::INode;
+	template <typename T>
+	using Result = kasofs::Result<T>;
+	using Kind = kasofs::TreeRequest::Kind;
+
+	/// What an operation is for the disk.
+	static constexpr size_type accessOf(Kind kind) noexcept { return 100 + static_cast<size_type>(kind); }
+
+	struct Task final : public kasofs::TreeTask {
+		Task(std::unique_ptr<kasofs::TreeTask>&& hostTask, std::shared_ptr<SlowFs::Disk> slowDisk, Kind requestKind)
+			: task{mv(hostTask)}
+			, disk{mv(slowDisk)}
+			, kind{requestKind}
+		{}
+
+		void run() noexcept override {
+			disk->access(accessOf(kind));
+			task->run();
+		}
+		Result<Made> take() override { return task->take(); }
+
+		std::unique_ptr<kasofs::TreeTask>	task;
+		std::shared_ptr<SlowFs::Disk>		disk;
+		Kind								kind;
+	};
+
+	SlowTree(std::unique_ptr<kasofs::HostFS>&& hostFs, std::shared_ptr<SlowFs::Disk> slowDisk)
+		: host{mv(hostFs)}
+		, disk{mv(slowDisk)}
+	{}
+
+	Result<std::unique_ptr<kasofs::TreeTask>> prepare(kasofs::TreeRequest const& request) override {
+		using Prepared = Result<std::unique_ptr<kasofs::TreeTask>>;
+		auto maybeTask = host->prepare(request);
+		return maybeTask ? Prepared{types::okTag, std::make_unique<Task>(maybeTask.moveResult(), disk, request.kind)}
+						 : mv(maybeTask);
+	}
+
+	// The rest is as fast as the host
+	Result<INode> root() override { return host->root(); }
+	bool userCan(kasofs::User user, INode const& node, kasofs::Permissions op) const noexcept override {
+		return host->userCan(user, node, op);
+	}
+	Result<INode> stat(INode const& node) noexcept override { return host->stat(node); }
+	Result<INode> lookup(INode const& dir, StringView name) override { return host->lookup(dir, name); }
+	Result<NewFile> createFile(INode const& dir, StringView name, kasofs::FilePermissions perms,
+							   kasofs::Permissions op) override { return host->createFile(dir, name, perms, op); }
+	Result<INode> createDirectory(INode const& dir, StringView name, kasofs::FilePermissions perms) override {
+		return host->createDirectory(dir, name, perms);
+	}
+	Result<INode> createSymlink(INode const& dir, StringView name, StringView target) override {
+		return host->createSymlink(dir, name, target);
+	}
+	Result<size_type> readSymlink(INode const& node, MutableMemoryView dest) override {
+		return host->readSymlink(node, dest);
+	}
+	Result<void> link(INode const& dir, StringView name, INode const& target) override {
+		return host->link(dir, name, target);
+	}
+	Result<void> remove(INode const& dir, StringView name) override { return host->remove(dir, name); }
+	Result<void> rename(INode const& fromDir, StringView from, INode const& toDir, StringView to,
+						bool replaces) override { return host->rename(fromDir, from, toDir, to, replaces); }
+	Result<void> setAttributes(INode const& node, INode const& wanted) override {
+		return host->setAttributes(node, wanted);
+	}
+	Result<void> readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail detail,
+							   EntryVisitor const& visitor) override {
+		return host->readDirectory(dir, offset, detail, visitor);
+	}
+	Result<Space> space(INode const& node) override { return host->space(node); }
+	kasofs::FilePermissions defaultFilePermissions(NodeType type) const noexcept override {
+		return host->defaultFilePermissions(type);
+	}
+	Result<INode> createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override {
+		return host->createNode(type, owner, perms);
+	}
+	Result<void> destroyNode(INode& node) override { return host->destroyNode(node); }
+	Result<OpenFID> open(INode& node, kasofs::Permissions op) override { return host->open(node, op); }
+	Result<size_type> read(OpenFID fid, INode& node, size_type offset, MutableMemoryView dest) override {
+		return host->read(fid, node, offset, dest);
+	}
+	Result<size_type> write(OpenFID fid, INode& node, size_type offset, MemoryView src) override {
+		return host->write(fid, node, offset, src);
+	}
+	Result<size_type> seek(OpenFID fid, INode& node, size_type offset, SeekDirection direction) override {
+		return host->seek(fid, node, offset, direction);
+	}
+	Result<void> close(OpenFID fid, INode& node) override { return host->close(fid, node); }
+	Result<std::shared_ptr<kasofs::SharedContent>> share(OpenFID fid) override { return host->share(fid); }
+	Result<void> watch(INode const&) override { return Ok(); }  // Changes by other processes are not of interest here
+
+	std::unique_ptr<kasofs::HostFS>	host;
+	std::shared_ptr<SlowFs::Disk>	disk;
+};
+
+
+struct TestSlowNames : public TestDiskSession {
+	using Kind = kasofs::TreeRequest::Kind;
+
+	std::unique_ptr<kasofs::Filesystem>
+	wrapDriver(std::unique_ptr<kasofs::HostFS>&& host) override {
+		return std::make_unique<SlowTree>(mv(host), _slow);
+	}
+
+	void SetUp() override {
+		put("file", "text");
+		TestDiskSession::SetUp();
+		auto const maybeFs = _vfs.registerFilesystem<SlowFs>(_slow);
+		ASSERT_TRUE(maybeFs.isOk());
+		ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "slow", *maybeFs, 0, Owner, kasofs::FilePermissions{0666}).isOk());
+	}
+
+	void TearDown() override {
+		_slow->release({1});
+		for (auto const kind : {Kind::CreateFile, Kind::CreateDirectory, Kind::CreateSymlink, Kind::Open, Kind::Link,
+								Kind::Remove, Kind::Rename}) {
+			release(kind);
+		}
+		TestSession::TearDown();
+	}
+
+	void release(Kind kind) { _slow->release({SlowTree::accessOf(kind)}); }
+
+	/// Wait until a thread does an operation.
+	void waitFor(Kind kind) {
+		runServer();
+		_slow->waitFor(SlowTree::accessOf(kind));
+	}
+
+	/// One that does not wait for the disk.
+	static styxe::_9P2000L::Request::GetAttr anyRequest() {
+		return {RootFid, styxe::_9P2000L::AttributesMask::GET_ALL};
+	}
+
+	static bool isAnswering(Client& client) {
+		return is<styxe::_9P2000L::Response::GetAttr>(client.call(anyRequest()));
+	}
+
+	/// Send a request, which must hold up its own session until the disk is ready, and nobody else.
+	template <typename Response, typename Request>
+	void expectWaits(Client& client, Client& other, Kind kind, Request const& request) {
+		client.post(request);
+		client.post(anyRequest());
+		waitFor(kind);
+		EXPECT_TRUE(isAnswering(other));
+		runServer();
+		EXPECT_FALSE(client.hasResponse());
+
+		release(kind);
+		EXPECT_TRUE(is<Response>(client.receive())) << static_cast<int>(kind);
+		EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive()));
+	}
+
+	std::shared_ptr<SlowFs::Disk>	_slow{std::make_shared<SlowFs::Disk>()};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestSlowNames, holdUpTheirSessionOnly) {
+	auto client = connectToDisk();
+	auto other = connectToDisk();
+	for (styxe::Fid const fid : {2, 3, 4}) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, fid)));
+	}
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 5, "file")));
+
+	namespace L = styxe::_9P2000L;
+	expectWaits<L::Response::LCreate>(client, other, Kind::CreateFile,
+									  L::Request::LCreate{2, "new", LinuxReadWrite, 0644, 0});
+	expectWaits<L::Response::MkDir>(client, other, Kind::CreateDirectory, L::Request::MkDir{RootFid, "dir", 0755, 0});
+	expectWaits<L::Response::Symlink>(client, other, Kind::CreateSymlink,
+									  L::Request::Symlink{RootFid, "symlink", "file", 0});
+	expectWaits<L::Response::Link>(client, other, Kind::Link, L::Request::Link{RootFid, 5, "second"});
+	expectWaits<L::Response::RenameAt>(client, other, Kind::Rename,
+									   L::Request::RenameAt{RootFid, "second", RootFid, "third"});
+	expectWaits<L::Response::UnlinkAt>(client, other, Kind::Remove, L::Request::UnlinkAt{RootFid, "third", 0});
+	expectWaits<L::Response::LOpen>(client, other, Kind::Open, L::Request::LOpen{5, LinuxReadWrite});
+
+	EXPECT_TRUE(fs::exists(_disk / "new"));
+	EXPECT_TRUE(fs::is_directory(_disk / "dir"));
+	EXPECT_TRUE(fs::is_symlink(_disk / "symlink"));
+	EXPECT_FALSE(fs::exists(_disk / "third"));
+	EXPECT_EQ("text", readAll(client, 5));
+}
+
+TEST_F(TestSlowNames, requestsAfterThemFindWhatTheyLeave) {
+	auto client = connectToDisk();
+	client.post(styxe::Request::Walk{{RootFid, 2}, {}});
+	client.post(styxe::_9P2000L::Request::LCreate{2, "new", LinuxReadWrite, 0644, 0});
+	client.post(styxe::Request::Write{{2, 0}, StringView{"data"}.view()});
+	waitFor(Kind::CreateFile);
+	client.post(styxe::_9P2000L::Request::RenameAt{RootFid, "new", RootFid, "newer"});
+	client.post(styxe::_9P2000L::Request::UnlinkAt{RootFid, "newer", 0});
+	client.post(styxe::_9P2000L::Request::UnlinkAt{RootFid, "newer", 0});
+	runServer();
+
+	release(Kind::CreateFile);
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LCreate>(client.receive()));
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	waitFor(Kind::Rename);
+	EXPECT_FALSE(_slow->hasBegun(SlowTree::accessOf(Kind::Remove)));
+	release(Kind::Rename);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(client.receive()));
+	release(Kind::Remove);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::UnlinkAt>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LError>(client.receive()));  // It is gone
+}
+
+TEST_F(TestSlowNames, earlierReadsCanOverlapThem) {
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion};
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("me")));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "slow")));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{2, 0})));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "disk")));
+
+	client.post(styxe::Request::Read{2, 1, 4});
+	client.post(styxe::_9P2000L::Request::MkDir{3, "dir", 0755, 0});
+	client.post(anyRequest());
+	waitFor(Kind::CreateDirectory);
+	_slow->waitFor(1);
+
+	_slow->release({1});
+	EXPECT_TRUE(is<styxe::Response::Read>(client.receive()));
+	runServer();
+	EXPECT_FALSE(client.hasResponse());  // What comes after the operation still waits for it
+
+	release(Kind::CreateDirectory);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::MkDir>(client.receive()));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(client.receive()));
+}
+
+TEST_F(TestSlowNames, failuresAreReported) {
+	release(Kind::CreateFile);
+	release(Kind::CreateDirectory);
+	release(Kind::Remove);
+	auto client = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+	auto const expectError = [&client](auto const& request, GenericError expected) {
+		auto const response = client.call(request);
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::LError>(response));
+		EXPECT_EQ(static_cast<uint32>(expected), std::get<styxe::_9P2000L::Response::LError>(response).ecode);
+	};
+	expectError(styxe::_9P2000L::Request::LCreate{2, "file", LinuxReadWrite, 0644, 0}, GenericError::EXIST);
+	expectError(styxe::_9P2000L::Request::MkDir{2, "file", 0755, 0}, GenericError::EXIST);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LCreate>(  // The fid still names the directory
+					client.call(styxe::_9P2000L::Request::LCreate{2, "new", LinuxReadWrite, 0644, 0})));
+
+	// A remove takes the fid in any case
+	fs::create_directory(_disk / "dir");
+	put("dir/inside", "");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3, "dir")));
+	auto const response = client.call(styxe::Request::Remove{3});
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LError>(response));
+	EXPECT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 3)));
+}
+
+TEST_F(TestSlowNames, removedAndRenamedByFidWhileOthersRename) {
+	release(Kind::Rename);
+	put("second", "");
+	auto client = connectToDisk();
+	auto other = connectToDisk();
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "second")));
+	client.post(styxe::Request::Remove{2});
+	waitFor(Kind::Remove);
+	// The name that the server knows for the file changes while the thread uses the old one
+	auto const rename = styxe::_9P2000L::Request::RenameAt{RootFid, "second", RootFid,
+														   "a name that is far too long for a small string"};
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(other.call(rename)));
+	release(Kind::Remove);
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::LError>(client.receive()));
+
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::Rename>(
+					client.call(styxe::_9P2000L::Request::Rename{2, RootFid, "renamed"})));
+	EXPECT_EQ("text", get("renamed"));
+	EXPECT_TRUE(is<styxe::Response::Remove>(client.call(styxe::Request::Remove{2})));  // By its new name
+	EXPECT_FALSE(fs::exists(_disk / "renamed"));
+}
+
+TEST_F(TestSlowNames, happenAndAreToldWhenTheirSessionHasEnded) {
+	auto watcher = connectToDisk(ChangesVersion);
+	openNews(watcher);
+	auto const root = watch(watcher, RootFid);
+	awaitNews(watcher);
+	{
+		auto client = connectToDisk();
+		client.post(styxe::_9P2000L::Request::MkDir{RootFid, "dir", 0755, 0});
+		waitFor(Kind::CreateDirectory);
+	}
+	{
+		auto client = connectToDisk(styxe::kProtocolVersion);
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
+		client.post(styxe::Request::Create{2, "temporary", 0644, styxe::OpenMode::RDWR | styxe::OpenMode::RCLOSE});
+		waitFor(Kind::CreateFile);
+	}
+	runServer();
+
+	release(Kind::CreateDirectory);
+	EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, "dir"}}), receiveNews(watcher));
+	EXPECT_TRUE(fs::is_directory(_disk / "dir"));
+
+	release(Kind::CreateFile);
+	awaitNews(watcher);
+	auto const news = receiveNews(watcher);
+	ASSERT_FALSE(news.empty());
+	EXPECT_EQ((News{ChangeKind::Name, root, "temporary"}), news.front());
+	runServer();
+	EXPECT_FALSE(fs::exists(_disk / "temporary"));  // It is removed with the fid, which went with the session
+}
+
+TEST_F(TestSlowNames, serverCanEndMeanwhile) {
+	auto client = connectToDisk();
+	client.post(styxe::_9P2000L::Request::MkDir{RootFid, "dir", 0755, 0});
+	waitFor(Kind::CreateDirectory);
+	server().terminate();
+	EXPECT_TRUE(client.isClosed());
+
+	release(Kind::CreateDirectory);
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::seconds{5});
+	EXPECT_TRUE(_iocontext.stopped());
+	for (int i = 0; i < 1000 && !fs::exists(_disk / "dir"); ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	}
+	EXPECT_TRUE(fs::exists(_disk / "dir"));
 }
 
 #endif  // __linux__

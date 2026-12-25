@@ -68,6 +68,14 @@ struct ChangeHub {
 	void
 	writtenByEnded(kasofs::INode::Id id) const;
 
+	/// Each session keeps one of these while it is attached, @see hasSessions.
+	using Attachment = std::shared_ptr<void>;
+
+	Attachment attach() const noexcept { return _attachments; }
+
+	/// Whether any session is attached. The VFS exists as long as there is one, @see Server.
+	bool hasSessions() const noexcept { return _attachments.use_count() > 1; }
+
 	/// Tell clients to forget what they know of all files, as some changes were lost.
 	void
 	forgetEverything() const noexcept;
@@ -79,6 +87,7 @@ private:
 	kasofs::Vfs&							_vfs;
 	std::map<int, std::weak_ptr<TreeNews>>	_trees;
 	std::vector<ChangeFeed*>				_feeds;
+	Attachment								_attachments{std::make_shared<char>()};
 };
 
 

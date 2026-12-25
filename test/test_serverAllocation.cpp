@@ -370,6 +370,26 @@ private:
 };
 
 
+/// Do what the server leaves to other threads as it can wait for the disk. An earlier try can have left files behind.
+void
+changeNames(Client& client, styxe::Fid directory) {
+	constexpr styxe::Fid File = 20;
+	auto const call = [&client](auto const& request) {
+		client.post(request);
+		client.receive();
+	};
+
+	call(styxe::Request::Walk{{directory, File}, {}});
+	call(styxe::_9P2000L::Request::LCreate{File, "a new file with a name that is not short", 2, 0666, 1});
+	call(styxe::_9P2000L::Request::MkDir{directory, "a new directory with a name that is not short", 0777, 0});
+	call(styxe::_9P2000L::Request::RenameAt{directory, "a new file with a name that is not short",
+											directory, "another name that is not short either"});
+	call(styxe::_9P2000L::Request::Rename{File, directory, "and yet another one that is not short"});
+	call(styxe::_9P2000L::Request::UnlinkAt{directory, "a new directory with a name that is not short", 0x200});
+	call(styxe::Request::Remove{File});
+}
+
+
 /// Watch a file of the disk, which another program changes, and read it.
 void
 useDisk(Client& client, std::string const& notes) {
@@ -400,6 +420,7 @@ useDisk(Client& client, std::string const& notes) {
 	client.receive();
 	client.post(styxe::Request::Read{File, 0, 512 * 1024});
 	client.receive();
+	changeNames(client, Disk);
 }
 
 

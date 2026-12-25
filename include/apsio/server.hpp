@@ -99,8 +99,8 @@ struct SendGate;
  */
 struct Workers {
 	/**
-	 * Wait for the content of files, if their driver supports it, @see kasofs::Filesystem::share. Without these, a slow
-	 * disk delays every session.
+	 * Wait for the content of files, if their driver supports it, @see kasofs::Filesystem::share, and to open, create,
+	 * rename and remove them, @see kasofs::TreeFilesystem::prepare. Without these, a slow disk delays every session.
 	 */
 	asio::any_io_executor	files{};
 

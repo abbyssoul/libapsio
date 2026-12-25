@@ -56,8 +56,11 @@
 #include <string>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <malloc.h>  // mallinfo2
+#endif
 #if defined(__linux__)
-#include <netinet/tcp.h>  // TCP_ULP
+#include <netinet/tcp.h>  // TCP_ULP, TCP_MAXSEG
 #include <sys/socket.h>
 #include <unistd.h>  // getuid
 #endif
@@ -188,7 +191,8 @@ succeeds(asio::io_context& iocontext, Operation&& start) {
 /// A 9P client over TLS, on the thread of the server.
 struct TlsClient {
 	TlsClient(asio::io_context& iocontext, uint16 port, std::string const& authorities, pki::Identity const* identity,
-			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION, size_t padding = 0)
+			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION, size_t padding = 0,
+			  Optional<int> segmentSize = none)
 		: _iocontext{iocontext}
 		, _context{asio::ssl::context::tls_client}
 	{
@@ -205,6 +209,12 @@ struct TlsClient {
 		}
 
 		_stream.emplace(_iocontext, _context);
+		_stream->next_layer().open(asio::ip::tcp::v4());
+#ifndef _WIN32
+		if (segmentSize) {
+			setsockopt(_stream->next_layer().native_handle(), IPPROTO_TCP, TCP_MAXSEG, &*segmentSize, sizeof(int));
+		}
+#endif
 		_stream->next_layer().connect({asio::ip::address_v4::loopback(), port});
 
 		_isOpen = succeeds(_iocontext, [&](auto handler) {
@@ -890,10 +900,11 @@ struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<Sende
 	};
 
 	/// A client that has opened the file.
-	std::unique_ptr<TlsClient> openFile(styxe::OpenMode mode = styxe::OpenMode::READ, size_t padding = 0) {
+	std::unique_ptr<TlsClient> openFile(styxe::OpenMode mode = styxe::OpenMode::READ, size_t padding = 0,
+										Optional<int> segmentSize = none) {
 		auto const mine = issueFor(_me);
 		auto client = std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine, nullptr,
-												  TLS1_3_VERSION, padding);
+												  TLS1_3_VERSION, padding, segmentSize);
 		auto const version = client->call(styxe::Request::Version{LargeMessage, styxe::kProtocolVersion});
 		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), version);
 		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Attach>(),
@@ -930,6 +941,36 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 #endif
 }
 
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/// The limit of memory means little if sessions take more than is counted
+TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
+	constexpr auto ClientCount = size_t{30};
+	auto const inUse = [] { return mallinfo2().uordblks + mallinfo2().hblkhd; };
+	auto const counted = [&] { return getSystemHeapMemoryManager().size() + _apsio.buffers().reservedSize(); };
+	auto clients = std::vector<std::unique_ptr<TlsClient>>{};
+	auto const data = wrapMemory(_content.data(), 4096);
+	for (size_t i = 0; i < ClientCount; ++i) {
+		clients.emplace_back(openFile(styxe::OpenMode::RDWR));
+		for (int count = 0; count < 3; ++count) {
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(),
+					  clients.back()->call(styxe::Request::Write{2, 0, data}));
+		}
+	}
+
+	// Clients are in this process too, so see what is freed when the server is done with them
+	auto const inUseBefore = inUse();
+	auto const countedBefore = counted();
+	_apsio.terminate();
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.buffers().reservedSize() == 0; }));
+	auto const used = static_cast<double>(inUseBefore - inUse()) / ClientCount;
+	auto const known = static_cast<double>(countedBefore - counted()) / ClientCount;
+	EXPECT_LE(used * 0.97, known);
+	EXPECT_LE(known, used * 1.1);
+	RecordProperty("used", std::to_string(used));
+	RecordProperty("known", std::to_string(known));
+}
+#endif
+
 TEST_P(TestTlsFiles, writesArriveAsTheyAre) {
 	// The server may have the kernel expect no padding, which is only a guess
 	for (size_t const padding : {0, 4096}) {
@@ -947,6 +988,42 @@ TEST_P(TestTlsFiles, writesArriveAsTheyAre) {
 			EXPECT_EQ(0, memcmp(stored.data(), data.dataAddress(), stored.size())) << padding << " at " << offset;
 		}
 	}
+}
+
+/**
+ * With the packets of a network, a client can send less than one record of a large write at first. It waits for the
+ * server to acknowledge that, which takes 40 ms if the kernel decrypts, unless the server asks for less.
+ */
+TEST_P(TestTlsFiles, firstLargeWriteIsNotDelayed) {
+	constexpr int SegmentSize = 1448;
+	auto const data = wrapMemory(_content.data(), 64 * 1024);
+	auto fastest = std::chrono::steady_clock::duration::max();  // Others may use this computer too
+	for (int i = 0; i < 5; ++i) {
+		auto client = openFile(styxe::OpenMode::WRITE, 0, SegmentSize);
+		auto const begin = std::chrono::steady_clock::now();
+		ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(), client->call(styxe::Request::Write{2, 0, data}));
+		fastest = std::min(fastest, std::chrono::steady_clock::now() - begin);
+	}
+
+	EXPECT_LT(fastest, std::chrono::milliseconds{30});
+}
+
+/// The kernel acknowledges a few packets quickly after a pause. Small requests use that up
+TEST_P(TestTlsFiles, largeWriteAfterSmallRequestsIsNotDelayed) {
+	constexpr int SegmentSize = 1448;
+	auto const data = wrapMemory(_content.data(), 256 * 1024);
+	auto fastest = std::chrono::steady_clock::duration::max();
+	for (int i = 0; i < 5; ++i) {
+		auto client = openFile(styxe::OpenMode::WRITE, 0, SegmentSize);
+		for (int count = 0; count < 40; ++count) {
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Stat>(), client->call(styxe::Request::Stat{2}));
+		}
+		auto const begin = std::chrono::steady_clock::now();
+		ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(), client->call(styxe::Request::Write{2, 0, data}));
+		fastest = std::min(fastest, std::chrono::steady_clock::now() - begin);
+	}
+
+	EXPECT_LT(fastest, std::chrono::milliseconds{30});
 }
 
 TEST_P(TestTlsFiles, clientCanLeaveInTheMiddle) {

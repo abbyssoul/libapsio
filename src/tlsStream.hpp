@@ -50,8 +50,8 @@ namespace impl {
  * It has to stay where it is, and open or closed but not destroyed, until the handlers of its operations were called.
  */
 struct TlsStream {
-	/// Memory that OpenSSL has for a connection, in bytes. Measured with 100,000 of them.
-	static constexpr size_t OwnMemory = 28 * 1024;
+	/// Memory that OpenSSL has for a connection, in bytes. Measured, @see TestTlsFiles.memoryOfSessionsIsCounted
+	static constexpr size_t OwnMemory = 33 * 1024;
 
 	using next_layer_type = asio::ip::tcp::socket;
 	using lowest_layer_type = next_layer_type::lowest_layer_type;

@@ -38,6 +38,8 @@
 #endif
 #if defined(__linux__)
 #include <linux/sockios.h>  // SIOCOUTQ
+#include <netinet/in.h>
+#include <netinet/tcp.h>  // TCP_QUICKACK
 #include <sys/ioctl.h>
 #endif
 
@@ -350,6 +352,22 @@ selectProtocol(StringView requestedVersion) noexcept {
 }  // namespace
 
 
+void
+apsio::impl::acknowledgeAtOnce([[maybe_unused]] asio::detail::socket_type socket) noexcept {
+#if defined(__linux__)
+	static bool const isLimited = [socket]() {  // The same for all connections
+		int microseconds = 0;
+		socklen_t size = sizeof(microseconds);
+		return ::getsockopt(socket, IPPROTO_TCP, AckDelayOption, &microseconds, &size) == 0;
+	}();
+	if (!isLimited) {
+		int const isQuick = 1;
+		::setsockopt(socket, IPPROTO_TCP, TCP_QUICKACK, &isQuick, sizeof(isQuick));  // Without it, all is only slower
+	}
+#endif
+}
+
+
 int
 apsio::impl::unacknowledgedSize([[maybe_unused]] asio::detail::socket_type socket) noexcept {
 #if defined(__linux__)
@@ -461,6 +479,11 @@ readPiped(kasofs::SharedContent& content, uint64 offset, MutableMemoryView dest,
 
 FileWork::Outcome
 FileWork::run(bool isAbandoned) && noexcept {
+	if (names) {  // Also when the client has left: it has asked for it
+		names->run();
+		return Ok(uint64{0});
+	}
+
 	// Drop this reference before posting completion, even if the driver throws.
 	auto file = mv(content);
 	if (!isAbandoned && file) {
@@ -469,6 +492,7 @@ FileWork::run(bool isAbandoned) && noexcept {
 			case Reply::Read: return piped ? readPiped(*file, offset, dest, *piped) : file->read(offset, dest);
 			case Reply::Write: return file->write(offset, data);
 			case Reply::FSync: return file->sync().then([]() { return uint64{0}; });
+			case Reply::Names: break;
 			}
 		} catch (...) {
 			// A driver failure without an error code is an I/O error.
@@ -996,6 +1020,52 @@ private:
  * Handler for Styxe Request messages
  * It is to be used as a visiter of styxe::Request variant
  */
+struct StyxeRequestVisiter;
+
+/// A name that stays while an operation runs. Those of the VFS go when another session renames the file.
+struct NameCopy {
+	explicit NameCopy(StringView name)
+		: _name{std::make_unique<std::string>(name.data(), name.size())}
+	{}
+
+	StringView view() const noexcept { return {_name->data(), static_cast<StringView::size_type>(_name->size())}; }
+
+private:
+	std::unique_ptr<std::string>	_name;  //!< Its characters do not move with this
+};
+
+/// Names work that ends with a response.
+struct AnsweredWork : public NamesWork {
+	/// Finish the operation, and write the response with a visitor made for that.
+	virtual MaybeTransition finish(StyxeRequestVisiter& visiter) = 0;
+};
+
+/**
+ * @tparam Then Writes the response: gets a visitor and the outcome. What it refers to must stay until then, such as the
+ * request, but not the visitor that made it.
+ * @tparam Ended Gets the outcome instead if the session has ended.
+ */
+template <typename T, typename Then, typename Ended>
+struct NamesWorkOf final : public AnsweredWork {
+	NamesWorkOf(kasofs::Vfs::Operation<T>&& operation, Then&& then, Ended&& ended)
+		: _operation{mv(operation)}
+		, _then{mv(then)}
+		, _ended{mv(ended)}
+	{}
+
+	void run() noexcept override { _operation.run(); }
+
+	MaybeTransition finish(StyxeRequestVisiter& visiter) override { return _then(visiter, mv(_operation).finish()); }
+
+	void finishEnded() override { _ended(mv(_operation).finish()); }
+
+private:
+	kasofs::Vfs::Operation<T>	_operation;
+	Then						_then;
+	Ended						_ended;
+};
+
+
 struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	using UnauthenticatedRequestVisiter::operator();
@@ -1119,69 +1189,103 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	}
 
 	/**
+	 * Do an operation that can wait for the disk, on another thread if there is one. The session reads no further request
+	 * until that is done, as those are to find what this one leaves. @see NamesWorkOf
+	 */
+	template <typename T, typename Then, typename Ended>
+	MaybeTransition
+	whenDone(kasofs::Vfs::Operation<T>&& operation, Then then, Ended ended) {
+		if (operation.isDone() || !hasFileThreads()) {
+			operation.run();
+			return then(*this, mv(operation).finish());
+		}
+
+		return SessionStateTransition{
+			.work = FileWork{.reply = FileWork::Reply::Names,
+							 .names = std::make_unique<NamesWorkOf<T, Then, Ended>>(mv(operation), mv(then), mv(ended))}};
+	}
+
+	template <typename T, typename Then>
+	MaybeTransition
+	whenDone(kasofs::Vfs::Operation<T>&& operation, Then then) {
+		return whenDone(mv(operation), mv(then), [](kasofs::Result<T>&&) {});
+	}
+
+	/// Do an operation that has no result, @see whenDone. @tparam Response Sent if it succeeds.
+	template <typename Response>
+	MaybeTransition
+	respondWhenDone(kasofs::Vfs::Operation<void>&& operation) {
+		return whenDone(mv(operation), [](StyxeRequestVisiter& visiter, kasofs::Result<void>&& result) {
+			if (!result) {
+				return visiter.responseNAK(result.getError());
+			}
+
+			visiter.reply() << Response{};
+			return visiter.responseOk();
+		});
+	}
+
+	/**
 	 * Open the file 'fid' names. With OTRUNC, the file is truncated first, which needs write permission.
 	 * With ORCLOSE, the file is removed when the fid is clunked, which needs write permission to its directory.
+	 * @tparam Response With the qid: the dialects have their own.
 	 */
-	apsio::Result<styxe::Qid>
+	template <typename Response>
+	MaybeTransition
 	openFid(styxe::Request::Open const& req) {
 		auto maybeOk = requiresNode(req.fid, "open");
 		if (!maybeOk)
-			return Error{maybeOk.getError()};
+			return responseNAK(maybeOk.getError());
 
 		auto [entry, node, user] = *maybeOk;
 		if (sessionHandler.findOpened(req.fid)) {
-			return makeError(GenericError::BADF, "open: fid is open");
+			return responseNAK(GenericError::BADF, "open: fid is open");
 		}
 
 		auto const truncates = (req.mode.mode & styxe::OpenMode::TRUNC) != 0;
 		auto const removesOnClunk = (req.mode.mode & styxe::OpenMode::RCLOSE) != 0;
 		if (kasofs::isDirectory(node) && (truncates || removesOnClunk)) {
-			return makeError(GenericError::ISDIR, "open: a directory can not be truncated or removed on close");
+			return responseNAK(GenericError::ISDIR, "open: a directory can not be truncated or removed on close");
 		}
 
 		auto& vfs = sessionHandler.vfs();
 		if (removesOnClunk) {
 			auto const maybeParent = vfs.nodeById(entry.parentId);
 			if (entry.isRoot() || !maybeParent || !vfs.userCan(user, *maybeParent, kasofs::Permissions::WRITE)) {
-				return makeError(GenericError::PERM, "open: ORCLOSE");
+				return responseNAK(GenericError::PERM, "open: ORCLOSE");
 			}
 		}
 
-		if (truncates) {
-			auto truncated = vfs.open(user, entry.nodeId, kasofs::Permissions::WRITE)
-					.then([](kasofs::File&& file) { return file.truncate(0); });
-			if (!truncated) {
-				return Error{truncated.getError()};
-			}
-		}
+		return whenDone(vfs.beginOpen(user, entry.nodeId, modeToOp(req.mode), truncates),
+						[fid = req.fid, removesOnClunk](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::File>&& file) {
+			return visiter.onOpened<Response>(fid, mv(file), removesOnClunk);
+		});
+	}
 
-		auto maybeFile = vfs.open(user, entry.nodeId, modeToOp(req.mode));
+	/// Keep a file that was opened for a fid.
+	template <typename Response>
+	MaybeTransition
+	onOpened(styxe::Fid fid, kasofs::Result<kasofs::File>&& maybeFile, bool removesOnClunk) {
 		if (!maybeFile) {
-			return Error{maybeFile.getError()};
+			return responseNAK(maybeFile.getError());
 		}
 
+		auto const nodeId = maybeFile.unwrap().nodeId();
 		auto const maybeStats = maybeFile.unwrap().stat();
 		if (!maybeStats) {
-			return Error{maybeStats.getError()};
+			return responseNAK(maybeStats.getError());
 		}
 
-		sessionHandler.addOpened(req.fid, maybeFile.moveResult(), (*maybeStats).kind);
+		sessionHandler.addOpened(fid, maybeFile.moveResult(), (*maybeStats).kind);
 		if (removesOnClunk) {
-			sessionHandler.removeOnClunk(req.fid);
+			sessionHandler.removeOnClunk(fid);
 		}
 
-		return Ok(nodeToQid(entry.nodeId, *maybeStats));
-	}
-
-	MaybeTransition operator()(styxe::Request::Open const& req) {
-		auto const maybeQid = openFid(req);
-		if (!maybeQid) {
-			return responseNAK(maybeQid.getError());
-		}
-
-		reply() << styxe::Response::Open{*maybeQid, 0};
+		reply() << Response{nodeToQid(nodeId, *maybeStats), 0};
 		return responseOk();
 	}
+
+	MaybeTransition operator()(styxe::Request::Open const& req) { return openFid<styxe::Response::Open>(req); }
 
 
 	MaybeTransition operator()(styxe::Request::Stat const& req) {
@@ -1250,6 +1354,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		case FileWork::Reply::FSync:
 			reply() << styxe::_9P2000L::Response::FSync{};
 			break;
+		case FileWork::Reply::Names:  // It writes its response itself
+			return makeError(GenericError::IO, "response");
 		}
 
 		return responseOk();
@@ -1469,29 +1575,30 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	 * Directories are always created. In a mounted tree so are files. In memory, regular files are created only if the
 	 * server is configured with a kind of node for them, as a VFS can hold files served by several drivers.
 	 */
-	apsio::Result<styxe::Qid>
+	template <typename Response>
+	MaybeTransition
 	createInFid(styxe::Request::Create const& req) {
 		auto maybeOk = requiresNode(req.fid, "create");
 		if (!maybeOk)
-			return Error{maybeOk.getError()};
+			return responseNAK(maybeOk.getError());
 
 		auto [fidEntry, dirNode, user] = *maybeOk;
 		if (!kasofs::isDirectory(dirNode)) {
-			return makeError(GenericError::NOTDIR, "create");
+			return responseNAK(GenericError::NOTDIR, "create");
 		}
 
 		if (sessionHandler.findOpened(req.fid)) {
-			return makeError(GenericError::BADF, "create: fid is open");
+			return responseNAK(GenericError::BADF, "create: fid is open");
 		}
 
 		if (!isValidName(req.name)) {
-			return makeError(GenericError::INVAL, "create: invalid name");
+			return responseNAK(GenericError::INVAL, "create: invalid name");
 		}
 
 		auto const isDir	= (req.perm & std::to_underlying(styxe::DirMode::DIR)) != 0;
 		auto const openMode = req.mode.mode;
 		if (isDir && ((openMode & 0x03) != styxe::OpenMode::READ || (openMode & styxe::OpenMode::TRUNC) != 0)) {
-			return makeError(GenericError::ISDIR, "create: a directory can only be opened for reading");
+			return responseNAK(GenericError::ISDIR, "create: a directory can only be opened for reading");
 		}
 
 		auto& vfs = sessionHandler.vfs();
@@ -1499,7 +1606,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto const isInTree = kasofs::Vfs::isInTree(dirId);
 		auto const& newFileKind = config.newFileKind;
 		if (!isDir && !isInTree && !newFileKind) {
-			return makeError(GenericError::PERM, "create: server does not create files");
+			return responseNAK(GenericError::PERM, "create: server does not create files");
 		}
 
 		// The new node's permissions are limited by the directory's, as 9P requires. In memory, Vfs::mknode does it.
@@ -1510,56 +1617,82 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			perms.value &= ~limited | (dirNode.permissions.value & limited);
 		}
 
-		auto maybeFile = [&]() -> apsio::Result<kasofs::File> {
-			if (isInTree && !isDir) {
-				return vfs.createFile(dirId, req.name, user, perms, modeToOp(req.mode));
-			}
-
-			auto const maybeNodeId =
-				isDir ? vfs.createDirectory(dirId, req.name, user, perms)
-					  : vfs.mknode(dirId, req.name, (*newFileKind).fsId, (*newFileKind).nodeType, user, perms);
-			if (!maybeNodeId) {
-				return Error{maybeNodeId.getError()};
-			}
-
-			auto opened = vfs.open(user, *maybeNodeId, modeToOp(req.mode));
-			if (!opened) {  // The file can not be opened as asked: do not leave it behind.
-				vfs.unlink(user, dirId, req.name);
-			}
-			return opened;
-		}();
-		if (!maybeFile) {
-			return Error{maybeFile.getError()};
+		auto const created = NewFile{req.fid, dirId, req.name, modeToOp(req.mode),
+									 (openMode & styxe::OpenMode::RCLOSE) != 0};
+		if (isInTree && !isDir) {
+			// If the session has ended, there is no fid any more to remove the file with
+			auto onEnded = [&vfs, user, created](kasofs::Result<kasofs::File>&& maybeFile) {
+				if (maybeFile && created.removesOnClunk) {
+					vfs.unlink(user, created.dirId, created.name);
+				}
+			};
+			return whenDone(vfs.beginCreateFile(dirId, req.name, user, perms, created.op),
+							[created](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::File>&& maybeFile) {
+				return visiter.onCreated<Response>(created, mv(maybeFile));
+			}, mv(onEnded));
+		}
+		if (isDir) {
+			return whenDone(vfs.beginCreateDirectory(dirId, req.name, user, perms),
+							[created](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
+				return maybeId ? visiter.openCreated<Response>(created, *maybeId)
+							   : visiter.responseNAK(maybeId.getError());
+			});
 		}
 
+		auto const maybeId = vfs.mknode(dirId, req.name, (*newFileKind).fsId, (*newFileKind).nodeType, user, perms);
+		return maybeId ? openCreated<Response>(created, *maybeId) : responseNAK(maybeId.getError());
+	}
+
+	/// What a create request asks for.
+	struct NewFile {
+		styxe::Fid			fid;
+		kasofs::INode::Id	dirId;
+		StringView			name;
+		kasofs::Permissions	op;
+		bool				removesOnClunk;
+	};
+
+	template <typename Response>
+	MaybeTransition
+	openCreated(NewFile const& created, kasofs::INode::Id id) {
+		auto& vfs = sessionHandler.vfs();
+		auto opened = vfs.open(sessionHandler.user(), id, created.op);
+		if (!opened) {  // The file can not be opened as asked: do not leave it behind.
+			vfs.unlink(sessionHandler.user(), created.dirId, created.name);
+		}
+		return onCreated<Response>(created, mv(opened));
+	}
+
+	/// Make the fid name the file that was created.
+	template <typename Response>
+	MaybeTransition
+	onCreated(NewFile const& created, kasofs::Result<kasofs::File>&& maybeFile) {
+		if (!maybeFile) {
+			return responseNAK(maybeFile.getError());
+		}
+
+		auto& vfs = sessionHandler.vfs();
 		auto const nodeId = maybeFile.unwrap().nodeId();
 		auto const maybeStats = maybeFile.unwrap().stat();
 		if (!maybeStats) {
-			vfs.unlink(user, dirId, req.name);
-			return Error{maybeStats.getError()};
+			vfs.unlink(sessionHandler.user(), created.dirId, created.name);
+			return responseNAK(maybeStats.getError());
 		}
 
-		auto const maybeLink = vfs.lookup(dirId, req.name);
-		sessionHandler.forget(req.fid);
-		sessionHandler.hashFid(req.fid, SessionProtocolHandler::FidEntry{
-								   nodeId, dirId, maybeLink ? (*maybeLink).linkId : kasofs::NoLink});
-		sessionHandler.addOpened(req.fid, maybeFile.moveResult(), (*maybeStats).kind);
-		if ((openMode & styxe::OpenMode::RCLOSE) != 0) {  // The creator may remove what it created
-			sessionHandler.removeOnClunk(req.fid);
+		auto const maybeLink = vfs.lookup(created.dirId, created.name);
+		sessionHandler.forget(created.fid);
+		sessionHandler.hashFid(created.fid, SessionProtocolHandler::FidEntry{
+								   nodeId, created.dirId, maybeLink ? (*maybeLink).linkId : kasofs::NoLink});
+		sessionHandler.addOpened(created.fid, maybeFile.moveResult(), (*maybeStats).kind);
+		if (created.removesOnClunk) {  // The creator may remove what it created
+			sessionHandler.removeOnClunk(created.fid);
 		}
 
-		return Ok(nodeToQid(nodeId, *maybeStats));
-	}
-
-	MaybeTransition operator()(styxe::Request::Create const& req) {
-		auto const maybeQid = createInFid(req);
-		if (!maybeQid) {
-			return responseNAK(maybeQid.getError());
-		}
-
-		reply() << styxe::Response::Create{*maybeQid, 0};
+		reply() << Response{nodeToQid(nodeId, *maybeStats), 0};
 		return responseOk();
 	}
+
+	MaybeTransition operator()(styxe::Request::Create const& req) { return createInFid<styxe::Response::Create>(req); }
 
 
 	MaybeTransition operator()(styxe::Request::Remove const& req) {
@@ -1568,27 +1701,31 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::BADF, "remove");
 		}
 
-		// Remove clunks the fid, even if the file could not be removed.
 		auto const fidEntry = *maybeEntry;
-		sessionHandler.forget(req.fid);
-
 		if (fidEntry.isRoot()) {  // The attached root has no directory to be removed from
+			sessionHandler.forget(req.fid);
 			return responseNAK(GenericError::PERM, "remove: root");
 		}
 
 		auto const maybeName = sessionHandler.linkName(fidEntry);
 		if (!maybeName) {  // Another session removed the link
+			sessionHandler.forget(req.fid);
 			return responseNAK(GenericError::NOENT, "remove");
 		}
 
-		auto& vfs = sessionHandler.vfs();
-		auto result = vfs.unlink(sessionHandler.user(), fidEntry.parentId, *maybeName);
-		if (!result) {
-			return responseNAK(result.getError());
-		}
+		// Remove clunks the fid, even if the file could not be removed. The directory is held until the file is gone
+		auto name = NameCopy{*maybeName};
+		auto removal = sessionHandler.vfs().beginUnlink(sessionHandler.user(), fidEntry.parentId, name.view());
+		return whenDone(mv(removal), [name = mv(name), fid = req.fid](StyxeRequestVisiter& visiter,
+																	  kasofs::Result<void>&& result) {
+			visiter.sessionHandler.forget(fid);
+			if (!result) {
+				return visiter.responseNAK(result.getError());
+			}
 
-		reply() << styxe::Response::Remove{};
-		return responseOk();
+			visiter.reply() << styxe::Response::Remove{};
+			return visiter.responseOk();
+		});
 	}
 
 
@@ -1913,24 +2050,12 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	//------------------------------------------------------------------------------------------------------------------
 
 	MaybeTransition operator()(styxe::_9P2000L::Request::LOpen const& req) {
-		auto const maybeQid = openFid(styxe::Request::Open{req.fid, openModeOf(req.flags)});
-		if (!maybeQid) {
-			return responseNAK(maybeQid.getError());
-		}
-
-		reply() << styxe::_9P2000L::Response::LOpen{{*maybeQid, 0}};
-		return responseOk();
+		return openFid<styxe::_9P2000L::Response::LOpen>(styxe::Request::Open{req.fid, openModeOf(req.flags)});
 	}
 
 	MaybeTransition operator()(styxe::_9P2000L::Request::LCreate const& req) {
-		auto const maybeQid = createInFid(styxe::Request::Create{req.fid, req.name, req.mode & 0777,
-																 openModeOf(req.flags)});
-		if (!maybeQid) {
-			return responseNAK(maybeQid.getError());
-		}
-
-		reply() << styxe::_9P2000L::Response::LCreate{{*maybeQid, 0}};
-		return responseOk();
+		return createInFid<styxe::_9P2000L::Response::LCreate>(
+				styxe::Request::Create{req.fid, req.name, req.mode & 0777, openModeOf(req.flags)});
 	}
 
 	/// Create a directory. Unlike create, the fid keeps naming the parent directory.
@@ -1947,18 +2072,27 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::INVAL, "mkdir: invalid name");
 		}
 
-		auto& vfs = sessionHandler.vfs();
-		auto const maybeId = vfs.createDirectory(dirEntry.nodeId, req.name, user, kasofs::FilePermissions{req.mode & 0777});
+		return whenDone(sessionHandler.vfs().beginCreateDirectory(dirEntry.nodeId, req.name, user,
+																  kasofs::FilePermissions{req.mode & 0777}),
+						[](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
+			return visiter.onNodeCreated<styxe::_9P2000L::Response::MkDir>(mv(maybeId));
+		});
+	}
+
+	/// Tell the client the qid of a node that was created and not opened.
+	template <typename Response>
+	MaybeTransition
+	onNodeCreated(kasofs::Result<kasofs::INode::Id>&& maybeId) {
 		if (!maybeId) {
 			return responseNAK(maybeId.getError());
 		}
 
-		auto const maybeNode = vfs.nodeById(*maybeId);
+		auto const maybeNode = sessionHandler.vfs().nodeById(*maybeId);
 		if (!maybeNode) {
-			return responseNAK(GenericError::IO, "mkdir");
+			return responseNAK(GenericError::IO, "create");
 		}
 
-		reply() << styxe::_9P2000L::Response::MkDir{nodeToQid(*maybeId, *maybeNode)};
+		reply() << Response{nodeToQid(*maybeId, *maybeNode)};
 		return responseOk();
 	}
 
@@ -2208,13 +2342,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::ISDIR, "unlinkat");
 		}
 
-		auto result = vfs.unlink(user, dirEntry.nodeId, req.name);
-		if (!result) {
-			return responseNAK(result.getError());
-		}
-
-		reply() << styxe::_9P2000L::Response::UnlinkAt{};
-		return responseOk();
+		return respondWhenDone<styxe::_9P2000L::Response::UnlinkAt>(vfs.beginUnlink(user, dirEntry.nodeId, req.name));
 	}
 
 	MaybeTransition operator()(styxe::_9P2000L::Request::RenameAt const& req) {
@@ -2227,13 +2355,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 		auto const oldDirId = std::get<0>(*maybeOldDir).nodeId;
 		auto const newDirId = std::get<0>(*maybeNewDir).nodeId;
-		auto result = renameLink(std::get<2>(*maybeOldDir), oldDirId, req.oldname, newDirId, req.newname);
-		if (!result) {
-			return responseNAK(result.getError());
-		}
-
-		reply() << styxe::_9P2000L::Response::RenameAt{};
-		return responseOk();
+		return respondWhenDone<styxe::_9P2000L::Response::RenameAt>(
+				beginRename(std::get<2>(*maybeOldDir), oldDirId, req.oldname, newDirId, req.newname));
 	}
 
 	MaybeTransition operator()(styxe::_9P2000L::Request::Rename const& req) {
@@ -2254,13 +2377,16 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::NOENT, "rename");
 		}
 
-		auto result = renameLink(user, entry.parentId, *maybeName, std::get<0>(*maybeNewDir).nodeId, req.name);
-		if (!result) {
-			return responseNAK(result.getError());
-		}
+		auto oldName = NameCopy{*maybeName};
+		auto renaming = beginRename(user, entry.parentId, oldName.view(), std::get<0>(*maybeNewDir).nodeId, req.name);
+		return whenDone(mv(renaming), [oldName = mv(oldName)](StyxeRequestVisiter& visiter, kasofs::Result<void>&& result) {
+			if (!result) {
+				return visiter.responseNAK(result.getError());
+			}
 
-		reply() << styxe::_9P2000L::Response::Rename{};
-		return responseOk();
+			visiter.reply() << styxe::_9P2000L::Response::Rename{};
+			return visiter.responseOk();
+		});
 	}
 
 	/// Hard link to a file. Directories can not be linked: a directory has one parent.
@@ -2284,13 +2410,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::INVAL, "link: invalid name");
 		}
 
-		auto result = sessionHandler.vfs().link(user, req.name, dirEntry.nodeId, targetEntry.nodeId);
-		if (!result) {
-			return responseNAK(result.getError());
-		}
-
-		reply() << styxe::_9P2000L::Response::Link{};
-		return responseOk();
+		return respondWhenDone<styxe::_9P2000L::Response::Link>(
+				sessionHandler.vfs().beginLink(user, req.name, dirEntry.nodeId, targetEntry.nodeId));
 	}
 
 	/**
@@ -2395,18 +2516,11 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::INVAL, "symlink: invalid name");
 		}
 
-		auto& vfs = sessionHandler.vfs();
-		auto const maybeId = vfs.createSymlink(std::get<0>(*maybeOk).nodeId, req.name, req.symtgt, std::get<2>(*maybeOk));
-		if (!maybeId) {
-			return responseNAK(maybeId.getError());
-		}
-		auto const maybeNode = vfs.nodeById(*maybeId);
-		if (!maybeNode) {
-			return responseNAK(GenericError::IO, "symlink");
-		}
-
-		reply() << styxe::_9P2000L::Response::Symlink{nodeToQid(*maybeId, *maybeNode)};
-		return responseOk();
+		return whenDone(sessionHandler.vfs().beginCreateSymlink(std::get<0>(*maybeOk).nodeId, req.name, req.symtgt,
+																std::get<2>(*maybeOk)),
+						[](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
+			return visiter.onNodeCreated<styxe::_9P2000L::Response::Symlink>(mv(maybeId));
+		});
 	}
 
 	MaybeTransition operator()(styxe::_9P2000L::Request::MkNode const&) {
@@ -2442,17 +2556,15 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	 * Rename a link, replacing a file that has the new name, as rename(2) does. In memory, links can only be renamed
 	 * within their directory: moving a file between directories is EXDEV, which clients handle by copying.
 	 */
-	apsio::Result<void>
-	renameLink(kasofs::User user, kasofs::INode::Id oldDirId, StringView oldName,
-			   kasofs::INode::Id newDirId, StringView newName) {
+	kasofs::Vfs::Operation<void>
+	beginRename(kasofs::User user, kasofs::INode::Id oldDirId, StringView oldName,
+				kasofs::INode::Id newDirId, StringView newName) {
 		if (!isValidName(newName)) {
-			return makeError(GenericError::INVAL, "rename: invalid name");
+			return kasofs::Vfs::Operation<void>{makeError(GenericError::INVAL, "rename: invalid name")};
 		}
 
-		auto& vfs = sessionHandler.vfs();
-		return (oldDirId == newDirId)
-				? vfs.rename(user, oldDirId, oldName, newName, kasofs::Vfs::RenameMode::Replace)
-				: vfs.move(user, oldDirId, oldName, newDirId, newName, kasofs::Vfs::RenameMode::Replace);
+		return sessionHandler.vfs().beginRename(user, oldDirId, oldName, newDirId, newName,
+												kasofs::Vfs::RenameMode::Replace);
 	}
 
 
@@ -2607,24 +2719,32 @@ AsyncSessionBase::findSlot() {
 			return apsio::Result<RequestSlot*>{types::okTag, nullptr};
 		}
 
+		auto ownMemory = server().buffers().reserve(sizeof(RequestSlot));
+		if (!ownMemory) {
+			return withoutSlot(ownMemory.moveError());
+		}
 		try {
 			slot = _slots.emplace_back(std::make_unique<RequestSlot>(MemoryResource{}, MemoryResource{})).get();
+			slot->ownMemory = ownMemory.moveResult();
 		} catch (std::bad_alloc const&) {
 			return makeError(GenericError::NOMEM, "request");
 		}
 	}
 
 	auto fits = fitBuffers(*slot);
-	if (fits) {
-		return Ok(mv(slot));
-	}
+	return fits ? apsio::Result<RequestSlot*>{types::okTag, slot} : withoutSlot(fits.moveError());
+}
+
+
+apsio::Result<RequestSlot*>
+AsyncSessionBase::withoutSlot(apsio::Error&& reason) const {
 
 	// Without memory for one more request, there is still the memory of those that are worked on
 	auto const isInUse = [](std::unique_ptr<RequestSlot> const& other) noexcept {
 		return other->state != RequestSlot::State::Free;
 	};
 	return std::ranges::any_of(_slots, isInUse) ? apsio::Result<RequestSlot*>{types::okTag, nullptr}
-												: apsio::Result<RequestSlot*>{fits.moveError()};
+												: apsio::Result<RequestSlot*>{mv(reason)};
 }
 
 
@@ -2772,6 +2892,15 @@ AsyncSessionBase::writeNews() {
 
 
 void
+AsyncSessionBase::finishEnded(RequestSlot& slot) {
+	auto const changes = _changes.lock();
+	if (slot.work->names && changes && changes->hasSessions()) {  // Otherwise the VFS may be gone, and nobody has to know
+		slot.work->names->finishEnded();
+	}
+}
+
+
+void
 AsyncSessionBase::tellOfWrite(kasofs::INode::Id id, bool hasEnded) {
 	if (!hasEnded) {
 		auto const own = ChangeFeed::OwnChanges{changeFeed()};
@@ -2857,7 +2986,9 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 
 	auto writer = ByteWriter{responseSpace(slot)};
 	auto visiter = StyxeRequestVisiter{slot.tag, writer, *handler, server(), _config, _client, *this};
-	return visiter.finish(reply, mv(outcome))
+	auto const own = ChangeFeed::OwnChanges{changeFeed()};
+	return (slot.work->names ? static_cast<AnsweredWork&>(*slot.work->names).finish(visiter)
+							 : visiter.finish(reply, mv(outcome)))
 			.then([this](SessionStateTransition const& transition) {
 				logHeader(transition.responseHeader, "←");
 				return transition.response;
