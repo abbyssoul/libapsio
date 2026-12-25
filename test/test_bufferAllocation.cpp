@@ -19,9 +19,12 @@
 
 #include <solace/utils.hpp>
 
+#include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <type_traits>
+#include <vector>
 
 
 namespace {
@@ -75,6 +78,99 @@ runsWithoutAllocation(FileWork::Reply reply, bool abandon) {
 	return released && (abandon ? !outcome : outcome && *outcome == expected);
 }
 
+/// Notes that it was called. It keeps the buffer only if told to.
+struct Receiver final : apsio::impl::BufferPool::Receiver {
+	Receiver(std::size_t number, std::size_t& next) noexcept
+		: _number{number}
+		, _next{next} {}
+
+	void onBuffer(apsio::Result<apsio::impl::LentBuffer>&& result) override {
+		++calls;
+		isInOrder = (_number == _next++);
+		isServed  = result.isOk();
+		if (isServed && keeps) {
+			held = result.moveResult();
+		}
+	}
+
+	apsio::impl::LentBuffer held{};
+	unsigned				calls{0};
+	bool					keeps{false};
+	bool					isInOrder{false};
+	bool					isServed{false};
+
+private:
+	std::size_t	 _number;
+	std::size_t& _next;
+};
+
+
+/// Everyone who waits has to get an answer, once and in order, although nothing can be allocated from the first wait
+/// on.
+bool
+servesWithoutAllocation(bool isWarm) {
+	using apsio::impl::BufferPool;
+
+	asio::io_context	  io;
+	Solace::MemoryManager memory{BufferPool::SizeStep};
+	auto const			  pool = std::make_shared<BufferPool>(io, memory);
+	std::size_t			  next = 0;
+
+	if (isWarm) {  // The pool has kept a buffer before, so it has space to do that again
+		auto dropped = std::size_t{0};
+		pool->take(1, std::make_shared<Receiver>(0, dropped));
+	}
+
+	std::vector<std::shared_ptr<Receiver>> receivers;
+	for (std::size_t i = 0; i < 1000; ++i) {
+		receivers.push_back(std::make_shared<Receiver>(i, next));
+	}
+	auto& owner = *receivers.front();
+	owner.keeps = true;
+	pool->take(1, receivers.front());
+
+	failAllocation = true;
+	for (std::size_t i = 1; i < receivers.size(); ++i) {
+		pool->take(1, receivers[i]);
+	}
+	auto const isEarly = (next != 1);
+	owner.held.giveBack();
+	io.run();
+	failAllocation = false;
+
+	// Without space to keep the buffer it is freed, and there is no memory for another: then the answer is an error
+	return !isEarly && pool->lentCount() == 0 && std::ranges::all_of(receivers, [&](auto const& receiver) noexcept {
+		return receiver->calls == 1 && receiver->isInOrder && receiver.use_count() == 1 &&
+			   (receiver->isServed || !isWarm);
+	});
+}
+
+
+/// Sessions that wait are released one after the other, not by recursion, which could exhaust the stack.
+bool
+dropsLongQueue() {
+	using apsio::impl::BufferPool;
+
+	asio::io_context	  io;
+	Solace::MemoryManager memory{BufferPool::SizeStep};
+	auto				  pool	= std::make_shared<BufferPool>(io, memory);
+	std::size_t			  next	= 0;
+	auto const			  owner = std::make_shared<Receiver>(0, next);
+	owner->keeps				= true;
+	pool->take(1, owner);
+
+	auto last = std::weak_ptr<Receiver>{};
+	for (std::size_t i = 1; i <= 1000 * 1000; ++i) {
+		auto receiver = std::make_shared<Receiver>(i, next);
+		last		  = receiver;
+		pool->take(1, Solace::mv(receiver));
+	}
+
+	auto const wasKept = !last.expired();
+	pool.reset();
+	return wasKept && last.expired() && next == 1;
+}
+
 }  // anonymous namespace
 
 
@@ -102,65 +198,27 @@ operator delete (void* memory, std::size_t) noexcept {
 }
 
 
+#if defined(APSIO_WRAPS_ALIGNED_ALLOC)
+// Asio gets the memory for its handlers here. The linker directs the calls to this one.
+extern "C" void* __real_aligned_alloc(std::size_t alignment, std::size_t size);
+extern "C" void* __wrap_aligned_alloc(std::size_t alignment, std::size_t size);
+
+void*
+__wrap_aligned_alloc(std::size_t alignment, std::size_t size) {
+	return failAllocation ? nullptr : __real_aligned_alloc(alignment, size);
+}
+#endif
+
+
 int
 main() {
-	using apsio::impl::BufferPool;
-	using apsio::impl::LentBuffer;
-
 	for (auto const reply : {FileWork::Reply::Read, FileWork::Reply::Write, FileWork::Reply::FSync}) {
 		if (!runsWithoutAllocation(reply, false) || !runsWithoutAllocation(reply, true)) {
 			return EXIT_FAILURE;
 		}
 	}
 
-	asio::io_context	  io;
-	Solace::MemoryManager memory{BufferPool::SizeStep};
+	auto const isPassed = servesWithoutAllocation(true) && servesWithoutAllocation(false) && dropsLongQueue();
 
-	failAllocation = true;
-	BufferPool empty{io, memory};
-	failAllocation = false;
-
-	auto const pool = std::make_shared<BufferPool>(io, memory);
-	struct Receiver final : BufferPool::Receiver {
-		void onBuffer(apsio::Result<LentBuffer>&& result) override {
-			if (!result) {
-				if (result.getError() == Solace::makeError(Solace::GenericError::NOMEM, "buffer")) {
-					++refused;
-				}
-			} else if (isFirst) {
-				isFirst = false;
-				held	= result.moveResult();
-			} else {
-				++served;
-			}
-		}
-
-		LentBuffer held;
-		bool	   isFirst{true};
-		unsigned   refused{0};
-		unsigned   served{0};
-	};
-
-	auto const receive = std::make_shared<Receiver>();
-	pool->take(1, receive);
-
-	// The only buffer is in use. Force the queue to grow even on implementations with inline storage.
-	unsigned requests = 0;
-	while (requests < 1024 && !receive->refused) {
-		auto receiver  = receive;
-		failAllocation = true;
-		pool->take(1, Solace::mv(receiver));
-		failAllocation = false;
-		++requests;
-	}
-	if (receive->refused != 1 || receive->served != 0) {
-		return EXIT_FAILURE;
-	}
-
-	// Retry with allocation restored. Every accepted request must still complete exactly once.
-	pool->take(1, receive);
-	receive->held.giveBack();
-	io.run();
-
-	return receive->refused == 1 && receive->served == requests && pool->lentCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+	return isPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -1,0 +1,48 @@
+enqueue                  n=1 new=2 aligned=0 bytes=568
+drain outside run        n=1 new=1 aligned=1 bytes=136
+enqueue                  n=1 new=2 aligned=0 bytes=568
+drain inside run         n=1 new=1 aligned=1 bytes=136
+enqueue                  n=8 new=2 aligned=0 bytes=568
+drain outside run        n=8 new=1 aligned=8 bytes=920
+enqueue                  n=8 new=2 aligned=0 bytes=568
+drain inside run         n=8 new=1 aligned=1 bytes=136
+enqueue                  n=32 new=3 aligned=0 bytes=1072
+drain outside run        n=32 new=1 aligned=32 bytes=3608
+enqueue                  n=32 new=3 aligned=0 bytes=1072
+drain inside run         n=32 new=1 aligned=1 bytes=136
+enqueue                  n=128 new=9 aligned=0 bytes=3736
+drain outside run        n=128 new=1 aligned=128 bytes=14360
+enqueue                  n=128 new=9 aligned=0 bytes=3736
+drain inside run         n=128 new=1 aligned=1 bytes=136
+enqueue                  n=1024 new=53 aligned=0 bytes=25832
+drain outside run        n=1024 new=1 aligned=1024 bytes=114712
+enqueue                  n=1024 new=53 aligned=0 bytes=25832
+drain inside run         n=1024 new=1 aligned=1 bytes=136
+enqueue                  n=10000 new=485 aligned=0 bytes=260680
+drain outside run        n=10000 new=1 aligned=10000 bytes=1120024
+enqueue                  n=10000 new=485 aligned=0 bytes=260680
+drain inside run         n=10000 new=1 aligned=1 bytes=136
+concrete default         n=1 new=0 aligned=0 bytes=0
+concrete bound           n=1 new=0 aligned=0 bytes=0
+  custom allocations out/in=4096/4096 max bytes=80/96 peak cells=1/1
+any default              n=1 new=0 aligned=4096 bytes=262144
+any bound                n=1 new=0 aligned=8192 bytes=524288
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/1
+any return bound         n=1 new=0 aligned=8192 bytes=458752
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/1
+concrete default         n=8 new=0 aligned=6144 bytes=540672
+concrete bound           n=8 new=0 aligned=0 bytes=0
+  custom allocations out/in=4096/4096 max bytes=80/96 peak cells=8/8
+any default              n=8 new=0 aligned=10240 bytes=704512
+any bound                n=8 new=0 aligned=8192 bytes=524288
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/8
+any return bound         n=8 new=0 aligned=8192 bytes=458752
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/8
+concrete default         n=32 new=0 aligned=7680 bytes=675840
+concrete bound           n=32 new=0 aligned=0 bytes=0
+  custom allocations out/in=4096/4096 max bytes=80/96 peak cells=32/32
+any default              n=32 new=0 aligned=11776 bytes=815104
+any bound                n=32 new=0 aligned=8192 bytes=524288
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/32
+any return bound         n=32 new=0 aligned=8192 bytes=458752
+  custom allocations out/in=0/4096 max bytes=0/96 peak cells=0/32

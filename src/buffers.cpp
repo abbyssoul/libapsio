@@ -15,14 +15,16 @@
 */
 #include "buffers.hpp"
 
+#include <solace/assert.hpp>
 #include <solace/error.hpp>
 #include <solace/utils.hpp>
 
+#include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
-#include <new>
 
 
 using namespace Solace;
@@ -61,15 +63,54 @@ LentBuffer::giveBack() noexcept {
 }
 
 
-BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager) noexcept
+/// Gives Asio the storage of the pool. Asio frees it before it calls the handler, which can then post the next one.
+template <typename T>
+struct BufferPool::DeliveryAllocator {
+	using value_type = T;
+
+	explicit DeliveryAllocator(std::shared_ptr<DeliveryStorage> memory) noexcept
+		: storage{mv(memory)} {}
+
+	template <typename U>
+	DeliveryAllocator(DeliveryAllocator<U> const& other) noexcept  // NOLINT(runtime/explicit): allocators convert
+		: storage{other.storage} {}
+
+	T* allocate(std::size_t count) noexcept {
+		static_assert(sizeof(T) <= sizeof(DeliveryStorage) && alignof(T) <= alignof(DeliveryStorage));
+		assertTrue(count == 1, "BufferPool: one handler at a time");
+
+		return static_cast<T*>(static_cast<void*>(storage->bytes));
+	}
+
+	void deallocate(T*, std::size_t) noexcept {}
+
+	template <typename U>
+	bool operator== (DeliveryAllocator<U> const& other) const noexcept {
+		return storage == other.storage;
+	}
+
+	std::shared_ptr<DeliveryStorage> storage;
+};
+
+
+BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager)
 	: _iocontext{iocontext}
 	, _memoryManager{memoryManager}
-{}
+	, _deliveryStorage{std::make_shared<DeliveryStorage>()} {}
+
+
+BufferPool::~BufferPool() {
+	while (_firstWaiting) {  // One by one: if each destroyed the next, a long queue would exhaust the stack
+		removeFirst();
+	}
+}
 
 
 void
 BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
-	if (!_waiting || _waiting->empty()) {
+	assertTrue(!receiver->_isWaiting, "BufferPool::take(): already waiting");
+
+	if (!_firstWaiting) {
 		auto maybeBuffer = tryTake(size);
 		if (maybeBuffer || _lentCount == 0) {
 			receiver->onBuffer(mv(maybeBuffer));
@@ -77,17 +118,24 @@ BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
 		}
 	}
 
-	try {
-		if (!_waiting) {
-			_waiting.emplace();
-		}
-		// Keep the receiver until the queue has space, so it can report allocation failure.
-		auto& entry = _waiting->emplace_back();
-		entry.size = size;
-		entry.receiver = mv(receiver);
-	} catch (std::bad_alloc const&) {
-		receiver->onBuffer(makeError(GenericError::NOMEM, "BufferPool::take()"));
+	receiver->_sizeWanted = size;
+	receiver->_isWaiting  = true;
+	auto* const last	  = receiver.get();
+	(_lastWaiting ? _lastWaiting->_nextWaiting : _firstWaiting) = mv(receiver);
+	_lastWaiting												= last;
+}
+
+
+std::shared_ptr<BufferPool::Receiver>
+BufferPool::removeFirst() noexcept {
+	auto first	  = mv(_firstWaiting);
+	_firstWaiting = mv(first->_nextWaiting);
+	if (!_firstWaiting) {
+		_lastWaiting = nullptr;
 	}
+	first->_isWaiting = false;
+
+	return first;
 }
 
 
@@ -148,25 +196,48 @@ BufferPool::giveBack(MemoryResource&& memory) noexcept {
 		} else {
 			auto const freed = MemoryResource{mv(memory)};
 		}
-		serve();
 	} catch (std::exception const&) {
-		// No memory to keep a list: whoever waits is served when the next buffer comes back
+		// No memory to keep a list: free the buffer. Whoever waits can get that memory
+		auto const freed = MemoryResource{mv(memory)};
+	}
+
+	if (_firstWaiting) {
+		postDelivery();
 	}
 }
 
 
 void
-BufferPool::serve() {
-	while (_waiting && !_waiting->empty()) {
-		auto maybeBuffer = tryTake(_waiting->front().size);
-		if (!maybeBuffer && _lentCount > 0) {
-			return;
-		}
-
-		// Not at once: whoever gives a buffer back is in the middle of something
-		asio::post(_iocontext, [receiver = mv(_waiting->front().receiver), buffer = mv(maybeBuffer)]() mutable {
-			receiver->onBuffer(mv(buffer));
-		});
-		_waiting->pop_front();
+BufferPool::postDelivery() noexcept {
+	if (_isDeliveryPosted) {
+		return;
 	}
+
+	_isDeliveryPosted = true;
+	asio::post(_iocontext,
+			   asio::bind_allocator(DeliveryAllocator<std::byte>{_deliveryStorage}, [weakPool = weak_from_this()]() {
+				   if (auto const pool = weakPool.lock()) {
+					   pool->_isDeliveryPosted = false;
+					   pool->deliver();
+				   }
+			   }));
+}
+
+
+void
+BufferPool::deliver() {
+	if (!_firstWaiting) {
+		return;
+	}
+
+	auto maybeBuffer = tryTake(_firstWaiting->_sizeWanted);
+	if (!maybeBuffer && _lentCount > 0) {  // The next one that is given back leads here again
+		return;
+	}
+
+	auto const receiver = removeFirst();
+	if (_firstWaiting) {  // There can be enough for more of them
+		postDelivery();
+	}
+	receiver->onBuffer(mv(maybeBuffer));
 }

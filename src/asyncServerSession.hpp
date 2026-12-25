@@ -514,7 +514,7 @@ struct AsyncSessionBase
 	 */
 	static constexpr size_t MinPipedSize = 128 * 1024;
 
-	/// A pipe for data that is read, or a null pointer if it has to be copied, as the connection needs it in memory.
+	/// A pipe for data that is read, or nothing if it has to be copied, as the connection needs it in memory.
 	std::optional<PipedData> takePipe(size_t size) noexcept {
 		return size >= MinPipedSize && canSendPipes() ? _server.pipes().take() : std::nullopt;
 	}

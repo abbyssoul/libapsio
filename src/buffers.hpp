@@ -28,9 +28,8 @@
 
 #include <asio/io_context.hpp>
 
-#include <deque>
+#include <cstddef>
 #include <memory>
-#include <optional>
 #include <vector>
 
 
@@ -74,12 +73,22 @@ private:
 struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	using size_type = Solace::MemoryManager::size_type;
 
-	/// A session waiting for a buffer. The pool keeps it alive until delivery or pool destruction.
+	/**
+	 * A session waiting for a buffer. The pool keeps it alive until delivery or pool destruction. It has a place in the
+	 * queue of its own, so that to wait takes no memory and can not fail.
+	 */
 	struct Receiver {
 		virtual void onBuffer(Result<LentBuffer>&& result) = 0;
 
 	protected:
-		~Receiver() = default;
+		virtual ~Receiver() = default;
+
+	private:
+		friend struct BufferPool;
+
+		std::shared_ptr<Receiver>	_nextWaiting{};
+		size_type					_sizeWanted{0};
+		bool						_isWaiting{false};
 	};
 
 	/// Most memory kept for further messages. To get it from the system each time takes longer than to fill it.
@@ -88,7 +97,8 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	/// Sizes are multiples of this, so that a buffer fits more than one message.
 	static constexpr size_type SizeStep = 64 * 1024;
 
-	BufferPool(asio::io_context& iocontext, Solace::MemoryManager& memoryManager) noexcept;
+	BufferPool(asio::io_context& iocontext, Solace::MemoryManager& memoryManager);
+	~BufferPool();
 
 	BufferPool(BufferPool const&) = delete;
 	BufferPool& operator= (BufferPool const&) = delete;
@@ -97,8 +107,8 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	 * Get a buffer, now or later.
 	 * @param size Number of bytes needed. The buffer can be larger.
 	 * @param receiver Called at once if there is memory and nobody else waits for some. Otherwise it is called when
-	 * others have given back enough, or with an error if nobody has any and there still is too little.
-	 * If the queue cannot store the request, the receiver gets NOMEM immediately.
+	 * others have given back enough, or with an error if nobody has any and there still is too little. It must not wait
+	 * for another buffer already.
 	 */
 	void take(size_type size, std::shared_ptr<Receiver> receiver);
 
@@ -115,18 +125,27 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 private:
 	friend struct LentBuffer;
 
-	struct Waiting {
-		size_type	size;
-		std::shared_ptr<Receiver> receiver;
+	/// Memory for the handler that delivers. There is one at a time, so that delivery can not fail for lack of memory.
+	struct DeliveryStorage {
+		alignas(std::max_align_t) std::byte bytes[256];
 	};
+
+	template <typename T>
+	struct DeliveryAllocator;
 
 	Result<LentBuffer>
 	tryTake(size_type size);
 
 	void giveBack(Solace::MemoryResource&& memory) noexcept;
 
-	/// Give those who wait what there is, in the order in which they came.
-	void serve();
+	/// Serve the first of those who wait, but not at once: whoever gives a buffer back is in the middle of something.
+	void postDelivery() noexcept;
+
+	/// Give the first of those who wait a buffer, if there is one now.
+	void deliver();
+
+	std::shared_ptr<Receiver>
+	removeFirst() noexcept;
 
 	asio::io_context&						_iocontext;
 	Solace::MemoryManager&					_memoryManager;
@@ -134,8 +153,10 @@ private:
 	size_type								_idleSize{0};
 	size_type								_lentSize{0};
 	size_t									_lentCount{0};
-	// Even an empty deque can allocate. Construct it only when a request has to wait.
-	std::optional<std::deque<Waiting>>		_waiting;
+	std::shared_ptr<Receiver>				_firstWaiting{};  //!< Each keeps the next one alive
+	Receiver*								_lastWaiting{nullptr};
+	std::shared_ptr<DeliveryStorage>		_deliveryStorage;  //!< The handler can outlive the pool
+	bool									_isDeliveryPosted{false};
 };
 
 }  // namespace impl

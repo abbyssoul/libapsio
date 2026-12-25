@@ -21,7 +21,10 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 
 using namespace Solace;
@@ -109,6 +112,60 @@ TEST_F(TestBuffers, areGivenInTheOrderOfRequests) {
 	EXPECT_EQ("abcd", events);
 }
 
+TEST_F(TestBuffers, whoAsksLaterDoesNotOvertake) {
+	take(14 * Step, 'a');
+	take(Step, 'b');
+	buffers.clear();
+	take(Step, 'c');  // Before the first one is served
+	EXPECT_EQ("a", events);
+	iocontext.poll();
+	EXPECT_EQ("abc", events);
+}
+
+TEST_F(TestBuffers, aReceiverWaitsForOneAtATime) {
+	auto const receiver = std::make_shared<Request>(*this, 'b');
+	take(14 * Step, 'a');
+	_pool->take(Step, receiver);
+	EXPECT_ANY_THROW(_pool->take(Step, receiver));
+
+	buffers.clear();
+	iocontext.poll();
+	EXPECT_EQ("ab", events);
+	_pool->take(Step, receiver);  // Its turn is over, so it can ask again
+	EXPECT_EQ("abb", events);
+}
+
+TEST_F(TestBuffers, aReceiverCanWaitAgainWhenItIsCalled) {
+	struct Again final : BufferPool::Receiver, std::enable_shared_from_this<Again> {
+		explicit Again(TestBuffers& test) noexcept
+			: _test{test} {}
+
+		void onBuffer(apsio::Result<LentBuffer>&& result) override {
+			_test.events += 'x';
+			if (result && !_buffer) {
+				_buffer = result.moveResult();
+				_test._pool->take(14 * Step, shared_from_this());
+				_buffer->giveBack();
+			}
+		}
+
+		TestBuffers&			  _test;
+		std::optional<LentBuffer> _buffer{};
+	};
+
+	take(14 * Step, 'a');
+	_pool->take(14 * Step, std::make_shared<Again>(*this));
+	take(14 * Step, 'b');
+	buffers.clear();
+	iocontext.poll();
+	EXPECT_EQ("axb", events);
+
+	buffers.clear();
+	iocontext.restart();
+	iocontext.poll();
+	EXPECT_EQ("axbx", events);
+}
+
 TEST_F(TestBuffers, whatIsKeptIsFreedForOthers) {
 	take(6 * Step, 'a');
 	take(6 * Step, 'b');
@@ -166,4 +223,16 @@ TEST_F(TestBuffers, canOutliveTheirPool) {
 	EXPECT_EQ(0U, memory.size());
 	iocontext.poll();
 	EXPECT_EQ("a", events);
+}
+
+TEST_F(TestBuffers, canGoWhileADeliveryIsPosted) {
+	auto loop = std::make_unique<asio::io_context>();
+	_pool	  = std::make_shared<BufferPool>(*loop, memory);
+	take(14 * Step, 'a');
+	take(Step, 'b');
+	buffers.clear();
+	_pool.reset();
+	loop.reset();  // Destroys the handler, which has never run
+	EXPECT_EQ("a", events);
+	EXPECT_EQ(0U, memory.size());
 }

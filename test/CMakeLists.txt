@@ -49,5 +49,10 @@ add_test(
 add_executable(test_bufferAllocation EXCLUDE_FROM_ALL test_bufferAllocation.cpp ../src/buffers.cpp)
 target_include_directories(test_bufferAllocation PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test_bufferAllocation PRIVATE ${PROJECT_NAME})
+# Asio does not use operator new for its handlers. Only the GNU linkers can redirect what it uses.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(test_bufferAllocation PRIVATE "LINKER:--wrap=aligned_alloc")
+  target_compile_definitions(test_bufferAllocation PRIVATE APSIO_WRAPS_ALIGNED_ALLOC)
+endif()
 add_dependencies(test_${PROJECT_NAME} test_bufferAllocation)
 add_test(NAME test_bufferAllocation COMMAND test_bufferAllocation)
