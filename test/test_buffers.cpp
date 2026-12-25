@@ -34,17 +34,26 @@ namespace {
 constexpr BufferPool::size_type Step = BufferPool::SizeStep;
 
 struct TestBuffers : public ::testing::Test {
-	/// Ask for a buffer. What comes of it is added to 'events'.
-	void take(BufferPool::size_type size, char name) {
-		_pool->take(size, [this, name](apsio::Result<LentBuffer>&& result) {
-			events += name;
+	struct Request final : BufferPool::Receiver {
+		Request(TestBuffers& test, char name) noexcept
+			: _test{test}
+			, _name{name} {}
+
+		void onBuffer(apsio::Result<LentBuffer>&& result) override {
+			_test.events += _name;
 			if (result) {
-				buffers.push_back(result.moveResult());
+				_test.buffers.push_back(result.moveResult());
 			} else {
-				events += '!';
+				_test.events += '!';
 			}
-		});
-	}
+		}
+
+		TestBuffers& _test;
+		char		 _name;
+	};
+
+	/// Ask for a buffer. What comes of it is added to 'events'.
+	void take(BufferPool::size_type size, char name) { _pool->take(size, std::make_shared<Request>(*this, name)); }
 
 	MemoryManager				memory{16 * Step};  // 14 of them can be lent
 	asio::io_context			iocontext;

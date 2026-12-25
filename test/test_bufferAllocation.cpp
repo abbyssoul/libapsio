@@ -14,17 +14,66 @@
  *  limitations under the License.
  */
 // Keep the replacement allocation functions in this executable alone.
+#include "asyncServerSession.hpp"
 #include "buffers.hpp"
 
 #include <solace/utils.hpp>
 
 #include <cstdlib>
 #include <new>
+#include <type_traits>
 
 
 namespace {
 
 thread_local bool failAllocation = false;
+
+using apsio::impl::FileWork;
+
+static_assert(!std::is_copy_constructible_v<FileWork>);
+static_assert(!std::is_copy_assignable_v<FileWork>);
+static_assert(std::is_nothrow_move_constructible_v<FileWork>);
+static_assert(std::is_nothrow_move_assignable_v<FileWork>);
+
+struct Content final : kasofs::SharedContent {
+	kasofs::Result<size_type> read(size_type offset, Solace::MutableMemoryView dest) override {
+		return Solace::Ok(size_type{offset == 7 ? dest.size() : 0});
+	}
+
+	kasofs::Result<size_type> write(size_type, Solace::MemoryView data) override {
+		return Solace::Ok(size_type{data.size()});
+	}
+
+	kasofs::Result<void> sync() override { return Solace::Ok(); }
+};
+
+/// Isolate the operation itself from driver creation and Asio's executor queue.
+bool
+runsWithoutAllocation(FileWork::Reply reply, bool abandon) {
+	auto	   content	= std::make_shared<Content>();
+	auto const observer = std::weak_ptr{content};
+	auto const pipes	= std::make_shared<apsio::impl::PipePool>();
+
+	Solace::byte data[7]{};
+	failAllocation = true;
+	auto work	   = FileWork{.reply = reply, .content = Solace::mv(content), .offset = 7};
+	if (reply == FileWork::Reply::Read) {
+		work.dest  = Solace::wrapMemory(data);
+		work.piped = pipes->take();
+	} else if (reply == FileWork::Reply::Write) {
+		work.data = Solace::wrapMemory(data);
+	}
+	auto slot = apsio::impl::RequestSlot{{}, {}};
+	slot.work.emplace(Solace::mv(work));
+	auto	   outcome	= Solace::mv(*slot.work).run(abandon);
+	auto const released = observer.expired();
+	slot.release();
+	failAllocation = false;
+
+	auto const expected = reply == FileWork::Reply::FSync ? 0U : 7U;
+
+	return released && (abandon ? !outcome : outcome && *outcome == expected);
+}
 
 }  // anonymous namespace
 
@@ -58,6 +107,12 @@ main() {
 	using apsio::impl::BufferPool;
 	using apsio::impl::LentBuffer;
 
+	for (auto const reply : {FileWork::Reply::Read, FileWork::Reply::Write, FileWork::Reply::FSync}) {
+		if (!runsWithoutAllocation(reply, false) || !runsWithoutAllocation(reply, true)) {
+			return EXIT_FAILURE;
+		}
+	}
+
 	asio::io_context	  io;
 	Solace::MemoryManager memory{BufferPool::SizeStep};
 
@@ -66,37 +121,46 @@ main() {
 	failAllocation = false;
 
 	auto const pool = std::make_shared<BufferPool>(io, memory);
-	LentBuffer held;
-	pool->take(1, [&held](apsio::Result<LentBuffer>&& result) { held = result.moveResult(); });
-
-	// The only buffer is in use. Force the queue to grow even on implementations with inline storage.
-	auto const			 noMemory = Solace::makeError(Solace::GenericError::NOMEM, "buffer");
-	unsigned			 refused  = 0;
-	unsigned			 served	  = 0;
-	BufferPool::Receiver receive  = [&](apsio::Result<LentBuffer>&& result) {
-		if (result) {
-			++served;
-		} else if (result.getError() == noMemory) {
-			++refused;
+	struct Receiver final : BufferPool::Receiver {
+		void onBuffer(apsio::Result<LentBuffer>&& result) override {
+			if (!result) {
+				if (result.getError() == Solace::makeError(Solace::GenericError::NOMEM, "buffer")) {
+					++refused;
+				}
+			} else if (isFirst) {
+				isFirst = false;
+				held	= result.moveResult();
+			} else {
+				++served;
+			}
 		}
+
+		LentBuffer held;
+		bool	   isFirst{true};
+		unsigned   refused{0};
+		unsigned   served{0};
 	};
 
+	auto const receive = std::make_shared<Receiver>();
+	pool->take(1, receive);
+
+	// The only buffer is in use. Force the queue to grow even on implementations with inline storage.
 	unsigned requests = 0;
-	while (requests < 1024 && !refused) {
+	while (requests < 1024 && !receive->refused) {
 		auto receiver  = receive;
 		failAllocation = true;
 		pool->take(1, Solace::mv(receiver));
 		failAllocation = false;
 		++requests;
 	}
-	if (refused != 1 || served != 0) {
+	if (receive->refused != 1 || receive->served != 0) {
 		return EXIT_FAILURE;
 	}
 
 	// Retry with allocation restored. Every accepted request must still complete exactly once.
 	pool->take(1, receive);
-	held.giveBack();
+	receive->held.giveBack();
 	io.run();
 
-	return refused == 1 && served == requests && pool->lentCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+	return receive->refused == 1 && receive->served == requests && pool->lentCount() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -64,6 +64,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <sys/resource.h>  // setrlimit
 #include <sys/socket.h>  // socketpair
 #include <sys/stat.h>  // chmod
@@ -340,6 +341,16 @@ struct Client {
 
 		throw std::runtime_error("stat");
 	}
+
+#ifndef _WIN32
+	/// Did the failed accept drop the queued connection? Do not run the retry timer while checking.
+	bool wasDropped() {
+		char probe{};
+		auto const count = ::recv(_socket.native_handle(), &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+
+		return count == 0 || (count < 0 && errno == ECONNRESET);
+	}
+#endif  // _WIN32
 
 	/// Close the connection, whatever the server is sending.
 	void disconnect() { _socket.close(); }
@@ -2374,10 +2385,10 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	_iocontext.run_one_for(std::chrono::seconds{1});
 	EXPECT_EQ(1, observer.errors);
 
-#if defined(__APPLE__)
-	// The kernel drops a connection that it has no descriptor for. Others leave it in the queue.
-	client = std::make_unique<Client>(_iocontext, _socketPath);
-#endif
+	// macOS and Valgrind can drop a connection on descriptor exhaustion. Linux normally leaves it queued.
+	if (client->wasDropped()) {
+		client = std::make_unique<Client>(_iocontext, _socketPath);
+	}
 	EXPECT_TRUE(is<styxe::Response::Version>(client->negotiate(styxe::kProtocolVersion)));
 	EXPECT_EQ(1U, observer.sessions.size());
 	for (auto const& session : observer.sessions) {
@@ -2572,6 +2583,33 @@ TEST_F(TestSlowDisk, syncCoversWritesThatArrivedBefore) {
 	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
 	EXPECT_EQ(sync, client.receivedTag());
 	EXPECT_TRUE(_disk->hasBegun(SlowFs::SyncOffset));
+}
+
+TEST_F(TestSlowDisk, syncDoesNotWaitForLaterWrites) {
+	_disk->release({SlowFs::SyncOffset});
+	listen();
+	auto	   client	= open(styxe::_9P2000L::kProtocolVersion);
+	auto const data		= StringView{"text"};
+	auto const first	= client.post(styxe::Request::Write{{2, 1}, data.view()});
+	auto const sync		= client.post(styxe::_9P2000L::Request::FSync{2, 0});
+	auto const second	= client.post(styxe::Request::Write{{2, 2}, data.view()});
+	auto const lastSync = client.post(styxe::_9P2000L::Request::FSync{2, 0});
+	runServer();
+	_disk->waitFor(1);
+	_disk->waitFor(2);
+
+	_disk->release({1});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_EQ(first, client.receivedTag());
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
+	EXPECT_EQ(sync, client.receivedTag());
+	EXPECT_FALSE(client.hasResponse());
+
+	_disk->release({2});
+	EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	EXPECT_EQ(second, client.receivedTag());
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::FSync>(client.receive()));
+	EXPECT_EQ(lastSync, client.receivedTag());
 }
 
 TEST_F(TestSlowDisk, attributesChangeAfterWritesThatArrivedBefore) {
@@ -3742,7 +3780,7 @@ struct TestLargeReads : public TestDiskSession, public ::testing::WithParamInter
 	static std::string pattern(size_t size, uint32 seed) {
 		auto text = std::string(size, '\0');
 		for (auto& c : text) {
-			seed = seed * 1664525U + 1013904223U;
+			seed = static_cast<uint32>(uint64{seed} * 1664525U + 1013904223U);  // Modulo 2^32
 			c = static_cast<char>(seed >> 24);
 		}
 		return text;
@@ -3904,9 +3942,9 @@ TEST_P(TestLargeReads, nothingIsLeftForOthersWhenAClientIsGone) {
 TEST_P(TestLargeReads, withoutAPipeDataIsCopied) {
 	auto const content = pattern(1024 * 1024, 4);
 	put("big", content);
-	std::vector<std::shared_ptr<impl::PipedData>> all;
+	std::vector<impl::PipedData> all;
 	while (auto pipe = server().pipes().take()) {
-		all.push_back(mv(pipe));
+		all.push_back(mv(*pipe));
 	}
 	EXPECT_GE(impl::PipePool::MaxPipes, all.size());
 
@@ -3924,9 +3962,9 @@ TEST_P(TestLargeReads, largeCopiesAreNotMadeByTheServersThread) {
 	auto const maybeFs = _vfs.registerFilesystem<CachedFs>(disk);
 	ASSERT_TRUE(maybeFs.isOk());
 	ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "cached", *maybeFs, 0, Owner, kasofs::FilePermissions{0666}).isOk());
-	std::vector<std::shared_ptr<impl::PipedData>> all;
+	std::vector<impl::PipedData> all;
 	while (auto pipe = server().pipes().take()) {
-		all.push_back(mv(pipe));
+		all.push_back(mv(*pipe));
 	}
 
 	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion, LargeMessageSize};
@@ -3954,7 +3992,7 @@ TEST_P(TestLargeReads, aPipeWithDataIsNotUsedAgain) {
 	EXPECT_EQ(0U, server().pipes().idleCount());
 
 	pipe = server().pipes().take();
-	ASSERT_TRUE(pipe != nullptr);
+	ASSERT_TRUE(pipe.has_value());
 	pipe->isBroken = true;
 	pipe.reset();
 	EXPECT_EQ(0U, server().pipes().idleCount());
@@ -4012,9 +4050,9 @@ TEST_P(TestSendThread, onlyDelaysLargeResponses) {
 TEST_P(TestSendThread, copiesAreSentByItToo) {
 	auto const content = pattern(1024 * 1024, 12);
 	put("big", content);
-	std::vector<std::shared_ptr<impl::PipedData>> all;
+	std::vector<impl::PipedData> all;
 	while (auto pipe = server().pipes().take()) {
-		all.push_back(mv(pipe));
+		all.push_back(mv(*pipe));
 	}
 
 	auto client = openFile("big");

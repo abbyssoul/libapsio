@@ -72,7 +72,7 @@ struct RememberedName {
 
 private:
 	LookUp				_lookUp;
-	AccountRecord		_record;
+	AccountRecord		_record{};
 	Solace::StringView	_name{};
 	Solace::uint32		_id{0};
 	TimePoint			_validUntil{TimePoint::min()};

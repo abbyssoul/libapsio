@@ -132,9 +132,8 @@ Auth::TrustedLocalUsers::authenticate(Claim const& claim) {
 
 Auth::Strategy&
 Auth::Policy::findAuthStrategyFor(Match userReq) const noexcept {
-	auto it = std::find_if(std::begin(_authPolicies), std::end(_authPolicies), [userReq](Auth::Policy::ACL const& acl) {
-		return acl.match.matches(userReq);
-	});
+	auto it = std::ranges::find_if(
+		_authPolicies, [userReq](Auth::Policy::ACL const& acl) noexcept { return acl.match.matches(userReq); });
 
 	if (it == std::end(_authPolicies) || !it->strategy) {
 		return denyAll;

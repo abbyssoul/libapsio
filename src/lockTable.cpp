@@ -58,7 +58,7 @@ LockTable::makeRange(uint64 start, uint64 length) noexcept {
 
 LockTable::Lock const*
 LockTable::findConflict(Lock const& wanted) const noexcept {
-	auto const it = std::find_if(_locks.begin(), _locks.end(), [&wanted](Lock const& held) {
+	auto const it = std::ranges::find_if(_locks, [&wanted](Lock const& held) noexcept {
 		return held.nodeId == wanted.nodeId
 				&& (held.isExclusive || wanted.isExclusive)
 				&& overlaps(held.range, wanted.range)
@@ -92,12 +92,12 @@ LockTable::acquire(Lock wanted, size_t maxLocks) {
 
 apsio::Result<void>
 LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, size_t maxLocks) {
-	auto const isAffected = [&](Lock const& held) {
+	auto const isAffected = [&](Lock const& held) noexcept {
 		return held.nodeId == nodeId && overlaps(held.range, range) && isSameOwner(held.owner, owner);
 	};
 
 	// Locks of one owner do not overlap: at most one of them extends past both ends of the range.
-	auto const split = std::find_if(_locks.begin(), _locks.end(), [&](Lock const& held) {
+	auto const split = std::ranges::find_if(_locks, [&](Lock const& held) noexcept {
 		return isAffected(held) && held.range.first < range.first && held.range.last > range.last;
 	});
 	if (split != _locks.end()) {

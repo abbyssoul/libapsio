@@ -47,10 +47,9 @@ impl::isSocketName(std::string const& user) noexcept {
 		return false;
 	}
 #endif
-	return !user.empty() && user.front() != '.' &&
-		   std::none_of(user.begin(), user.end(), [](char c) {
-			   return c == '/' || static_cast<unsigned char>(c) < ' ' || c == '\x7f';
-		   });
+	return !user.empty() && user.front() != '.' && std::ranges::none_of(user, [](char c) noexcept {
+		return c == '/' || static_cast<unsigned char>(c) < ' ' || c == '\x7f';
+	});
 }
 
 

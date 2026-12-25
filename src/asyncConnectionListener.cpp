@@ -192,7 +192,7 @@ bindAcceptor(Acceptor& acceptor, Endpoint const& endpoint) {
 Solace::Result<apsio::impl::SocketFile, asio::error_code>
 apsio::impl::startAcceptor(asio::local::stream_protocol::acceptor& acceptor, DialString const& ds, int backlog) {
 	auto const path = as_string(ds.address);
-	if (path.empty() || path.find('\0') != path.npos) {
+	if (path.empty() || path.contains('\0')) {
 		return asio::error_code{asio::error::invalid_argument};
 	}
 	if (path.size() > MaxSocketPathLength) {

@@ -210,6 +210,7 @@ See [examples](examples/README.md) for servers that serve files named on their c
 
 ## Building
 
+Use CMake 3.20 or newer and a C++23 compiler and standard library.
 The build uses [Conan 2](https://docs.conan.io/2/installation.html). libsolace, libstyxe and libkasofs are not on
 ConanCenter in their current form, so export their recipes into the Conan cache once before the first build:
 ```shell
@@ -219,7 +220,7 @@ DEPS_SOURCE=.. bash ci/export-deps.sh  # or uses sibling checkouts
 TLS needs OpenSSL 3, which Conan provides. To build without it, use the Conan option `-o "&:with_tls=False"` or the
 CMake option `-DAPSIO_WITH_TLS=OFF`. To listen on a `tls:` endpoint is then an error.
 
-To build and test the Conan package itself: `conan create . --build=missing`.
+To build and test the Conan package itself: `conan create . --build=missing -s compiler.cppstd=23`.
 ```shell
 ./configure --enable-debug --enable-sanitizer
 make test

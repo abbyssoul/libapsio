@@ -107,8 +107,7 @@ readPinnedKeys(std::string const& fileName) {
 		}
 
 		digest = toLower(mv(digest));
-		auto const isDigest = digest.size() == 2 * SHA256_DIGEST_LENGTH &&
-				std::all_of(digest.begin(), digest.end(), isHexDigit);
+		auto const isDigest = digest.size() == 2 * SHA256_DIGEST_LENGTH && std::ranges::all_of(digest, isHexDigit);
 		if (!isDigest || !(words >> user) || (words >> rest)) {
 			return refuse("list of keys", fileName);
 		}
@@ -181,7 +180,7 @@ userInAddress(X509* certificate, std::string const& domain) {
 	}
 
 	auto const at = address.find('@');
-	if (at == address.npos || address.find('\0') != address.npos) {
+	if (at == address.npos || address.contains('\0')) {
 		return {};
 	}
 	if (toLower(address.substr(at + 1)) != domain) {

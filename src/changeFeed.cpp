@@ -106,7 +106,7 @@ ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs:
 	, _user{user}
 {
 	_hub->_feeds.push_back(this);
-	_observer = _vfs.addObserver([this](kasofs::Change const& change) { onChange(change); });
+	_observer = _vfs.addObserver([this](kasofs::Change const& change) noexcept { onChange(change); });
 }
 
 
@@ -119,7 +119,7 @@ ChangeFeed::~ChangeFeed() {
 
 bool
 ChangeFeed::watch(styxe::Fid fid, kasofs::INode::Id id) {
-	if (_fids.find(fid) != _fids.end()) {
+	if (_fids.contains(fid)) {
 		return true;
 	}
 
@@ -211,7 +211,7 @@ ChangeFeed::onChange(kasofs::Change const& change) noexcept {
 		}
 
 		if (_listener) {
-			_listener();
+			_listener->onNews();
 		}
 	} catch (std::exception const&) {  // No memory: this one can not be told, so everything has to be forgotten
 		forgetAll();

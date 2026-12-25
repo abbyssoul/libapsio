@@ -28,7 +28,7 @@
 
 #include <memory>
 #include <mutex>
-#include <vector>
+#include <optional>
 
 
 namespace apsio {
@@ -48,6 +48,9 @@ struct PipedData {
 
 	PipedData(Ends pipe, std::shared_ptr<PipePool> pool) noexcept;
 	~PipedData();
+
+	PipedData(PipedData&& rhs) noexcept;
+	PipedData& operator= (PipedData&& rhs) noexcept;
 
 	PipedData(PipedData const&) = delete;
 	PipedData& operator= (PipedData const&) = delete;
@@ -83,9 +86,8 @@ struct PipePool : public std::enable_shared_from_this<PipePool> {
 	PipePool(PipePool const&) = delete;
 	PipePool& operator= (PipePool const&) = delete;
 
-	/// An empty pipe, or a null pointer if there is none. Then the data has to be copied.
-	std::shared_ptr<PipedData>
-	take() noexcept;
+	/// Borrow an empty pipe if available. Otherwise the caller copies the data.
+	std::optional<PipedData> take() noexcept;
 
 	/// Number of pipes that are not in use.
 	size_t idleCount() const noexcept;
@@ -96,7 +98,8 @@ private:
 	void giveBack(PipedData::Ends pipe, bool isEmpty) noexcept;
 
 	mutable std::mutex				_mutex;
-	std::vector<PipedData::Ends>	_idle;
+	PipedData::Ends					_idle[MaxPipes]{};
+	size_t							_idleCount{0};
 	size_t							_count{0};  //!< Pipes in use and idle ones
 };
 

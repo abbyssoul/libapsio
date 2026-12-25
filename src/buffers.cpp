@@ -68,11 +68,11 @@ BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager
 
 
 void
-BufferPool::take(size_type size, Receiver receiver) {
+BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
 	if (!_waiting || _waiting->empty()) {
 		auto maybeBuffer = tryTake(size);
 		if (maybeBuffer || _lentCount == 0) {
-			receiver(mv(maybeBuffer));
+			receiver->onBuffer(mv(maybeBuffer));
 			return;
 		}
 	}
@@ -86,7 +86,7 @@ BufferPool::take(size_type size, Receiver receiver) {
 		entry.size = size;
 		entry.receiver = mv(receiver);
 	} catch (std::bad_alloc const&) {
-		receiver(makeError(GenericError::NOMEM, "BufferPool::take()"));
+		receiver->onBuffer(makeError(GenericError::NOMEM, "BufferPool::take()"));
 	}
 }
 
@@ -165,7 +165,7 @@ BufferPool::serve() {
 
 		// Not at once: whoever gives a buffer back is in the middle of something
 		asio::post(_iocontext, [receiver = mv(_waiting->front().receiver), buffer = mv(maybeBuffer)]() mutable {
-			receiver(mv(buffer));
+			receiver->onBuffer(mv(buffer));
 		});
 		_waiting->pop_front();
 	}

@@ -1,0 +1,14 @@
+# glibc keeps its name service modules loaded after account lookups.
+# Match only reachable loader metadata. Lost blocks and allocations made by the library still fail.
+{
+   glibc-nss-module-loader
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:dl_open_worker_begin
+   ...
+   fun:_dl_open
+   fun:do_dlopen
+   ...
+   fun:__nss_module_load
+}

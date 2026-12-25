@@ -29,7 +29,6 @@
 #include <asio/io_context.hpp>
 
 #include <deque>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -75,8 +74,13 @@ private:
 struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	using size_type = Solace::MemoryManager::size_type;
 
-	/// Called with a buffer, or an error if there can not be one.
-	using Receiver = std::function<void(Result<LentBuffer>&&)>;
+	/// A session waiting for a buffer. The pool keeps it alive until delivery or pool destruction.
+	struct Receiver {
+		virtual void onBuffer(Result<LentBuffer>&& result) = 0;
+
+	protected:
+		~Receiver() = default;
+	};
 
 	/// Most memory kept for further messages. To get it from the system each time takes longer than to fill it.
 	static constexpr size_type MaxIdleSize = 32 * 1024 * 1024;
@@ -96,7 +100,7 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	 * others have given back enough, or with an error if nobody has any and there still is too little.
 	 * If the queue cannot store the request, the receiver gets NOMEM immediately.
 	 */
-	void take(size_type size, Receiver receiver);
+	void take(size_type size, std::shared_ptr<Receiver> receiver);
 
 	/// Allocate memory for something else than a large message. What is kept here is freed if it is needed for that.
 	Result<Solace::MemoryResource>
@@ -113,7 +117,7 @@ private:
 
 	struct Waiting {
 		size_type	size;
-		Receiver	receiver;
+		std::shared_ptr<Receiver> receiver;
 	};
 
 	Result<LentBuffer>

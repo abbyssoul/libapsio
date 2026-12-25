@@ -4,7 +4,7 @@ libapsio is the reference 9P file server: libstyxe for the protocol, libkasofs f
 
 Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
 They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
-Apply them to library code, examples and tests. Keep changes local and keep the code buildable as C++17 through C++23.
+Apply them to library code, examples and tests. Keep changes local and require C++23 or newer.
 
 - Follow the [library design principles](docs/coding_convention.md#library-design-principles). Prefer fixed-size
   storage for known counts. The application owns threads, process lifetime and logging destinations.
@@ -20,9 +20,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
 - Format with `.clang-format`: tabs, 120 columns, and the return type on its own line in top-level definitions.
 - Dependencies that are not released yet (libsolace, libstyxe and libkasofs) must be exported to the Conan cache first:
   `bash ci/export-deps.sh` (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts).
-- `make test` runs `conan install` only when `build/<type>/CMakeCache.txt` is missing. After changing a sibling
-  dependency, export it again (`conan export .` in its checkout) and delete that file, or the build keeps the old
-  package: this hid a libkasofs fix from libapsio's tests more than once.
+- After changing a sibling dependency, export it again (`conan export .` in its checkout).
+  Make refreshes the Conan graph on each build so changes to dependencies and `CPPSTD` take effect.
 - 9P behaviour is tested end to end in `test/test_session.cpp`, over a Unix socket. Add new protocol tests there.
   An ill-formed request (another dialect's message, or one the session state does not accept, such as a walk
   before attach) closes the connection without a reply. This is the maintainer's security decision: do not turn

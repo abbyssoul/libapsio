@@ -31,6 +31,22 @@ once:
 - **A tag that is in use** makes a request ill-formed.
 - **Limits:** a session works on `maxRequests` at once.
 
+### Ownership of a request
+
+Each request slot stores its file operation and the views of its buffers in place. The posted job keeps
+the session and its slots alive. The worker drops its reference to the file before posting the result,
+even if the client left or the driver threw. A large read keeps its pipe in the slot through the last
+send. Only an empty, intact pipe returns to the pool.
+
+Outstanding writes link to the previous unfinished write. An `fsync` remembers the latest write when
+it arrives. As writes finish, the session updates those links until the `fsync` can run. This needs
+one link per slot, regardless of how many writes are outstanding.
+
+While a session waits for a large buffer, the pool holds a reference to that session. The session
+keeps the header and the receiving slot. The change feed borrows its owning session for synchronous
+notifications. The file operation and these callbacks need no separate heap storage. Asio can still
+allocate to post jobs, and the buffer pool's waiting queue can grow.
+
 ### Threads of the application
 
 The library starts no threads. The application decides how many there are, and passes them to the constructor of the

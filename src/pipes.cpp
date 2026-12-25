@@ -19,7 +19,7 @@
 
 #include <asio/error.hpp>
 
-#include <new>  // std::bad_alloc
+#include <utility>  // std::swap
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -44,15 +44,36 @@ PipedData::PipedData(Ends pipe, std::shared_ptr<PipePool> pool) noexcept
 {}
 
 
+PipedData::PipedData(PipedData&& rhs) noexcept
+	: size{exchange(rhs.size, 0)}
+	, isBroken{exchange(rhs.isBroken, false)}
+	, _ends{exchange(rhs._ends, Ends{})}
+	, _pool{mv(rhs._pool)} {}
+
+
+PipedData&
+PipedData::operator= (PipedData&& rhs) noexcept {
+	using std::swap;
+	swap(size, rhs.size);
+	swap(isBroken, rhs.isBroken);
+	swap(_ends, rhs._ends);
+	_pool.swap(rhs._pool);
+
+	return *this;
+}
+
+
 PipedData::~PipedData() {
-	_pool->giveBack(_ends, size == 0 && !isBroken);
+	if (_pool) {
+		_pool->giveBack(_ends, size == 0 && !isBroken);
+	}
 }
 
 
 size_t
 PipePool::idleCount() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
-	return _idle.size();
+	return _idleCount;
 }
 
 
@@ -93,41 +114,33 @@ sendFrom(MemoryView& data, int socket, int flags) noexcept {
 
 
 PipePool::~PipePool() {
-	for (auto const pipe : _idle) {
-		closeEnds(pipe);
+	while (_idleCount) {
+		closeEnds(_idle[--_idleCount]);
 	}
 }
 
 
-std::shared_ptr<PipedData>
+std::optional<PipedData>
 PipePool::take() noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	auto ends = PipedData::Ends{};
-	if (!_idle.empty()) {
-		ends = _idle.back();
-		_idle.pop_back();
+	if (_idleCount) {
+		ends = _idle[--_idleCount];
 	} else {
 		int pipe[2];
 		if (_count >= MaxPipes || ::pipe2(pipe, O_CLOEXEC) != 0) {
-			return nullptr;
+			return std::nullopt;
 		}
 
 		ends = {pipe[0], pipe[1]};
 		if (::fcntl(ends.write, F_SETPIPE_SZ, Capacity) < Capacity) {  // The user has too many: small ones do not help
 			closeEnds(ends);
-			return nullptr;
+			return std::nullopt;
 		}
 		_count += 1;
 	}
 
-	try {
-		_idle.reserve(MaxPipes);
-		return std::make_shared<PipedData>(ends, shared_from_this());  // Takes the pipe only if it does not throw
-	} catch (std::bad_alloc const&) {
-		closeEnds(ends);
-		_count -= 1;
-		return nullptr;
-	}
+	return PipedData{ends, shared_from_this()};
 }
 
 
@@ -135,7 +148,7 @@ void
 PipePool::giveBack(PipedData::Ends pipe, bool isEmpty) noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	if (isEmpty) {
-		_idle.push_back(pipe);  // There is space for all of them since the first one was taken
+		_idle[_idleCount++] = pipe;
 	} else {
 		closeEnds(pipe);
 		_count -= 1;
@@ -205,9 +218,9 @@ NoSigPipe::~NoSigPipe() {
 PipePool::~PipePool() = default;
 
 
-std::shared_ptr<PipedData>
+std::optional<PipedData>
 PipePool::take() noexcept {
-	return nullptr;
+	return std::nullopt;
 }
 
 

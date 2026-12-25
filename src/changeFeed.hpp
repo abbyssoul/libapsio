@@ -29,7 +29,6 @@
 #include <asio/io_context.hpp>
 
 #include <deque>
-#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -96,8 +95,15 @@ struct ChangeFeed {
 	ChangeFeed(ChangeFeed const&) = delete;
 	ChangeFeed& operator= (ChangeFeed const&) = delete;
 
-	/// Set what to call when there is news. It is called in the middle of operations of the VFS, so it must not use it.
-	void setListener(std::function<void()> listener) { _listener = Solace::mv(listener); }
+	/// The owning session outlives the feed. Notification runs inside a VFS operation and must not use the VFS.
+	struct Listener {
+		virtual void onNews() = 0;
+
+	protected:
+		~Listener() = default;
+	};
+
+	void setListener(Listener& listener) noexcept { _listener = &listener; }
 
 	/// Watch the file of a fid until unwatch is called. False if changes would not be noticed.
 	bool
@@ -167,7 +173,7 @@ private:
 	kasofs::Vfs&					_vfs;
 	kasofs::User					_user;
 	kasofs::Vfs::ObserverId			_observer;
-	std::function<void()>			_listener{};
+	Listener*												_listener{nullptr};
 	std::unordered_map<styxe::Fid, WatchedFid>				_fids;
 	std::unordered_map<Solace::uint64, WatchedNode>			_nodes;
 
