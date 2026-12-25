@@ -20,6 +20,7 @@
 #include "server.hpp"
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 namespace apsio {
@@ -70,7 +71,7 @@ struct SimpleServer final :
 	listen(Solace::DialString endpoint, Config&& config);
 
 private:
-	std::vector<std::shared_ptr<Session>> _sessions;
+	std::unordered_set<std::shared_ptr<Session>> _sessions;
 	std::vector<std::weak_ptr<ConnectionListener>> _listeners;
 };
 

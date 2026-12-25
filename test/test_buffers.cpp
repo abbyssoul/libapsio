@@ -236,3 +236,48 @@ TEST_F(TestBuffers, canGoWhileADeliveryIsPosted) {
 	EXPECT_EQ("a", events);
 	EXPECT_EQ(0U, memory.size());
 }
+
+TEST_F(TestBuffers, memoryOfSessionsIsCounted) {
+	auto first = _pool->reserve(10 * Step);
+	ASSERT_TRUE(first.isOk());
+	EXPECT_EQ(10 * Step, _pool->reservedSize());
+	EXPECT_EQ(0U, memory.size());
+	EXPECT_FALSE(_pool->allocate(7 * Step).isOk());
+	EXPECT_TRUE(_pool->allocate(6 * Step).isOk());
+
+	EXPECT_FALSE(_pool->reserve(5 * Step).isOk());  // Large messages need the rest
+	EXPECT_TRUE(_pool->reserve(4 * Step).isOk());
+	EXPECT_EQ(10 * Step, _pool->reservedSize());
+
+	{ auto const moved = first.moveResult(); }
+	EXPECT_EQ(0U, _pool->reservedSize());
+}
+
+TEST_F(TestBuffers, sessionsThatEndMakeRoomForMessages) {
+	auto maybeReserved = _pool->reserve(8 * Step);
+	ASSERT_TRUE(maybeReserved.isOk());
+	auto reserved = std::make_optional(maybeReserved.moveResult());
+	take(4 * Step, 'a');
+	take(4 * Step, 'b');
+	iocontext.poll();
+	EXPECT_EQ("a", events);
+
+	reserved.reset();
+	iocontext.restart();
+	iocontext.poll();
+	EXPECT_EQ("ab", events);
+}
+
+TEST_F(TestBuffers, keptOnesMakeRoomForSessions) {
+	take(12 * Step, 'a');
+	buffers.clear();
+	EXPECT_EQ(12 * Step, _pool->idleSize());
+	EXPECT_TRUE(_pool->reserve(8 * Step).isOk());
+	EXPECT_EQ(0U, _pool->idleSize());
+}
+
+TEST_F(TestBuffers, reservedMemoryCanOutliveThePool) {
+	auto const reserved = _pool->reserve(Step);
+	EXPECT_TRUE(reserved.isOk());
+	_pool.reset();
+}

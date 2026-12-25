@@ -63,6 +63,26 @@ private:
 };
 
 
+/// Counts memory of a session that others allocate, such as OpenSSL, for as long as this object exists.
+struct ReservedMemory {
+	using size_type = Solace::MemoryManager::size_type;
+
+	ReservedMemory() noexcept = default;
+	ReservedMemory(size_type size, std::weak_ptr<BufferPool> pool) noexcept;
+	~ReservedMemory();
+
+	ReservedMemory(ReservedMemory&& rhs) noexcept;
+	ReservedMemory& operator= (ReservedMemory&& rhs) noexcept;
+
+	ReservedMemory(ReservedMemory const&) = delete;
+	ReservedMemory& operator= (ReservedMemory const&) = delete;
+
+private:
+	size_type					_size{0};
+	std::weak_ptr<BufferPool>	_pool{};
+};
+
+
 /**
  * Lends buffers for large messages to the sessions of a server. A session has one only while it works on such a message,
  * so the memory depends on the work in progress, not on the number of clients.
@@ -116,6 +136,17 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	Result<Solace::MemoryResource>
 	allocate(size_type size) noexcept;
 
+	/**
+	 * Count memory of a new session that is not allocated here. Without this, the limit of the memory manager would mean
+	 * little: a TLS session takes several times as much as its buffers do. The session has got its buffers already.
+	 * @return An error if sessions would take so much that too little is left for large messages.
+	 */
+	Result<ReservedMemory>
+	reserve(size_type size) noexcept;
+
+	/// Memory that is counted, but not allocated here.
+	size_type reservedSize() const noexcept { return _reservedSize; }
+
 	/// Memory that is kept for further messages.
 	size_type idleSize() const noexcept { return _idleSize; }
 
@@ -124,6 +155,13 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 
 private:
 	friend struct LentBuffer;
+	friend struct ReservedMemory;
+
+	/// Part of the memory that is left to the others: to sessions by large messages, and the other way around.
+	static constexpr size_type ShareOfOthers = 8;
+
+	/// Free what is kept until there is room for something.
+	bool makeRoom(size_type size) noexcept;
 
 	Result<LentBuffer>
 	tryTake(size_type size);
@@ -144,6 +182,7 @@ private:
 	std::vector<Solace::MemoryResource>		_idle;  //!< The last one was used last: the processor may still have it cached
 	size_type								_idleSize{0};
 	size_type								_lentSize{0};
+	size_type								_reservedSize{0};
 	size_t									_lentCount{0};
 	std::shared_ptr<Receiver>				_firstWaiting{};  //!< Each keeps the next one alive
 	Receiver*								_lastWaiting{nullptr};

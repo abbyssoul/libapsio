@@ -16,6 +16,7 @@
 #include "asyncServerSession.hpp"
 #include "buffers.hpp"
 #include "failAllocation.hpp"
+#include "sendGate.hpp"
 
 #include <solace/utils.hpp>
 
@@ -168,6 +169,51 @@ dropsLongQueue() {
 	return wasKept && last.expired() && next == 1;
 }
 
+struct Sender final : apsio::impl::SendGate::Sender {
+	explicit Sender(apsio::impl::SendGate& gate) noexcept
+		: _gate{gate} {}
+
+	void onSendTurn() override {
+		++turns;
+		_gate.leave(*this);
+	}
+
+	bool hasArrived() noexcept override { return false; }
+
+	unsigned turns{0};
+
+private:
+	apsio::impl::SendGate& _gate;
+};
+
+
+/// Everyone gets a turn to send, although nothing can be allocated from the first wait on, not even a timer.
+bool
+sendsWithoutAllocation() {
+	using apsio::impl::SendGate;
+
+	asio::io_context	 io;
+	auto const			 gate = std::make_shared<SendGate>(io);
+	std::vector<std::shared_ptr<Sender>> senders;
+	for (std::size_t i = 0; i < 1000; ++i) {
+		senders.push_back(std::make_shared<Sender>(*gate));
+	}
+
+	failAllocation = true;
+	for (auto const& sender : senders) {
+		gate->enter(sender);
+	}
+	gate->leave(*senders.front());
+	io.run();
+	failAllocation = false;
+
+	auto const hasTurnFrom = senders.begin() + static_cast<std::ptrdiff_t>(SendGate::MaxTurns);
+	return std::all_of(senders.begin(), hasTurnFrom, [](auto const& sender) { return sender->turns == 0; }) &&
+		   std::all_of(hasTurnFrom, senders.end(), [](auto const& sender) {
+			   return sender->turns == 1 && sender.use_count() == 1;
+		   });
+}
+
 }  // anonymous namespace
 
 
@@ -179,7 +225,8 @@ main() {
 		}
 	}
 
-	auto const isPassed = servesWithoutAllocation(true) && servesWithoutAllocation(false) && dropsLongQueue();
+	auto const isPassed = servesWithoutAllocation(true) && servesWithoutAllocation(false) && dropsLongQueue() &&
+						  sendsWithoutAllocation();
 
 	return isPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

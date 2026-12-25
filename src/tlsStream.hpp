@@ -50,6 +50,9 @@ namespace impl {
  * It has to stay where it is, and open or closed but not destroyed, until the handlers of its operations were called.
  */
 struct TlsStream {
+	/// Memory that OpenSSL has for a connection, in bytes. Measured with 100,000 of them.
+	static constexpr size_t OwnMemory = 28 * 1024;
+
 	using next_layer_type = asio::ip::tcp::socket;
 	using lowest_layer_type = next_layer_type::lowest_layer_type;
 	using executor_type = next_layer_type::executor_type;
@@ -189,6 +192,9 @@ private:
 
 struct TlsStream : public asio::ssl::stream<asio::ip::tcp::socket> {
 	using asio::ssl::stream<asio::ip::tcp::socket>::stream;
+
+	/// Memory for a connection, in bytes: Asio has two buffers of 17 KiB besides what OpenSSL has.
+	static constexpr size_t OwnMemory = 62 * 1024;
 
 	static constexpr bool sendsInKernel() noexcept { return false; }
 	static constexpr bool receivesInKernel() noexcept { return false; }

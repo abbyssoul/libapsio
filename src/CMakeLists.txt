@@ -10,6 +10,7 @@ set(SOURCE_FILES
     lockTable.cpp
     buffers.cpp
     pipes.cpp
+    sendGate.cpp
     server.cpp
     simpleServer.cpp
     )

@@ -24,8 +24,10 @@
 
 #include <asio/steady_timer.hpp>
 
-#include <algorithm>  // std::min, std::remove_if
+#include <algorithm>  // std::min
 #include <chrono>
+#include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -111,9 +113,63 @@ asio::error_code
 adoptSocket(asio::ip::tcp::acceptor& acceptor, int descriptor);
 
 
-/// Send small messages at once instead of waiting for more: a client may wait for them before it sends anything.
-void sendWithoutDelay(asio::ip::tcp::socket& connection) noexcept;
-inline void sendWithoutDelay(asio::local::stream_protocol::socket&) noexcept {}
+/// Seconds without traffic until the system asks whether a client is still there, between questions, and their number.
+constexpr int KeepAliveIdle = 60;
+constexpr int KeepAliveInterval = 10;
+constexpr int KeepAliveCount = 6;
+
+/**
+ * Send small messages at once instead of waiting for more: a client may wait for them before it sends anything. And
+ * notice clients that are gone without a word, such as after a power cut: nothing else would ever end their sessions.
+ */
+void prepareConnection(asio::ip::tcp::socket& connection) noexcept;
+inline void prepareConnection(asio::local::stream_protocol::socket&) noexcept {}
+
+
+/**
+ * Sessions of a listener that have not ended. Each holds an entry, which it drops when it ends: that takes the same time
+ * however many there are. Used by the thread of the server only.
+ */
+template <typename SessionType>
+struct SessionList {
+	struct Entry {
+		/// @throws std::bad_alloc
+		explicit Entry(std::shared_ptr<SessionList> list)
+			: _list{Solace::mv(list)}
+			, _place{_list->_sessions.emplace(_list->_sessions.end())}
+		{}
+
+		~Entry() { _list->_sessions.erase(_place); }
+
+		Entry(Entry const&) = delete;
+		Entry& operator= (Entry const&) = delete;
+
+		void setSession(std::shared_ptr<SessionType> const& session) noexcept { *_place = session; }
+
+	private:
+		std::shared_ptr<SessionList>								_list;  //!< It can outlive the listener
+		typename std::list<std::weak_ptr<SessionType>>::iterator	_place;
+	};
+
+	size_t size() const noexcept { return _sessions.size(); }
+
+	/// Keep all sessions alive, so that they can end meanwhile. @throws std::bad_alloc
+	std::vector<std::shared_ptr<SessionType>>
+	hold() const {
+		std::vector<std::shared_ptr<SessionType>> sessions;
+		sessions.reserve(_sessions.size());
+		for (auto const& weakSession : _sessions) {
+			if (auto session = weakSession.lock()) {
+				sessions.push_back(Solace::mv(session));
+			}
+		}
+
+		return sessions;
+	}
+
+private:
+	std::list<std::weak_ptr<SessionType>>	_sessions;
+};
 
 
 /// How a listener makes the connection of a session from one that it accepted. Here they are the same.
@@ -201,14 +257,7 @@ struct AsyncServer final :
 	reloadCredentials() override {
 		auto result = Result<void>{Solace::Ok()};
 		auto const isWithoutMemory = runsOutOfMemory([&]() {
-			std::vector<std::shared_ptr<SessionType>> sessions;
-			for (auto const& weakSession : _sessions) {
-				if (auto session = weakSession.lock()) {
-					sessions.push_back(Solace::mv(session));
-				}
-			}
-
-			result = _transport.reload(sessions);
+			result = _transport.reload(_sessions->hold());
 		});
 
 		if (isWithoutMemory) {
@@ -324,21 +373,21 @@ protected:
 
 	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
 	void startSession(Accepted&& peer) {
-		if (connectionCount() >= _config.maxConnections) {  // The peer is dropped: its connection closes
+		if (_sessions->size() >= _config.maxConnections) {  // The peer is dropped: its connection closes
 			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
 			return;
 		}
 
-		sendWithoutDelay(peer);
-		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, _connectionToken);
+		prepareConnection(peer);
+		auto entry = std::make_shared<typename SessionList<SessionType>::Entry>(_sessions);
+		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, entry);
 		if (!session) {
 			report(session.getError());
 			return;
 		}
 
-		_sessions.erase(std::remove_if(_sessions.begin(), _sessions.end(), [](auto const& old) { return old.expired(); }),
-						_sessions.end());
-		_sessions.emplace_back(*session);
+		entry->setSession(*session);
+		entry.reset();  // From now on it is the session's
 
 		// The observer comes first: a session can end as soon as it starts
 		guarded(*session, [&]() {
@@ -346,9 +395,6 @@ protected:
 			(*session)->start();
 		})();
 	}
-
-	/// Number of sessions that have not ended: each holds a reference to the token, as does this listener.
-	size_t connectionCount() const noexcept { return _connectionToken.use_count() - 1; }
 
 	static Solace::StringView
 	asView(std::string const& text) noexcept {
@@ -369,8 +415,7 @@ private:
 	asio::steady_timer			_retryTimer;
 	OperationStorage			_acceptStorage;  //!< For either: accepting, or waiting for the timer
 	Delay						_retryDelay{MinRetryDelay};
-	std::vector<std::weak_ptr<SessionType>>	_sessions;
-	std::shared_ptr<void>		_connectionToken{std::make_shared<char>()};
+	std::shared_ptr<SessionList<SessionType>>	_sessions{std::make_shared<SessionList<SessionType>>()};
 
 	std::string					_address;
 	std::string					_service;

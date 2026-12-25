@@ -36,6 +36,10 @@
 #include <sys/socket.h>  // SO_PEERCRED
 #include <unistd.h>  // getpeereid
 #endif
+#if defined(__linux__)
+#include <linux/sockios.h>  // SIOCOUTQ
+#include <sys/ioctl.h>
+#endif
 
 
 using namespace Solace;
@@ -342,6 +346,22 @@ selectProtocol(StringView requestedVersion) noexcept {
 	return none;
 }
 
+
+}  // namespace
+
+
+int
+apsio::impl::unacknowledgedSize([[maybe_unused]] asio::detail::socket_type socket) noexcept {
+#if defined(__linux__)
+	int size = 0;
+	return ::ioctl(socket, SIOCOUTQ, &size) == 0 ? size : 0;
+#else
+	return 0;
+#endif
+}
+
+
+namespace  {
 
 /// Errno code of an error, for the dialects that report one. Errors that carry no errno are I/O errors.
 uint32
@@ -927,6 +947,10 @@ protected:
 			return exchange->authenticate(uname, uid, aname);
 		}();
 
+		if (!user && user.getError() == makeError(GenericError::AGAIN, "attach")) {  // Nothing was decided
+			return responseNAK(user.getError());
+		}
+
 		logAuthDecision(claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
 			countFailure(!hadFailed);
@@ -1025,14 +1049,14 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				sessionHandler.hashFid(req.newfid, *maybeEntry);
 			}
 
-			reply() << styxe::Response::Walk{0, {}};
+			reply() << styxe::Response::Walk{};
 			return responseOk();
 		}
 
-		styxe::Response::Walk resp{0, {}};
+		styxe::Response::Walk resp{};
 		auto walked = walkFrom(*maybeEntry, req.path, resp);
 		if (!walked) {
-			if (resp.nqids == 0) {  // Not even the first element could be walked
+			if (resp.qids.empty()) {  // Not even the first element could be walked
 				return responseNAK(walked.getError());
 			}
 
@@ -1062,8 +1086,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		sessionHandler.setChangesFid(newfid);
-		styxe::Response::Walk response{1, {}};
-		response.qids[0] = styxe::Qid{uint64{1} << 62, 0, std::to_underlying(styxe::QidType::FILE)};  // As no node has
+		styxe::Response::Walk response{};
+		static_cast<void>(response.qids.push_back(
+			styxe::Qid{uint64{1} << 62, 0, std::to_underlying(styxe::QidType::FILE)}));  // As no node has
 		reply() << response;
 		return responseOk();
 	}
@@ -1744,7 +1769,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto const addQid = [&walked](kasofs::INode::Id id, kasofs::INode const& node) {
-			walked.qids[walked.nqids++] = nodeToQid(id, node);
+			static_cast<void>(walked.qids.push_back(nodeToQid(id, node)));
 		};
 		auto const isParent = [](StringView name) { return kasofs::Vfs::kParentDir.equals(name); };
 		auto const* const end = names + count;
@@ -1808,7 +1833,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return makeError(GenericError::BADF, "short IO: not attached fid");
 		}
 
-		styxe::Response::Walk walked{0, {}};
+		styxe::Response::Walk walked{};
 		auto maybeTarget = walkFrom(*maybeEntry, path, walked);
 		if (!maybeTarget) {
 			return maybeTarget.moveError();

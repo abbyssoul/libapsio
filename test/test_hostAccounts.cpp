@@ -20,10 +20,20 @@
  ******************************************************************************/
 #include "hostAccounts.hpp"    // Class being tested.
 
+#include "apsio/auth.hpp"
+
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstdio>  // snprintf
+
+#if defined(__linux__)
+#include <solace/posixErrorDomain.hpp>
+
+#include <cerrno>
+
+#include <sys/resource.h>
+#endif
 
 
 using namespace Solace;
@@ -80,3 +90,40 @@ TEST(TestOwnerNames, areThoseOfTheHost) {
 		EXPECT_EQ(groupName(id, record), names.group(id));
 	}
 }
+
+#if defined(__linux__)
+
+// To check a virtual call, the sanitizer needs file descriptors itself
+#if defined(__SANITIZE_ADDRESS__)
+#define APSIO_IS_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define APSIO_IS_SANITIZED
+#endif
+#endif
+
+TEST(TestFindAccount, lackOfDescriptorsIsNotLackOfAnAccount) {
+	auto const name = StringView{"daemon"};  // Unlike root, systemd does not make it up
+	EXPECT_TRUE(findAccount(name).isOk());
+	EXPECT_EQ(makeError(GenericError::NOENT, "account"), findAccount("no such user").getError());
+
+	auto limit = rlimit{};
+	ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &limit));
+	auto const lowered = rlimit{0, limit.rlim_max};  // Open files stay open
+	ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &lowered));
+	auto const outcome = findAccount(name);
+#if !defined(APSIO_IS_SANITIZED)
+	auto strategy = apsio::Auth::TrustedLocalUsers{};
+	auto const decision = strategy.authenticate(apsio::Auth::Claim{name, none, "", {}});
+#endif
+	ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
+
+	ASSERT_TRUE(outcome.isError());
+	EXPECT_EQ(EMFILE, outcome.getError().value());
+#if !defined(APSIO_IS_SANITIZED)
+	ASSERT_TRUE(decision.isError());
+	EXPECT_EQ(makeError(GenericError::AGAIN, "auth"), decision.getError());
+#endif
+}
+
+#endif  // __linux__

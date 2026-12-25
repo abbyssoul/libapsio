@@ -26,6 +26,7 @@
 #include "handOver.hpp"
 #include "pipes.hpp"
 #include "hostUser.hpp"
+#include "sendGate.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
 
@@ -728,6 +729,49 @@ TEST_F(TestTls, memoryForLargeMessagesIsOnlyBorrowed) {
 	expectLargeMessagesAreServed();
 	EXPECT_EQ(0U, _apsio.buffers().lentCount());
 	EXPECT_LE(LargeMessage, _apsio.buffers().idleSize());  // It was used, and is kept for anybody
+}
+
+TEST_F(TestTls, manyLargeResponsesTakeTurns) {
+	constexpr auto FileSize = size_t{40000};
+	constexpr auto ClientCount = impl::SendGate::MaxTurns + 20;
+	auto const maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(FileSize);
+	ASSERT_TRUE(maybeRamFs.isOk());
+	ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "file", *maybeRamFs, kasofs::RamFS::kNodeType, kasofs::User{0, 0},
+							kasofs::FilePermissions{0666}).isOk());
+	_config.maxConnections = 200;
+	listen();
+
+	auto const mine = issueFor(_me);
+	std::string content(FileSize, '\0');
+	for (size_t i = 0; i < content.size(); ++i) {
+		content[i] = static_cast<char>(i * 7 + i / 251);
+	}
+	std::vector<std::unique_ptr<TlsClient>> clients;
+	for (size_t i = 0; i < ClientCount; ++i) {
+		clients.push_back(std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine));
+		ASSERT_EQ(Outcome::Attached, clients.back()->attach(_me, LargeMessage));
+		ASSERT_TRUE(clients.back()->open("file", styxe::OpenMode::RDWR));
+	}
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(),
+			  clients[0]->call(styxe::Request::Write{{2, 0}, wrapMemory(content.data(), content.size())}));
+
+	byte buffer[64];
+	auto writer = ByteWriter{wrapMemory(buffer)};
+	auto messageWriter = styxe::RequestWriter{writer, 1};
+	messageWriter << styxe::Request::Read{2, 0, FileSize};
+	auto mostTurns = size_t{0};
+	for (int round = 0; round < 3; ++round) {
+		for (auto const& client : clients) {
+			ASSERT_TRUE(client->send(writer.viewWritten()));
+			mostTurns = std::max(mostTurns, _apsio.sendGate()->turnCount());
+		}
+		for (auto const& client : clients) {
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client->receiveResponse());
+			ASSERT_EQ(FileSize + sizeof(uint32), client->payloadSize);
+			ASSERT_EQ(0, memcmp(content.data(), client->payload() + sizeof(uint32), content.size()));
+		}
+	}
+	EXPECT_LT(1U, mostTurns);
 }
 
 void

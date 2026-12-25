@@ -121,7 +121,8 @@ struct Strategy {
 	/**
 	 * Decide without an exchange of messages, when a client attaches without having authenticated.
 	 * @param claim What the client says, and what is known about it.
-	 * @return The user to serve the client as, or an error to refuse it.
+	 * @return The user to serve the client as, or an error to refuse it. GenericError::AGAIN means that this can not be
+	 * decided now, such as for lack of file descriptors: the client is told so, and it does not count as a failure.
 	 */
 	virtual Result<kasofs::User>
 	authenticate(Claim const& claim);

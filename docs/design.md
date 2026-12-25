@@ -85,7 +85,7 @@ attributes and truncation. These are short unless the disk is very slow or not r
 | `authPolicy` | denies everyone | Who can attach, see [Authentication](#authentication) |
 | `newFileKind` | none | Driver and node type of the files clients create. Without it they can create only directories |
 | `maxConnections` | 32 | A connection over the limit is closed at once |
-| `backlog` | 32 | Connections the OS keeps waiting to be accepted |
+| `backlog` | 4096 | Connections the OS keeps waiting to be accepted: all clients come back at once after a restart. The OS can have a lower limit |
 | `tls` | none | Certificates of a `tls:` endpoint and of its users, see [TLS](#tls). Only such an endpoint has it |
 | `forwardTo` | none | Directory of Unix sockets to pass TLS connections to, see [Forwarding](#forwarding) |
 | `gatewayUid` | none | The user that a forwarding process runs as, which can hand connections over |
@@ -108,6 +108,10 @@ ends, after checking that the path still names the socket it made.
 
 A Unix endpoint can use a socket that exists already, such as one that systemd passes to a service, with
 `inheritedSocket`. Then the listener leaves its file alone.
+
+Clients can vanish without a word, such as in a power cut. So the OS asks TCP clients that were silent for 60 s whether
+they are still there (keepalive), and ends the connection if there is no answer for another 60 s. A client that is only
+quiet answers without noticing.
 
 A TCP port can be used again at once after a server has stopped (`SO_REUSEADDR`), but not while one listens on it.
 
@@ -301,6 +305,13 @@ A request has exactly one response. Handlers write into a buffer limited to the 
 frame is sent. If a handler fails after it began to write, the partial response is discarded and replaced by an error in
 the format of the dialect.
 
+Responses of more than 8 KiB to other computers take turns: 64 sessions send at a time, the others wait in line
+(`SendGate`). If thousands began at once, their first packets would not fit into the transmit queue of the network card.
+Linux drops a connection that loses all of them after a few seconds, and the client is never told. A turn ends when the
+client has acknowledged nearly everything, or after half a second, so slow clients do not hold up others. The deadline to
+take a response begins with the turn. Responses that wait are in the memory of the server, within its limit, and not in
+that of the sockets.
+
 A handler either completes the response, enters a new session state, or fails in a way that has no response. The last
 closes the connection.
 
@@ -332,6 +343,10 @@ Handlers of cancelled operations still run later. They see that the session has 
   a time and reads no further request meanwhile, so requests stay in order, and a client that sends many does not keep
   others from their turn. A client that sends or receives slowly keeps a buffer for `requestTimeout` at most. If nobody
   has any and it still does not fit, the session ends. An eighth of the memory is not lent, for new sessions.
+- **A session counts its own size** too, and what OpenSSL has for it: about 55 KiB for a TLS client that has one request
+  at a time, 27 KiB for others. The manager does not allocate that, so `BufferPool::reserve` only keeps account. Sessions
+  can take up to seven eighths of the limit. Then new ones are refused, so that there is something left for large
+  messages. Open files, and the data that waits in sockets, are not counted.
 - **Before a client has attached**, its requests can not be larger than an authentication exchange needs: a larger one
   ends the connection. So strangers can not take the memory of others.
 - **The limit:** the default manager of `SimpleServer` allows 16 MiB together. Give it a larger one to serve many clients

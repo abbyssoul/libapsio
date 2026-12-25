@@ -18,7 +18,6 @@
 // Output formatting
 #include <solace/output_utils.hpp>
 #include <iostream>
-#include <algorithm>
 
 using namespace Solace;
 using namespace apsio;
@@ -67,7 +66,7 @@ SimpleServer::onError(DialString endpoint, Error error) {
 void
 SimpleServer::onSessionAccepted(DialString endpoint, std::shared_ptr<Session> session) {
 	std::cerr << "New session on ('" << endpoint << "'): " << std::endl;
-	_sessions.emplace_back(mv(session));
+	_sessions.insert(mv(session));
 }
 
 
@@ -75,8 +74,6 @@ void
 SimpleServer::onSessionTerminated(std::shared_ptr<Session> session) {
 	auto const sessionCount = _sessions.size();
 	std::clog << ">>> Server session closed [" << sessionCount;
-	_sessions.erase(
-				std::remove(_sessions.begin(), _sessions.end(), session),
-				_sessions.end());
+	_sessions.erase(session);
 	std::clog << " -> " << _sessions.size() << "]\n";
 }

@@ -27,6 +27,7 @@
 #include "hostAccounts.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
+#include "sendGate.hpp"
 
 #include <styxe/styxe.hpp>
 #include <kasofs/kasofs.hpp>
@@ -456,6 +457,7 @@ struct AsyncSessionBase
 	: public Session
 	, public ChangeFeed::Listener
 	, public BufferPool::Receiver
+	, public SendGate::Sender
 	, public std::enable_shared_from_this<AsyncSessionBase> {
 
 	AsyncSessionBase(Server& server,
@@ -468,6 +470,7 @@ struct AsyncSessionBase
 		, _config{config}
 		, _protocolHandler{UnversionedSessionHandler{config.maxMessageSize}}
 		, _changes{server.changes()}
+		, _sendGate{server.sendGate()}
 	{
 		_slots.emplace_back(std::make_unique<RequestSlot>(Solace::mv(inBuffer), Solace::mv(outBuffer)));
 	}
@@ -483,6 +486,9 @@ struct AsyncSessionBase
 	void logHeader(styxe::MessageHeader const& header, const char* dirGlyph) const;
 
 	virtual void start();
+
+	/// Memory of this session besides its buffers.
+	void setOwnMemory(ReservedMemory&& memory) noexcept { _ownMemory = Solace::mv(memory); }
 
 	/// Whether a request is worked on that was not answered yet.
 	bool
@@ -611,6 +617,8 @@ protected:
 	std::optional<NewsWait>		_newsWait{};
 	RequestSlot					_newsSlot{Solace::MemoryResource{}, Solace::MemoryResource{}};
 	std::weak_ptr<ChangeHub>	_changes;  //!< Gone with the server
+	std::weak_ptr<SendGate>		_sendGate;  //!< Gone with the server
+	ReservedMemory				_ownMemory{};
 
 	/// Storage buffer to read inbound fixed-size message header
 	Solace::byte			_headerStorage[styxe::headerSize()];
@@ -623,6 +631,10 @@ struct HasHandshake : std::false_type {};
 
 template <typename Socket>
 struct HasHandshake<Socket, std::void_t<decltype(&Socket::identifyPeer)>> : std::true_type {};
+
+
+/// Bytes that were written to a socket and that its peer has not acknowledged, or 0 if the system does not tell.
+int unacknowledgedSize(asio::detail::socket_type socket) noexcept;
 
 
 template<typename ProtocolType>
@@ -671,6 +683,9 @@ public:
 
 		_receiveDeadline.timer.cancel();
 		_sendDeadline.timer.cancel();
+		if (auto const gate = _sendGate.lock()) {
+			gate->leave(*this);
+		}
 		abandonWork();
 		_workGuard.reset();
 		runsOutOfMemory([this]() { resetState(); });
@@ -1253,8 +1268,42 @@ protected:
 		}
 	}
 
-	/// Send the first of the responses, whole, then the next one.
+	/// Whether the client is at the other end of a network, and not a process on this host.
+	bool isRemote() const noexcept {
+		if constexpr (requires { _channel.isHandedOver(); }) {
+			return _channel.isHandedOver();
+		} else {
+			return !std::is_same_v<Socket, asio::local::stream_protocol::socket>;
+		}
+	}
+
+	/// Send the first of the responses, whole, then the next one. A large one waits for its turn. @see SendGate
 	void writeResponse() {
+		auto const& slot = *_responses.front();
+		auto const isLarge = slot.response.size() > SmallMessageSize || (slot.work && slot.work->piped);
+		if (isLarge && isRemote() && !server().sendGate()->enter(shared_from_this())) {
+			return;  // No deadline: it is not the client who takes time
+		}
+
+		beginResponse();
+	}
+
+	void onSendTurn() override {
+		if (!_isTerminated) {
+			guarded(shared_from_this(), [this]() { beginResponse(); })();
+		} else if (auto const gate = _sendGate.lock()) {
+			gate->leave(*this);
+		}
+	}
+
+	/// What can be left for a while although all has arrived: clients may wait for two packets before they acknowledge.
+	static constexpr int MaxUnacknowledged = 4096;
+
+	bool hasArrived() noexcept override {
+		return unacknowledgedSize(socketOf(_channel).native_handle()) <= MaxUnacknowledged;
+	}
+
+	void beginResponse() {
 		expectWithin(_sendDeadline, untilAttached(_config.requestTimeout));
 		auto& slot = *_responses.front();
 		if (slot.work && slot.work->piped) {
@@ -1366,6 +1415,7 @@ protected:
 		}
 
 		expectWithin(_sendDeadline, NoDeadline);
+		server().sendGate()->onWritten(*this);
 		_responses.front()->release();
 		_responses.pop_front();
 		if (!_responses.empty()) {
@@ -1449,9 +1499,24 @@ spawnSession(typename Protocol::socket&& channel,
 	if (!outBuf)
 		return outBuf.moveError();
 
+	using SessionType = impl::AsyncSession<Protocol>;
+	constexpr auto OwnMemory = []() -> size_t {
+		if constexpr (impl::HasHandshake<typename Protocol::socket>::value) {
+			return Protocol::socket::OwnMemory;
+		} else {
+			return 0;
+		}
+	}();
+	auto ownMemory = buffers.reserve(sizeof(SessionType) + sizeof(impl::RequestSlot) + OwnMemory);
+	if (!ownMemory)
+		return ownMemory.moveError();
+
 	// TODO(abbyssoul): Can we avoid memory allocation here and re-use / garbege collect memory?
-	return impl::makeSession<Protocol>(Solace::mv(channel), server, Solace::mv(authPolicy), observer, config,
+	auto session = impl::makeSession<Protocol>(Solace::mv(channel), server, Solace::mv(authPolicy), observer, config,
 									   Solace::mv(connectionToken), inBuf.moveResult(), outBuf.moveResult());
+	session->setOwnMemory(ownMemory.moveResult());
+
+	return Result<std::shared_ptr<SessionType>>{Solace::types::okTag, Solace::mv(session)};
 }
 
 

@@ -61,7 +61,8 @@ ForwardedSession::ForwardedSession(TlsSocket&& client,
 								   std::chrono::milliseconds timeout,
 								   std::shared_ptr<void> connectionToken,
 								   MemoryResource&& requests,
-								   MemoryResource&& responses)
+								   MemoryResource&& responses,
+								   ReservedMemory&& ownMemory)
 	: Session{server, mv(authPolicy), observer}
 	, _client{mv(client)}
 	, _backend{server.iocontext()}
@@ -71,6 +72,7 @@ ForwardedSession::ForwardedSession(TlsSocket&& client,
 	, _connectionToken{mv(connectionToken)}
 	, _requests{mv(requests)}
 	, _responses{mv(responses)}
+	, _ownMemory{mv(ownMemory)}
 {}
 
 
@@ -85,18 +87,24 @@ ForwardedSession::make(TlsSocket&& client,
 					   Observer& observer,
 					   Server::BaseConfig const& config,
 					   std::shared_ptr<void> connectionToken) {
-	auto requests = server.memoryManager().allocate(BufferSize);
+	auto& memory = server.buffers();
+	auto requests = memory.allocate(BufferSize);
 	if (!requests) {
 		return requests.moveError();
 	}
-	auto responses = server.memoryManager().allocate(BufferSize);
+	auto responses = memory.allocate(BufferSize);
 	if (!responses) {
 		return responses.moveError();
+	}
+	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + TlsSocket::OwnMemory);
+	if (!ownMemory) {
+		return ownMemory.moveError();
 	}
 
 	auto session = std::make_shared<ForwardedSession>(mv(client), mv(directory), server, mv(authPolicy), observer,
 													  config.requestTimeout, mv(connectionToken),
-													  requests.moveResult(), responses.moveResult());
+													  requests.moveResult(), responses.moveResult(),
+													  ownMemory.moveResult());
 	return apsio::Result<std::shared_ptr<ForwardedSession>>{types::okTag, mv(session)};
 }
 

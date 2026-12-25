@@ -15,6 +15,9 @@
 */
 #include "hostAccounts.hpp"
 
+#include <solace/posixErrorDomain.hpp>
+
+#include <cerrno>
 #include <cstdio>  // snprintf
 #include <cstring>  // memchr, memcpy
 
@@ -55,9 +58,9 @@ RememberedName::of(uint32 id, TimePoint now) noexcept {
 
 #ifdef _WIN32
 
-Optional<kasofs::User>
+apsio::Result<kasofs::User>
 apsio::impl::findAccount(StringView) noexcept {
-	return none;
+	return makeError(GenericError::NOENT, "account");
 }
 
 
@@ -74,7 +77,18 @@ apsio::impl::groupName(uint32 gid, AccountRecord& record) noexcept {
 
 #else
 
-Optional<kasofs::User>
+namespace /*anonymous*/ {
+
+/// Whether a lookup failed for a reason that passes. Systems report that there is no account by all kinds of errors.
+bool
+isTemporary(int error) noexcept {
+	return error == EMFILE || error == ENFILE || error == ENOMEM || error == EINTR || error == EAGAIN || error == EIO;
+}
+
+}  // anonymous namespace
+
+
+apsio::Result<kasofs::User>
 apsio::impl::findAccount(StringView name) noexcept {
 	char nameBuffer[256];
 	char recordBuffer[4096];
@@ -82,7 +96,7 @@ apsio::impl::findAccount(StringView name) noexcept {
 	// A name must be looked up as it is given: one that is cut short could be the name of another user.
 	auto const nameSize = name.size();
 	if (nameSize == 0 || nameSize >= sizeof(nameBuffer) || memchr(name.data(), 0, nameSize)) {
-		return none;
+		return makeError(GenericError::NOENT, "account");
 	}
 
 	memcpy(nameBuffer, name.data(), nameSize);
@@ -90,11 +104,15 @@ apsio::impl::findAccount(StringView name) noexcept {
 
 	passwd account;
 	passwd* found = nullptr;
-	if (getpwnam_r(nameBuffer, &account, recordBuffer, sizeof(recordBuffer), &found) != 0 || found != &account) {
-		return none;  // There is no such account, or its record is too big
+	auto const error = getpwnam_r(nameBuffer, &account, recordBuffer, sizeof(recordBuffer), &found);
+	if (isTemporary(error)) {
+		return Solace::makeSystemError(error, "account");
+	}
+	if (error != 0 || found != &account) {  // There is no such account, or its record is too big
+		return makeError(GenericError::NOENT, "account");
 	}
 
-	return kasofs::User{account.pw_uid, account.pw_gid};
+	return Ok(kasofs::User{account.pw_uid, account.pw_gid});
 }
 
 

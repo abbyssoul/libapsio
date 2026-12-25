@@ -7,6 +7,7 @@ set(TEST_SOURCE_FILES
         test_hostAccounts.cpp
         test_lockTable.cpp
         test_regularFs.cpp
+        test_sendGate.cpp
         test_server.cpp
         test_session.cpp
     )
@@ -68,4 +69,4 @@ if (NOT WIN32 AND APSIO_WITH_TLS)
   target_link_libraries(test_serverAllocation PRIVATE OpenSSL::SSL)
 endif()
 # With a shared library, its internals have to be part of the test
-target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp)
+target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)

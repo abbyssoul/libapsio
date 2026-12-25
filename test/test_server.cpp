@@ -34,6 +34,11 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <netinet/tcp.h>  // TCP_KEEPIDLE
+#include <sys/socket.h>
+#endif
+
 using namespace Solace;
 using namespace apsio;
 
@@ -277,4 +282,69 @@ TEST_F(TestServer, messageSizeOutOfRangeFails) {
 	config = Server::Config{};
 	config.maxMessageSize = Server::BaseConfig::MaxMessageSize + 1;
 	EXPECT_TRUE(server.listen(unixEndpoint("socket"), mv(config)).isError());
+}
+
+
+TEST_F(TestServer, manyClientsCanWaitToBeAccepted) {
+	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto config = Server::Config{};
+	config.maxConnections = 200;
+	ASSERT_TRUE(server.listen(unixEndpoint("socket"), mv(config)).isOk());
+
+	std::vector<asio::local::stream_protocol::socket> clients;
+	for (int i = 0; i < 100; ++i) {  // The server does nothing meanwhile
+		auto& client = clients.emplace_back(_iocontext);
+		client.open();
+		client.non_blocking(true);
+		asio::error_code ec;
+		client.connect(asio::local::stream_protocol::endpoint{_path}, ec);
+		ASSERT_FALSE(ec) << i << ' ' << ec.message();
+	}
+}
+
+
+TEST_F(TestServer, goneClientsAreNoticed) {
+	auto acceptor = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect(acceptor.local_endpoint());
+	auto accepted = acceptor.accept();
+	impl::prepareConnection(accepted);
+
+	auto keepAlive = asio::socket_base::keep_alive{};
+	accepted.get_option(keepAlive);
+	EXPECT_TRUE(keepAlive.value());
+#if defined(__linux__)
+	auto const option = [&](int name) {
+		int value = 0;
+		socklen_t size = sizeof(value);
+		return getsockopt(accepted.native_handle(), IPPROTO_TCP, name, &value, &size) == 0 ? value : -1;
+	};
+	EXPECT_EQ(impl::KeepAliveIdle, option(TCP_KEEPIDLE));
+	EXPECT_EQ(impl::KeepAliveInterval, option(TCP_KEEPINTVL));
+	EXPECT_EQ(impl::KeepAliveCount, option(TCP_KEEPCNT));
+#endif
+}
+
+
+TEST_F(TestServer, endedSessionsAreForgotten) {
+	using List = impl::SessionList<int>;
+	auto list = std::make_shared<List>();
+	auto const first = std::make_shared<int>(1);
+	auto const second = std::make_shared<int>(2);
+	auto firstEntry = std::make_shared<List::Entry>(list);
+	auto secondEntry = std::make_shared<List::Entry>(list);
+	auto unusedEntry = std::make_shared<List::Entry>(list);
+	firstEntry->setSession(first);
+	secondEntry->setSession(second);
+	EXPECT_EQ(3U, list->size());
+	EXPECT_EQ((std::vector<std::shared_ptr<int>>{first, second}), list->hold());
+
+	unusedEntry.reset();
+	firstEntry.reset();  // The session has ended, although somebody keeps it
+	EXPECT_EQ(1U, list->size());
+	EXPECT_EQ((std::vector<std::shared_ptr<int>>{second}), list->hold());
+	EXPECT_EQ(0, first.use_count() - 1);
+
+	list.reset();  // The listener goes first
+	secondEntry.reset();
 }

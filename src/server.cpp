@@ -47,6 +47,7 @@ Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& mem
 	, _changes{std::make_shared<impl::ChangeHub>(iocontext, vfs)}
 	, _pipes{std::make_shared<impl::PipePool>()}
 	, _buffers{std::make_shared<impl::BufferPool>(iocontext, memManager)}
+	, _sendGate{std::make_shared<impl::SendGate>(iocontext)}
 	, _workers{mv(workers)}
 {}
 

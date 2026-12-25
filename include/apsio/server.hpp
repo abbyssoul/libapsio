@@ -86,6 +86,7 @@ struct BufferPool;
 struct ChangeHub;
 struct LockTable;
 struct PipePool;
+struct SendGate;
 }  // namespace impl
 
 /**
@@ -217,8 +218,12 @@ struct Server {
 		/// Maximum number of concurrent connections allowed. A connection over the limit is closed at once.
 		Solace::uint16		maxConnections{32};
 
-		/// Maximum number of pending connection - backlog.
-		Solace::uint16		backlog{32};
+		/**
+		 * Connections that the system keeps until they are accepted. More are not refused: their clients try again after
+		 * a second or more, so this has to be enough for all clients that return at once when a server restarts. The
+		 * system can have a lower limit, such as net.core.somaxconn on Linux.
+		 */
+		Solace::uint16		backlog{4096};
 
 		/**
 		 * Max size in bytes of a message, its header included. Clients may negotiate a smaller one. Large messages matter
@@ -386,6 +391,9 @@ public:
 	/// Buffers for large messages.
 	impl::BufferPool& buffers() noexcept { return *_buffers; }
 
+	/// Limits how many large responses are on their way to the network.
+	std::shared_ptr<impl::SendGate> const& sendGate() const noexcept { return _sendGate; }
+
 	/// Pipes that carry the content of files to clients without copying it.
 	impl::PipePool& pipes() noexcept { return *_pipes; }
 
@@ -417,6 +425,7 @@ private:
 	std::shared_ptr<impl::ChangeHub>	_changes;
 	std::shared_ptr<impl::PipePool>		_pipes;
 	std::shared_ptr<impl::BufferPool>	_buffers;
+	std::shared_ptr<impl::SendGate>		_sendGate;
 	Workers								_workers;
 };
 

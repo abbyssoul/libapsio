@@ -82,6 +82,12 @@ struct GatewaySocket {
 
 	bool isGateway() const noexcept { return _isGateway; }
 
+	/// Whether this is a connection of the network, that the gateway has handed over.
+	bool isHandedOver() const noexcept { return _control.is_open(); }
+
+	/// Memory besides this object.
+	static constexpr size_t OwnMemory = 0;
+
 	/// Whether something may be sent past this object.
 	static constexpr bool sendsInKernel() noexcept { return true; }
 

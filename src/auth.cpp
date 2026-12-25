@@ -17,7 +17,11 @@
 
 #include "hostAccounts.hpp"
 
+#include <solace/output_utils.hpp>
+#include <solace/posixErrorDomain.hpp>
+
 #include <algorithm>
+#include <iostream>  // std::clog
 
 
 using namespace Solace;
@@ -39,11 +43,15 @@ namespace  {
  * The account a client names. If it gives a uid too, that must be the account's. A uid alone is not enough: the rules
  * of a policy are for names, so one that denies a user would not apply.
  */
-Optional<kasofs::User>
+apsio::Result<kasofs::User>
 lookup(Auth::Claim const& claim) {
-	auto const maybeUser = impl::findAccount(claim.uname);
-	if (maybeUser && claim.uid && *claim.uid != (*maybeUser).uid) {
-		return none;
+	auto maybeUser = impl::findAccount(claim.uname);
+	if (!maybeUser && !(maybeUser.getError() == makeError(GenericError::NOENT, "account"))) {
+		std::clog << "Accounts can not be looked up: " << maybeUser.getError() << '\n';
+		return makeError(GenericError::AGAIN, "auth");
+	}
+	if (!maybeUser || (claim.uid && *claim.uid != (*maybeUser).uid)) {
+		return makeError(GenericError::ACCES, "auth");
 	}
 
 	return maybeUser;
@@ -89,9 +97,12 @@ Auth::DenyAll::begin(Claim const&) {
 
 apsio::Result<kasofs::User>
 Auth::PeerCredentials::authenticate(Claim const& claim) {
-	auto const maybeAccount = lookup(claim);
+	auto maybeAccount = lookup(claim);
+	if (!maybeAccount) {
+		return maybeAccount;
+	}
 	auto const& maybePeer = claim.peer.user;
-	if (!maybeAccount || !maybePeer) {
+	if (!maybePeer) {
 		return makeError(GenericError::ACCES, "auth");
 	}
 
@@ -107,8 +118,11 @@ Auth::PeerCredentials::authenticate(Claim const& claim) {
 
 apsio::Result<kasofs::User>
 Auth::CertificateUsers::authenticate(Claim const& claim) {
-	auto const maybeAccount = lookup(claim);
-	if (!maybeAccount || claim.peer.certificateUser.empty() || !(claim.peer.certificateUser == claim.uname)) {
+	auto maybeAccount = lookup(claim);
+	if (!maybeAccount) {
+		return maybeAccount;
+	}
+	if (claim.peer.certificateUser.empty() || !(claim.peer.certificateUser == claim.uname)) {
 		return makeError(GenericError::ACCES, "auth");
 	}
 	if ((*maybeAccount).uid == 0 && _root != Root::Allowed) {
@@ -121,12 +135,7 @@ Auth::CertificateUsers::authenticate(Claim const& claim) {
 
 apsio::Result<kasofs::User>
 Auth::TrustedLocalUsers::authenticate(Claim const& claim) {
-	auto maybeUser = lookup(claim);
-	if (!maybeUser) {
-		return makeError(GenericError::ACCES, "auth");
-	}
-
-	return Ok(*maybeUser);
+	return lookup(claim);
 }
 
 

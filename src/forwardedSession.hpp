@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_FORWARDEDSESSION_HPP
 #define APSIO_SRC_FORWARDEDSESSION_HPP
 
+#include "buffers.hpp"
 #include "handlerStorage.hpp"
 #include "tls.hpp"
 
@@ -70,7 +71,8 @@ public:
 					 std::chrono::milliseconds timeout,
 					 std::shared_ptr<void> connectionToken,
 					 Solace::MemoryResource&& requests,
-					 Solace::MemoryResource&& responses);
+					 Solace::MemoryResource&& responses,
+					 ReservedMemory&& ownMemory);
 
 	~ForwardedSession() override;
 
@@ -123,6 +125,7 @@ private:
 	std::shared_ptr<void>					_connectionToken;  //!< Counts the session as a connection of its listener
 	Solace::MemoryResource					_requests;
 	Solace::MemoryResource					_responses;
+	ReservedMemory							_ownMemory;  //!< Of this object and OpenSSL
 	OperationStorage						_requestsStorage;  //!< For what copies requests, and all that comes before
 	OperationStorage						_responsesStorage;
 	bool									_isRefused{false};  //!< Whether the other server did not take the connection

@@ -34,6 +34,8 @@
 #include <windows.h>  // CreateFileA
 #else
 #include <fcntl.h>
+#include <netinet/in.h>  // IPPROTO_TCP
+#include <netinet/tcp.h>  // TCP_KEEPIDLE
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>  // sockaddr_un
@@ -298,10 +300,34 @@ apsio::impl::adoptSocket(asio::ip::tcp::acceptor&, int) {
 }
 
 
+namespace /*anonymous*/ {
+
 void
-apsio::impl::sendWithoutDelay(asio::ip::tcp::socket& connection) noexcept {
+setTcpOption([[maybe_unused]] asio::ip::tcp::socket& connection, [[maybe_unused]] int option,
+			 [[maybe_unused]] int value) noexcept {
+#ifndef _WIN32
+	::setsockopt(connection.native_handle(), IPPROTO_TCP, option, &value, sizeof(value));
+#endif
+}
+
+}  // anonymous namespace
+
+
+void
+apsio::impl::prepareConnection(asio::ip::tcp::socket& connection) noexcept {
 	asio::error_code ignored;  // The peer may be gone already
 	connection.set_option(asio::ip::tcp::no_delay{true}, ignored);
+	connection.set_option(asio::socket_base::keep_alive{true}, ignored);
+	// By default, the system waits for two hours. On Windows it still does
+#if defined(TCP_KEEPIDLE)
+	setTcpOption(connection, TCP_KEEPIDLE, KeepAliveIdle);
+#elif defined(TCP_KEEPALIVE)
+	setTcpOption(connection, TCP_KEEPALIVE, KeepAliveIdle);
+#endif
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+	setTcpOption(connection, TCP_KEEPINTVL, KeepAliveInterval);
+	setTcpOption(connection, TCP_KEEPCNT, KeepAliveCount);
+#endif
 }
 
 

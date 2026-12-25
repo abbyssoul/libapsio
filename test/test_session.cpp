@@ -1205,7 +1205,7 @@ TEST_F(TestSession, partialWalkReportsHowFarThePathExists) {
 
 	auto walked = client.walkPath(RootFid, 2, {"dir", "missing", "deeper"});
 	ASSERT_TRUE(is<styxe::Response::Walk>(walked));
-	EXPECT_EQ(1U, std::get<styxe::Response::Walk>(walked).nqids);
+	EXPECT_EQ(1U, std::get<styxe::Response::Walk>(walked).qids.size());
 	EXPECT_EQ(static_cast<byte>(styxe::QidType::DIR), std::get<styxe::Response::Walk>(walked).qids[0].type);
 
 	// A partial walk does not create the new fid
@@ -1273,7 +1273,7 @@ TEST_F(TestSession, walkDotDotReturnsToParent) {
 
 	auto walked = client.walkPath(RootFid, 2, {"dir", "..", "file"});
 	ASSERT_TRUE(is<styxe::Response::Walk>(walked));
-	EXPECT_EQ(3U, std::get<styxe::Response::Walk>(walked).nqids);
+	EXPECT_EQ(3U, std::get<styxe::Response::Walk>(walked).qids.size());
 	EXPECT_EQ(StringView{"file"}, client.stat(2).name);
 
 	// The parent of the root is the root
@@ -1299,7 +1299,7 @@ TEST_F(TestSession, walkDotDotDoesNotLeaveAttachedTree) {
 	// '..' stays in the tree, where 'outside' does not exist: a partial walk
 	auto walked = client.walkPath(RootFid, 3, {"..", "outside"});
 	ASSERT_TRUE(is<styxe::Response::Walk>(walked));
-	EXPECT_EQ(1U, std::get<styxe::Response::Walk>(walked).nqids);
+	EXPECT_EQ(1U, std::get<styxe::Response::Walk>(walked).qids.size());
 	EXPECT_TRUE(isError(client.call(styxe::Request::Stat{3})));
 }
 
@@ -2725,7 +2725,9 @@ TEST_F(TestSlowDisk, numberOfRequestsAtOnceIsLimited) {
 }
 
 TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
-	static auto memory = MemoryManager{3 * MaxMessageSize};  // Two buffers for one request, and half of another
+	// Two buffers for one request, and half of another. A session counts its own size too
+	static auto memory = MemoryManager{3 * MaxMessageSize + sizeof(impl::AsyncSession<asio::local::stream_protocol>) +
+									   sizeof(impl::RequestSlot)};
 	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
 	listen(server, true);
 	auto client = open();
@@ -3567,6 +3569,36 @@ TEST_F(TestSession, repeatedFailuresCloseTheConnection) {
 	EXPECT_TRUE(second.isClosedBy(styxe::Request::Attach{RootFid, 5, "owner", ""}));
 }
 
+TEST_F(TestSession, clientsAreToldIfNothingCanBeDecidedNow) {
+	/// Can not tell at first who a client is.
+	struct BusyUsers final : public Auth::Strategy {
+		apsio::Result<kasofs::User> authenticate(Auth::Claim const&) override {
+			calls += 1;
+			if (calls <= 5) {
+				return makeError(GenericError::AGAIN, "auth");
+			}
+			return Ok(Owner);
+		}
+
+		int calls{0};
+	};
+	_strategy = std::make_unique<BusyUsers>();
+	_config.maxAuthFailures = 2;
+	listen();
+
+	auto client = Client{_iocontext, _socketPath, styxe::_9P2000L::kProtocolVersion};
+	client.negotiate(styxe::_9P2000L::kProtocolVersion);
+	for (int i = 0; i < 5; ++i) {  // They do not count as failures
+		auto const response = client.call(styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, "owner", ""},
+																		   styxe::_9P2000U::kNonUid});
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::LError>(response));
+		EXPECT_EQ(static_cast<uint32>(GenericError::AGAIN), std::get<styxe::_9P2000L::Response::LError>(response).ecode);
+	}
+	EXPECT_TRUE(is<styxe::Response::Attach>(
+			client.call(styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, "owner", ""},
+														 styxe::_9P2000U::kNonUid})));
+}
+
 TEST_F(TestSession, exchangesAreLimited) {
 	_strategy = std::make_unique<ChallengeUsers>();
 	_config.maxExchanges = 2;
@@ -4268,7 +4300,7 @@ TEST_F(TestDiskSession, walkGoesDownAndUpAtOnce) {
 	auto const walked = client.walkPath(RootFid, 2, {"a", ".", "b", "..", "b", "file"});
 	ASSERT_TRUE(is<styxe::Response::Walk>(walked));
 	auto const response = std::get<styxe::Response::Walk>(walked);
-	ASSERT_EQ(6U, response.nqids);
+	ASSERT_EQ(6U, response.qids.size());
 	EXPECT_EQ(response.qids[0].path, response.qids[1].path);
 	EXPECT_EQ(response.qids[0].path, response.qids[3].path);
 	EXPECT_EQ(response.qids[2].path, response.qids[4].path);
@@ -4284,7 +4316,7 @@ TEST_F(TestDiskSession, walkGoesDownAndUpAtOnce) {
 
 	auto const partial = client.walkPath(RootFid, 4, {"a", "renamed", "missing", "file"});
 	ASSERT_TRUE(is<styxe::Response::Walk>(partial));
-	EXPECT_EQ(2U, std::get<styxe::Response::Walk>(partial).nqids);
+	EXPECT_EQ(2U, std::get<styxe::Response::Walk>(partial).qids.size());
 }
 
 TEST_F(TestDiskSession, linuxListingFillsLargeReplies) {

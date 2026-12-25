@@ -17,9 +17,10 @@
 #ifndef APSIO_SRC_HOSTACCOUNTS_HPP
 #define APSIO_SRC_HOSTACCOUNTS_HPP
 
+#include "apsio/types.hpp"
+
 #include <kasofs/permissions.hpp>
 
-#include <solace/optional.hpp>
 #include <solace/stringView.hpp>
 #include <solace/types.hpp>
 
@@ -35,8 +36,9 @@ using AccountRecord = char[1024];
 /**
  * Find the account of this host that has the given name.
  * Windows identifies accounts by more than a number, so none is ever found there: who needs one is refused.
+ * @return The account, GenericError::NOENT if there is none, or another error if that can not be told now.
  */
-Solace::Optional<kasofs::User>
+Result<kasofs::User>
 findAccount(Solace::StringView name) noexcept;
 
 /// Name of the host account with the given uid, or the uid as a decimal number. It is a view into the record.

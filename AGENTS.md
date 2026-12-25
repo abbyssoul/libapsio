@@ -29,6 +29,10 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Wrap
   handlers of a session in `completion`, or `guarded`, see `src/handlerStorage.hpp`. `noexcept` functions must not
   allocate, not even for the text of a log message. `test_serverAllocation` checks it: extend it with new operations.
+- Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `spawnSession` reserves
+  (`OwnMemory`). Only messages were counted once, and 100,000 clients got the server killed far below its limit.
+- Nothing done for one session may take longer the more sessions there are. A search through all of them when one
+  connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after

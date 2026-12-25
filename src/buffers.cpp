@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <utility>  // std::exchange
 
 
 using namespace Solace;
@@ -56,6 +57,40 @@ LentBuffer::giveBack() noexcept {
 	auto memory = MemoryResource{mv(_memory)};
 	if (auto const pool = _pool.lock()) {
 		pool->giveBack(mv(memory));
+	}
+}
+
+
+ReservedMemory::ReservedMemory(size_type size, std::weak_ptr<BufferPool> pool) noexcept
+	: _size{size}
+	, _pool{mv(pool)}
+{}
+
+
+ReservedMemory::ReservedMemory(ReservedMemory&& rhs) noexcept
+	: _size{std::exchange(rhs._size, 0)}
+	, _pool{mv(rhs._pool)}
+{}
+
+
+ReservedMemory&
+ReservedMemory::operator= (ReservedMemory&& rhs) noexcept {
+	std::swap(_size, rhs._size);
+	_pool.swap(rhs._pool);
+
+	return *this;
+}
+
+
+ReservedMemory::~ReservedMemory() {
+	auto const pool = _pool.lock();
+	if (_size == 0 || !pool) {
+		return;
+	}
+
+	pool->_reservedSize -= _size;
+	if (pool->_firstWaiting) {
+		pool->postDelivery();
 	}
 }
 
@@ -106,14 +141,41 @@ BufferPool::removeFirst() noexcept {
 }
 
 
-apsio::Result<MemoryResource>
-BufferPool::allocate(size_type size) noexcept {
-	while (_memoryManager.limit() < size && !_idle.empty()) {
+bool
+BufferPool::makeRoom(size_type size) noexcept {
+	auto const hasRoom = [&]() {
+		auto const limit = _memoryManager.limit();
+		return limit >= _reservedSize && limit - _reservedSize >= size;
+	};
+	while (!hasRoom() && !_idle.empty()) {
 		_idleSize -= _idle.front().size();
 		_idle.erase(_idle.begin());
 	}
 
+	return hasRoom();
+}
+
+
+apsio::Result<MemoryResource>
+BufferPool::allocate(size_type size) noexcept {
+	if (!makeRoom(size)) {
+		return makeError(GenericError::NOMEM, "buffer");
+	}
+
 	return _memoryManager.allocate(size);
+}
+
+
+apsio::Result<ReservedMemory>
+BufferPool::reserve(size_type size) noexcept {
+	auto const capacity = _memoryManager.capacity();
+	auto const ofSessions = _memoryManager.size() - _lentSize - _idleSize + _reservedSize;
+	if (ofSessions + size > capacity - capacity / ShareOfOthers || !makeRoom(size)) {
+		return makeError(GenericError::NOMEM, "session");
+	}
+
+	_reservedSize += size;
+	return apsio::Result<ReservedMemory>{types::okTag, in_place, size, weak_from_this()};
 }
 
 
@@ -132,8 +194,9 @@ BufferPool::tryTake(size_type size) {
 		_idleSize -= memory.size();
 	} else {
 		// Leave some for new sessions, which do not wait
-		auto const most = _memoryManager.capacity() - _memoryManager.capacity() / 8;
-		if (_lentCount > 0 && (_lentSize > most || most - _lentSize < rounded)) {
+		auto const most = _memoryManager.capacity() - _memoryManager.capacity() / ShareOfOthers;
+		auto const taken = _lentSize + _reservedSize;
+		if (_lentCount > 0 && (taken > most || most - taken < rounded)) {
 			return makeError(GenericError::NOMEM, "buffer");
 		}
 
