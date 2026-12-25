@@ -31,6 +31,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 
@@ -93,6 +94,7 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	 * @param size Number of bytes needed. The buffer can be larger.
 	 * @param receiver Called at once if there is memory and nobody else waits for some. Otherwise it is called when
 	 * others have given back enough, or with an error if nobody has any and there still is too little.
+	 * If the queue cannot store the request, the receiver gets NOMEM immediately.
 	 */
 	void take(size_type size, Receiver receiver);
 
@@ -128,7 +130,8 @@ private:
 	size_type								_idleSize{0};
 	size_type								_lentSize{0};
 	size_t									_lentCount{0};
-	std::deque<Waiting>						_waiting;
+	// Even an empty deque can allocate. Construct it only when a request has to wait.
+	std::optional<std::deque<Waiting>>		_waiting;
 };
 
 }  // namespace impl

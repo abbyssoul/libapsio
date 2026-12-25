@@ -44,3 +44,10 @@ add_test(
     NAME test_${PROJECT_NAME}
     COMMAND test_${PROJECT_NAME}
     )
+
+# Fault injection replaces global operator new and must not affect other tests.
+add_executable(test_bufferAllocation EXCLUDE_FROM_ALL test_bufferAllocation.cpp ../src/buffers.cpp)
+target_include_directories(test_bufferAllocation PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_bufferAllocation PRIVATE ${PROJECT_NAME})
+add_dependencies(test_${PROJECT_NAME} test_bufferAllocation)
+add_test(NAME test_bufferAllocation COMMAND test_bufferAllocation)

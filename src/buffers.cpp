@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <new>
 
 
 using namespace Solace;
@@ -68,7 +69,7 @@ BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager
 
 void
 BufferPool::take(size_type size, Receiver receiver) {
-	if (_waiting.empty()) {
+	if (!_waiting || _waiting->empty()) {
 		auto maybeBuffer = tryTake(size);
 		if (maybeBuffer || _lentCount == 0) {
 			receiver(mv(maybeBuffer));
@@ -76,7 +77,17 @@ BufferPool::take(size_type size, Receiver receiver) {
 		}
 	}
 
-	_waiting.push_back({size, mv(receiver)});
+	try {
+		if (!_waiting) {
+			_waiting.emplace();
+		}
+		// Keep the receiver until the queue has space, so it can report allocation failure.
+		auto& entry = _waiting->emplace_back();
+		entry.size = size;
+		entry.receiver = mv(receiver);
+	} catch (std::bad_alloc const&) {
+		receiver(makeError(GenericError::NOMEM, "BufferPool::take()"));
+	}
 }
 
 
@@ -146,16 +157,16 @@ BufferPool::giveBack(MemoryResource&& memory) noexcept {
 
 void
 BufferPool::serve() {
-	while (!_waiting.empty()) {
-		auto maybeBuffer = tryTake(_waiting.front().size);
+	while (_waiting && !_waiting->empty()) {
+		auto maybeBuffer = tryTake(_waiting->front().size);
 		if (!maybeBuffer && _lentCount > 0) {
 			return;
 		}
 
 		// Not at once: whoever gives a buffer back is in the middle of something
-		asio::post(_iocontext, [receiver = mv(_waiting.front().receiver), buffer = mv(maybeBuffer)]() mutable {
+		asio::post(_iocontext, [receiver = mv(_waiting->front().receiver), buffer = mv(maybeBuffer)]() mutable {
 			receiver(mv(buffer));
 		});
-		_waiting.pop_front();
+		_waiting->pop_front();
 	}
 }
