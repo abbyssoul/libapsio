@@ -4,8 +4,9 @@ Where does libapsio still allocate while it serves requests, and is that a probl
 commit `8b03bbf`, then again with the changes described here. GCC 15.2, Asio 1.38.2, Release build.
 
 **In short:** sessions that waited for a large buffer could crash the server when the system had no memory left. That is
-fixed: neither to wait nor to be served allocates any more. Passing work to another thread takes one or two small
-allocations for each request. Nothing shows yet that this matters, so it stays as it is.
+fixed: neither to wait nor to be served allocates any more. The same could happen when another thread was done with its
+work, and telling that does not allocate any more either. Giving work to another thread takes two small allocations for
+each request. Nothing shows yet that this matters, so it stays as it is.
 
 ## How it was measured
 
@@ -20,8 +21,8 @@ docs/allocation-probe/probe
 
 It counts calls of `operator new` and `aligned_alloc`, which Asio uses for its handlers, in the program and the
 libraries linked into it. Bytes are the sum of all requests, not the memory in use at one time. It does not see other
-uses of `malloc`, such as the buffers themselves, nor shared libraries, and it measures no speed. Three runs gave the same
-counts. Only the peak use of the experimental allocator below varies.
+uses of `malloc`, such as the buffers themselves, nor shared libraries, and it measures no speed. Three runs gave the
+same counts. Only the peak use of the experimental allocator below varies.
 
 ## Waiting for a buffer
 
@@ -71,9 +72,9 @@ calls of `aligned_alloc` in both directions together. There were none of `operat
 
 | Executor | Allocator given to Asio | 1 at once | 8 at once | 32 at once |
 | --- | --- | ---: | ---: | ---: |
-| `any_io_executor` | none (as libapsio does) | 4096 | 10240 | 11776 |
+| `any_io_executor` | none (libapsio before) | 4096 | 10240 | 11776 |
 | `any_io_executor` | for both directions | 8192 | 8192 | 8192 |
-| `any_io_executor` | for the way back | 8192 | 8192 | 8192 |
+| `any_io_executor` | for the way back (libapsio now) | 8192 | 8192 | 8192 |
 | that of the `thread_pool` | none | 0 | 6144 | 7680 |
 | that of the `thread_pool` | for both directions | 0 | 0 | 0 |
 
@@ -84,24 +85,36 @@ calls of `aligned_alloc` in both directions together. There were none of `operat
 - The experimental allocator has 64 cells of 256 bytes for each direction, and ends the process if there are no more.
   Handlers took at most 80 and 96 bytes.
 
-### Not built
+### The way back
 
-To avoid these allocations, libapsio would have to know the type of the application's executor. That is a change of the
-public interface: `Workers` in `apsio/server.hpp` has `any_io_executor`, so that an application can pass any executor.
+A thread that was done with its work told so with a handler that Asio had to allocate. If that failed, nobody caught the
+exception, and `std::terminate` ended the server with all its sessions. It took one failed allocation, on a thread for
+files or on one that sends large responses.
 
-For one request at a time, the gain is a single allocation of 64 bytes for each request, which also passes two threads
-and reads a file. **Measure first:** profile a server that is busy with small reads of files. Only if allocation shows
-up there is it worth trying, and then:
+Now this handler has its storage in advance: in the request slot for work on a file, and in the session for a large
+response, as there is one of each at a time. Asio moves a handler out of its storage before it calls or destroys it, so
+the handler can own the session that has the storage. This takes 256 bytes for each request slot and each session.
+`src/handlerStorage.hpp` has the code, which the buffer pool uses as well.
 
-- Try the executor of the `thread_pool` without an allocator first. It is the smaller change.
-- With storage of our own, reserve space for the way back before a request is accepted, and keep the storage until all
-  handlers are destroyed.
-- Compare speed and memory with real files, also when a request is cancelled and when the server ends.
+As the table shows, this is one small allocation more for one request at a time, and fewer for several at once. The
+reason to do it is that it can not fail.
 
-If one of these allocations fails on a thread of the application, while it passes a result back, the exception leaves
-the handler there. This was found by reading the code and is not tested.
+`test/test_threadAllocation.cpp` lets all allocations of both threads fail while a client reads, writes and syncs. With
+either of the two handlers as before, it aborts. As above, it only covers Asio's own allocations on Linux.
+
+### The way there
+
+To give work to a thread still allocates. If that fails, the exception is caught, and only that session ends.
+
+To avoid it, libapsio would have to know the type of the application's executor. That is a change of the public
+interface: `Workers` in `apsio/server.hpp` has `any_io_executor`, so that an application can pass any executor. The gain
+is two allocations, 112 bytes together, for each request, which also passes two threads and reads a file.
+
+**Measure first:** profile a server that is busy with small reads of files. Only if allocation shows up there is it worth
+trying. Then compare speed and memory with real files, also when a request is cancelled and when the server ends.
 
 ## Not covered
 
-Sockets, timers, TLS, and executors other than these. How Asio uses allocators is described in
+Sockets, timers, TLS, and executors other than these. The server's own thread also allocates in other places while it
+handles requests, and what happens if that fails was not examined. How Asio uses allocators is described in
 [its documentation](https://think-async.com/Asio/asio-1.38.2/doc/asio/overview/core/allocation.html).

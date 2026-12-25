@@ -44,8 +44,9 @@ one link per slot, regardless of how many writes are outstanding.
 
 While a session waits for a large buffer, the pool holds a reference to that session. The session
 keeps the header and the receiving slot. The change feed borrows its owning session for synchronous
-notifications. The file operation and these callbacks need no separate heap storage. Asio can still
-allocate to post jobs.
+notifications. The file operation and these callbacks need no separate heap storage. To give
+a job to a thread of the application, Asio can still allocate. If that fails, the session ends. To tell that the job is
+done can not fail: the handler for that has its storage in the request slot, or in the session for a large response.
 
 Sessions that wait for a buffer form a queue through links of their own, as each waits for one at a time. The handler
 that delivers has its storage in advance, and there is only one: it serves the first session, then posts itself for the

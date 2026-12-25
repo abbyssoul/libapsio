@@ -23,6 +23,7 @@
 #include "authFile.hpp"
 #include "buffers.hpp"
 #include "changeFeed.hpp"
+#include "handlerStorage.hpp"
 #include "hostAccounts.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
@@ -444,6 +445,7 @@ struct RequestSlot {
 	std::atomic<bool>		isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	std::optional<FileWork> work{};				 //!< Only the worker uses the content and pipe until completion
 	RequestSlot*			priorWrite{nullptr};  //!< Previous outstanding write, for writes and fsyncs only
+	HandlerStorage			resultStorage;  //!< The worker has to be able to tell that it is done, even without memory
 };
 
 
@@ -1142,9 +1144,10 @@ protected:
 
 		auto job = [self = shared_from_this(), this, &slot, &iocontext = server().iocontext()]() mutable {
 			auto outcome = Solace::mv(*slot.work).run(slot.isAbandoned);
-			asio::post(iocontext, [self = Solace::mv(self), this, &slot, outcome = Solace::mv(outcome)]() mutable {
-				onWorkDone(slot, Solace::mv(outcome));
-			});
+			postWithin(slot.resultStorage, iocontext,
+					   [self = Solace::mv(self), this, &slot, outcome = Solace::mv(outcome)]() mutable {
+						   onWorkDone(slot, Solace::mv(outcome));
+					   });
 		};
 
 		try {
@@ -1294,7 +1297,7 @@ protected:
 				ec = _largeResponse.sendTo(socket);
 			}
 
-			asio::post(guard.get_executor(), [self = Solace::mv(self), this, ec]() {
+			postWithin(_sentStorage, guard.get_executor().context(), [self = Solace::mv(self), this, ec]() {
 				_isThreadSending = false;
 				if (_isTerminated) {
 					asio::error_code ignored;
@@ -1363,6 +1366,7 @@ private:
 	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
 	PipedMessage			_largeResponse{};  //!< What is left of the first one, if it is large or in a pipe
 	bool					_isThreadSending{false};  //!< Another thread uses the socket and the large response
+	HandlerStorage			_sentStorage;  //!< For that thread to tell that it is done, even without memory
 	size_t					_workCount{0};  //!< Number of requests worked on by other threads
 	RequestSlot*				_lastWrite{nullptr};  //!< Head of the outstanding writes, newest first
 	/// The payload stays in _receiving until earlier writes (attributes) or all work (version) finish.

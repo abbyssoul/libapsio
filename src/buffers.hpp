@@ -22,13 +22,13 @@
 #define APSIO_SRC_BUFFERS_HPP
 
 #include "apsio/server.hpp"
+#include "handlerStorage.hpp"
 
 #include <solace/memoryManager.hpp>
 #include <solace/memoryResource.hpp>
 
 #include <asio/io_context.hpp>
 
-#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -125,14 +125,6 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 private:
 	friend struct LentBuffer;
 
-	/// Memory for the handler that delivers. There is one at a time, so that delivery can not fail for lack of memory.
-	struct DeliveryStorage {
-		alignas(std::max_align_t) std::byte bytes[256];
-	};
-
-	template <typename T>
-	struct DeliveryAllocator;
-
 	Result<LentBuffer>
 	tryTake(size_type size);
 
@@ -155,7 +147,7 @@ private:
 	size_t									_lentCount{0};
 	std::shared_ptr<Receiver>				_firstWaiting{};  //!< Each keeps the next one alive
 	Receiver*								_lastWaiting{nullptr};
-	std::shared_ptr<DeliveryStorage>		_deliveryStorage;  //!< The handler can outlive the pool
+	std::shared_ptr<HandlerStorage>			_deliveryStorage;  //!< The handler can outlive the pool
 	bool									_isDeliveryPosted{false};
 };
 

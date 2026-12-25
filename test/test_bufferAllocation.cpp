@@ -13,23 +13,20 @@
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
  */
-// Keep the replacement allocation functions in this executable alone.
 #include "asyncServerSession.hpp"
 #include "buffers.hpp"
+#include "failAllocation.hpp"
 
 #include <solace/utils.hpp>
 
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
-#include <new>
 #include <type_traits>
 #include <vector>
 
 
 namespace {
-
-thread_local bool failAllocation = false;
 
 using apsio::impl::FileWork;
 
@@ -172,42 +169,6 @@ dropsLongQueue() {
 }
 
 }  // anonymous namespace
-
-
-void*
-operator new (std::size_t size) {
-	if (!failAllocation) {
-		if (auto* memory = std::malloc(size ? size : 1)) {
-			return memory;
-		}
-	}
-
-	throw std::bad_alloc{};
-}
-
-
-void
-operator delete (void* memory) noexcept {
-	std::free(memory);
-}
-
-
-void
-operator delete (void* memory, std::size_t) noexcept {
-	std::free(memory);
-}
-
-
-#if defined(APSIO_WRAPS_ALIGNED_ALLOC)
-// Asio gets the memory for its handlers here. The linker directs the calls to this one.
-extern "C" void* __real_aligned_alloc(std::size_t alignment, std::size_t size);
-extern "C" void* __wrap_aligned_alloc(std::size_t alignment, std::size_t size);
-
-void*
-__wrap_aligned_alloc(std::size_t alignment, std::size_t size) {
-	return failAllocation ? nullptr : __real_aligned_alloc(alignment, size);
-}
-#endif
 
 
 int

@@ -19,9 +19,6 @@
 #include <solace/error.hpp>
 #include <solace/utils.hpp>
 
-#include <asio/bind_allocator.hpp>
-#include <asio/post.hpp>
-
 #include <algorithm>
 #include <cstddef>
 #include <exception>
@@ -63,40 +60,10 @@ LentBuffer::giveBack() noexcept {
 }
 
 
-/// Gives Asio the storage of the pool. Asio frees it before it calls the handler, which can then post the next one.
-template <typename T>
-struct BufferPool::DeliveryAllocator {
-	using value_type = T;
-
-	explicit DeliveryAllocator(std::shared_ptr<DeliveryStorage> memory) noexcept
-		: storage{mv(memory)} {}
-
-	template <typename U>
-	DeliveryAllocator(DeliveryAllocator<U> const& other) noexcept  // NOLINT(runtime/explicit): allocators convert
-		: storage{other.storage} {}
-
-	T* allocate(std::size_t count) noexcept {
-		static_assert(sizeof(T) <= sizeof(DeliveryStorage) && alignof(T) <= alignof(DeliveryStorage));
-		assertTrue(count == 1, "BufferPool: one handler at a time");
-
-		return static_cast<T*>(static_cast<void*>(storage->bytes));
-	}
-
-	void deallocate(T*, std::size_t) noexcept {}
-
-	template <typename U>
-	bool operator== (DeliveryAllocator<U> const& other) const noexcept {
-		return storage == other.storage;
-	}
-
-	std::shared_ptr<DeliveryStorage> storage;
-};
-
-
 BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager)
 	: _iocontext{iocontext}
 	, _memoryManager{memoryManager}
-	, _deliveryStorage{std::make_shared<DeliveryStorage>()} {}
+	, _deliveryStorage{std::make_shared<HandlerStorage>()} {}
 
 
 BufferPool::~BufferPool() {
@@ -214,13 +181,12 @@ BufferPool::postDelivery() noexcept {
 	}
 
 	_isDeliveryPosted = true;
-	asio::post(_iocontext,
-			   asio::bind_allocator(DeliveryAllocator<std::byte>{_deliveryStorage}, [weakPool = weak_from_this()]() {
-				   if (auto const pool = weakPool.lock()) {
-					   pool->_isDeliveryPosted = false;
-					   pool->deliver();
-				   }
-			   }));
+	postWithin(*_deliveryStorage, _iocontext, [storage = _deliveryStorage, weakPool = weak_from_this()]() {
+		if (auto const pool = weakPool.lock()) {
+			pool->_isDeliveryPosted = false;
+			pool->deliver();
+		}
+	});
 }
 
 

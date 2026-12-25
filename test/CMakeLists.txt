@@ -45,14 +45,23 @@ add_test(
     COMMAND test_${PROJECT_NAME}
     )
 
-# Fault injection replaces global operator new and must not affect other tests.
-add_executable(test_bufferAllocation EXCLUDE_FROM_ALL test_bufferAllocation.cpp ../src/buffers.cpp)
-target_include_directories(test_bufferAllocation PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(test_bufferAllocation PRIVATE ${PROJECT_NAME})
-# Asio does not use operator new for its handlers. Only the GNU linkers can redirect what it uses.
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(test_bufferAllocation PRIVATE "LINKER:--wrap=aligned_alloc")
-  target_compile_definitions(test_bufferAllocation PRIVATE APSIO_WRAPS_ALIGNED_ALLOC)
+# Fault injection replaces the allocation functions of a program and must not affect other tests.
+set(ALLOCATION_TESTS test_bufferAllocation)
+if (NOT WIN32)
+  list(APPEND ALLOCATION_TESTS test_threadAllocation)
 endif()
-add_dependencies(test_${PROJECT_NAME} test_bufferAllocation)
-add_test(NAME test_bufferAllocation COMMAND test_bufferAllocation)
+
+foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
+  add_executable(${ALLOCATION_TEST} EXCLUDE_FROM_ALL ${ALLOCATION_TEST}.cpp)
+  target_include_directories(${ALLOCATION_TEST} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(${ALLOCATION_TEST} PRIVATE ${PROJECT_NAME})
+  # Asio does not use operator new for its handlers. Only the GNU linkers can redirect what it uses.
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(${ALLOCATION_TEST} PRIVATE "LINKER:--wrap=aligned_alloc")
+    target_compile_definitions(${ALLOCATION_TEST} PRIVATE APSIO_WRAPS_ALIGNED_ALLOC)
+  endif()
+  add_dependencies(test_${PROJECT_NAME} ${ALLOCATION_TEST})
+  add_test(NAME ${ALLOCATION_TEST} COMMAND ${ALLOCATION_TEST})
+endforeach()
+# With a shared library, its internals have to be part of the test
+target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp)
