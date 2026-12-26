@@ -39,6 +39,9 @@
 namespace apsio {
 namespace impl {
 
+/// Who decrypts what a client sends.
+enum class Decrypts { KernelIfItCan, Library };
+
 #if defined(__linux__)
 
 /**
@@ -58,7 +61,7 @@ struct TlsStream {
 	using executor_type = next_layer_type::executor_type;
 
 	/// @throws std::bad_alloc if there is no memory for the state of the connection.
-	TlsStream(next_layer_type&& connection, asio::ssl::context& context);
+	TlsStream(next_layer_type&& connection, asio::ssl::context& context, Decrypts who);
 
 	executor_type get_executor() noexcept { return _socket.get_executor(); }
 
@@ -191,7 +194,9 @@ private:
 #else
 
 struct TlsStream : public asio::ssl::stream<asio::ip::tcp::socket> {
-	using asio::ssl::stream<asio::ip::tcp::socket>::stream;
+	TlsStream(asio::ip::tcp::socket&& connection, asio::ssl::context& context, Decrypts)
+		: asio::ssl::stream<asio::ip::tcp::socket>{Solace::mv(connection), context}
+	{}
 
 	/// Memory for a connection, in bytes: Asio has two buffers of 17 KiB besides what OpenSSL has.
 	static constexpr size_t OwnMemory = 62 * 1024;

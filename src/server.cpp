@@ -35,6 +35,12 @@ Server::ConnectionListener::reloadCredentials() {
 }
 
 
+size_t
+Server::ConnectionListener::shedClients([[maybe_unused]] size_t count) noexcept {
+	return 0;
+}
+
+
 static_assert(std::is_move_assignable_v<Server::Config>);
 static_assert(std::is_move_constructible_v<Server::Config>);
 

@@ -345,6 +345,19 @@ ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
 
 
 void
+ForwardedSession::shed() noexcept {
+	if (_isTerminated) {
+		return;
+	}
+
+	asio::error_code ignored;
+	_client.next_layer().set_option(asio::socket_base::linger{true, 0}, ignored);
+	count(ClientEvent::Shed);
+	runsOutOfMemory([this]() { terminate(); });
+}
+
+
+void
 ForwardedSession::endWithoutMemory() {
 	log().error("Forwarding ended: no memory");
 	count(ClientEvent::NoMemory);

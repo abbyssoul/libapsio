@@ -785,6 +785,43 @@ TEST_F(TestTls, memoryForLargeMessagesIsOnlyBorrowed) {
 	EXPECT_LE(LargeMessage, _apsio.buffers().idleSize());  // It was used, and is kept for anybody
 }
 
+TEST_F(TestTls, newestClientsAreShedFirst) {
+	listen();
+	auto const mine = issueFor(_me);
+	std::vector<std::unique_ptr<TlsClient>> clients;
+	for (int i = 0; i < 3; ++i) {
+		clients.push_back(std::make_unique<TlsClient>(_iocontext, _port, file("ca.crt"), &mine));
+		ASSERT_EQ(Outcome::Attached, clients.back()->attach(_me));
+	}
+
+	EXPECT_EQ(0U, _listener->shedClients(0));
+	EXPECT_EQ(2U, _listener->shedClients(2));
+	EXPECT_EQ(2, _metrics.count(ClientEvent::Shed));
+	EXPECT_EQ(0, clients[2]->call(styxe::Request::Clunk{77}));
+	EXPECT_EQ(0, clients[1]->call(styxe::Request::Clunk{77}));
+	EXPECT_NE(0, clients[0]->call(styxe::Request::Clunk{77}));
+
+	EXPECT_EQ(1U, _listener->shedClients(100));
+	EXPECT_EQ(0U, _listener->shedClients(100));
+	EXPECT_EQ(0U, _apsio.takeStats().sessions);
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));  // The server goes on
+}
+
+TEST_F(TestTls, clientsCanBeRefusedForAWhile) {
+	listen();
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+	ASSERT_EQ(Outcome::Attached, client.attach(_me));
+
+	_apsio.refuseClients(true);
+	EXPECT_EQ(Outcome::NoSession, attachWith(mine, _me));
+	EXPECT_EQ(1, _metrics.count(ClientEvent::RefusedBusy));
+	EXPECT_NE(0, client.call(styxe::Request::Clunk{77}));  // It is here already
+
+	_apsio.refuseClients(false);
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+}
+
 TEST_F(TestTls, manyLargeResponsesTakeTurns) {
 	constexpr auto FileSize = size_t{40000};
 	constexpr auto ClientCount = impl::SendGate::MaxTurns + 20;
@@ -909,6 +946,7 @@ hasKernelTls() {
 struct Sender {
 	bool	isKernel;
 	bool	isThread;
+	bool	isCrowd{false};  //!< Whether clients come when there are many already
 };
 
 /// Serves files of a disk.
@@ -922,6 +960,9 @@ struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<Sende
 
 		TestTls::SetUp();
 		_tls.usesKernel = GetParam().isKernel;
+		if (GetParam().isCrowd) {
+			_config.crowdSize = 0;
+		}
 		_strategy = std::make_unique<AnyoneIsMe>();
 		std::filesystem::create_directory(file("disk"));
 		auto maybeDriver = kasofs::HostFS::make(asView(file("disk")));
@@ -1095,14 +1136,23 @@ TEST_P(TestTlsFiles, clientCanLeaveWhenItHasReadAll) {
 	expectRead(*openFile(), 0, LargeMessage);
 }
 
+TEST_P(TestTlsFiles, kernelDoesNotDecryptForACrowd) {
+	auto const client = openFile();
+	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, "the kernel encrypts"));
+	EXPECT_EQ(!GetParam().isKernel || GetParam().isCrowd, _log.has(LogLevel::Info, "the library decrypts"));
+}
+
 TEST_P(TestTlsFiles, keysCanBeChanged) {
 	auto client = openFile();
 	expectRead(*client, 0, LargeMessage);
 	ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
+	auto const start = std::chrono::steady_clock::now();
 	auto const isAlive = client->isAlive();
 	if (!GetParam().isKernel) {
 		EXPECT_TRUE(isAlive);
 	}
+	// The connection may end, but the request that came with the new keys may not get lost
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{3});
 	if (isAlive) {  // Not every kernel and OpenSSL can do it. Then the connection ends, but nothing else happens
 		expectRead(*client, 100, LargeMessage);
 		expectRead(*client, 200, 10);
@@ -1144,6 +1194,8 @@ TEST_P(TestTlsFiles, keysCanBeChangedWhileDataIsSent) {
 
 INSTANTIATE_TEST_SUITE_P(Kernel, TestTlsFiles, ::testing::Values(Sender{true, false}));
 INSTANTIATE_TEST_SUITE_P(KernelOnThreads, TestTlsFiles, ::testing::Values(Sender{true, true}));
+INSTANTIATE_TEST_SUITE_P(KernelInACrowd, TestTlsFiles, ::testing::Values(Sender{true, false, true}));
+INSTANTIATE_TEST_SUITE_P(LibraryInACrowd, TestTlsFiles, ::testing::Values(Sender{false, false, true}));
 INSTANTIATE_TEST_SUITE_P(Library, TestTlsFiles, ::testing::Values(Sender{false, false}));
 INSTANTIATE_TEST_SUITE_P(LibraryOnThreads, TestTlsFiles, ::testing::Values(Sender{false, true}));
 

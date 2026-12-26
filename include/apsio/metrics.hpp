@@ -40,10 +40,12 @@ enum class ClientEvent : Solace::byte {
 	NoMemory,		  //!< There was no memory for it: its session did not begin, or ended
 	TimedOut,		  //!< It did not send or receive in time, and its session ended
 	Failed,			  //!< Its session ended by another error, such as an ill-formed request or a lost connection
+	RefusedBusy,	  //!< The application wanted no more clients, @see Server::refuseClients
+	Shed,			  //!< The application had its session ended, @see Server::ConnectionListener::shedClients
 };
 
 /// Number of different events.
-inline constexpr size_t ClientEventCount = 8;
+inline constexpr size_t ClientEventCount = 10;
 
 
 /**

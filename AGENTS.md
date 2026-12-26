@@ -35,6 +35,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
+- For a crowd, OpenSSL decrypts and the kernel only encrypts, see `crowdSize`. Do not add small receive windows for it: they
+  were built and measured, and made no difference. `SSL_OP_ENABLE_KTLS` has to be cleared once OpenSSL receives: with new
+  keys it tried the kernel again and lost the request that it had read ahead, so clients waited for ever.
 - A time limit for receiving is one for the longest pause, and long: on a full network, TCP doubles its wait after each
   lost packet, so nothing arrives from a healthy client for more than 30 s. With 30 s, 1,281 of 10,000 writers were
   closed. Starting the 30 s again with each part did not help. See `stallTimeout`.

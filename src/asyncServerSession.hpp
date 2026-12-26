@@ -756,6 +756,18 @@ public:
 		}
 	}
 
+	/// End the session, and have the system free at once what it keeps for the connection.
+	void shed() noexcept {
+		if (_isTerminated) {
+			return;
+		}
+
+		asio::error_code ignored;
+		socketOf(_channel).set_option(asio::socket_base::linger{true, 0}, ignored);
+		count(ClientEvent::Shed);
+		runsOutOfMemory([this]() { terminate(); });
+	}
+
 	/// End the session unless its client is accepted with new settings of the listener.
 	template <typename Credentials>
 	void

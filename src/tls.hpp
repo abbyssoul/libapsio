@@ -91,8 +91,9 @@ private:
 struct TlsSocket final : public TlsStream {
 	using Base = TlsStream;
 
-	TlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context)
-		: Base{Solace::mv(connection), context->sslContext()}
+	TlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context,
+			  Decrypts who = Decrypts::KernelIfItCan)
+		: Base{Solace::mv(connection), context->sslContext(), who}
 		, _tls{Solace::mv(context)}
 	{}
 

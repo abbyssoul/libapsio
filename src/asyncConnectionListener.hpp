@@ -25,9 +25,11 @@
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>  // std::min
+#include <array>
 #include <chrono>
 #include <list>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -128,6 +130,15 @@ void prepareConnection(asio::ip::tcp::socket& connection) noexcept;
 inline void prepareConnection(asio::local::stream_protocol::socket&) noexcept {}
 
 
+/// Have the system forget a connection when it is closed, with all data that is on its way.
+template <typename Socket>
+void
+resetOnClose(Socket& socket) noexcept {
+	asio::error_code ignored;
+	socket.set_option(asio::socket_base::linger{true, 0}, ignored);
+}
+
+
 /**
  * Sessions of a listener that have not ended. Each holds an entry, which it drops when it ends: that takes the same time
  * however many there are. Used by the thread of the server only.
@@ -177,6 +188,32 @@ struct SessionList {
 		}
 
 		return sessions;
+	}
+
+	/// End up to a number of sessions, the newest first. Each leaves the list when it ends. @return How many ended
+	size_t
+	endNewest(size_t count) noexcept {
+		std::array<std::shared_ptr<SessionType>, 64> newest;
+		size_t ended = 0;
+		while (ended < count) {
+			size_t found = 0;
+			auto const wanted = std::min(newest.size(), count - ended);
+			for (auto it = _sessions.rbegin(); it != _sessions.rend() && found < wanted; ++it) {
+				if (auto session = it->lock()) {
+					newest[found++] = Solace::mv(session);
+				}
+			}
+			for (auto& session : std::span{newest}.first(found)) {
+				session->shed();
+				session.reset();
+			}
+			ended += found;
+			if (found < wanted) {
+				break;
+			}
+		}
+
+		return ended;
 	}
 
 private:
@@ -265,6 +302,12 @@ struct AsyncServer final :
 		}
 
 		return Solace::Ok();
+	}
+
+	size_t
+	shedClients(size_t count) noexcept override {
+		auto const sessions = _sessions;  // The observer can drop this listener
+		return sessions->endNewest(count);
 	}
 
 	Result<void>
@@ -394,6 +437,12 @@ protected:
 
 	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
 	void startSession(Accepted&& peer) {
+		if (_server.refusesClients()) {  // Not logged: there can be very many, and the application knows
+			count(ClientEvent::RefusedBusy);
+			resetOnClose(peer);
+			return;
+		}
+
 		if (_sessions->size() >= _config.maxConnections) {  // The peer is dropped: its connection closes
 			count(ClientEvent::RefusedFull);
 			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));

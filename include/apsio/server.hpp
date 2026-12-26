@@ -229,6 +229,15 @@ struct Server {
 		Solace::uint16		backlog{4096};
 
 		/**
+		 * From this many sessions of the server on, OpenSSL decrypts what new TLS clients send, not the kernel. That
+		 * takes more time of the server's thread, and what is sent to them can not use Workers::sends. But the
+		 * kernel keeps each record until it is whole, and several times its size with some network cards, which no
+		 * limit of this library covers: when 100,000 clients wrote at once, that was most of a computer's memory.
+		 * With a fast network and enough memory, a larger number can be better.
+		 */
+		Solace::uint32		crowdSize{4096};
+
+		/**
 		 * Max size in bytes of a message, its header included. Clients may negotiate a smaller one. Large messages matter
 		 * for speed: a client that waits for each response gets at most this much per round trip. A session has two
 		 * buffers of up to InitialMessageSize for each request it works on, @see maxRequests. For a larger message, it
@@ -365,6 +374,14 @@ struct Server {
 		 */
 		virtual Result<void> reloadCredentials();
 
+		/**
+		 * End sessions at once, the newest ones first, to get the memory of the system back that they use. Those who
+		 * came first can go on. Their connections are reset: what is on its way in either direction is lost.
+		 * @param count Most sessions to end. It takes time for each, in which others are not served.
+		 * @return Number of sessions that were ended.
+		 */
+		virtual size_t shedClients(size_t count) noexcept;
+
 	protected:
 		Server&							_server;
 		/// Auth handlers protecting different 'realms'
@@ -418,6 +435,14 @@ public:
 	 */
 	ServerStats takeStats() noexcept;
 
+	/**
+	 * Close new connections at once, or accept them again. This is for an application that notices that the system is
+	 * short of memory. It holds for all listeners.
+	 */
+	void refuseClients(bool isRefusing) noexcept { _refusesClients = isRefusing; }
+
+	bool refusesClients() const noexcept { return _refusesClients; }
+
 	/// What the sessions of this server are busy with.
 	std::shared_ptr<impl::Levels> const& levels() const noexcept { return _levels; }
 
@@ -467,6 +492,7 @@ private:
 	LogSink*							_log;
 	MetricsSink*						_metrics;
 	std::shared_ptr<impl::Levels>		_levels;
+	bool								_refusesClients{false};
 };
 
 }  // end of namespace apsio

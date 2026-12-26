@@ -198,6 +198,13 @@ It needs all of these, and otherwise OpenSSL goes on to encrypt, which the log s
 - **An OpenSSL built for it.** The recipe of ConanCenter has no option for that yet, so `ci/export-openssl.sh` exports
   one that has. Conan ignores the option with other recipes.
 
+From `crowdSize` sessions on, 4,096 by default, OpenSSL decrypts for new clients, and the kernel only encrypts. The
+kernel keeps each record until it is whole. With some network cards, a packet that waits keeps 32 KiB in use, and nobody
+counts that: 100,000 clients that wrote at once took all memory of a computer with 15 GiB. OpenSSL takes what there is
+out of the socket. With small receive windows, so that clients can not send ahead, it was no better. OpenSSL has a trap
+here: with `SSL_OP_ENABLE_KTLS`, it tries the kernel again when a client changes keys, and when that fails, it loses what
+it had read ahead. So `TlsStream` clears that option after the handshake.
+
 The gain is in reads without copies. For small messages it makes no difference. From Linux 7.2 on, the kernel also
 decrypts large writes straight into the buffer of the request, which saves a copy. Older kernels could be told to, with
 `TLS_RX_EXPECT_NO_PAD`, but a client that pads its messages then gets wrong data into the buffer. So they are not.
@@ -408,6 +415,10 @@ Handlers of cancelled operations still run later. They see that the session has 
   something left for large messages. Open files, and the data that waits in sockets, are not counted.
 - **Before a client has attached**, its requests can not be larger than an authentication exchange needs: a larger one
   ends the connection. So strangers can not take the memory of others.
+- **When the computer has too little memory,** the library does not notice, as only the application knows how much there
+  should be. It can call `Server::refuseClients`, which closes new connections before anything is allocated for them, and
+  `ConnectionListener::shedClients`, which ends the newest sessions. Their connections are reset, so the system frees at
+  once what it keeps for them. Neither allocates. Metrics count both, as `RefusedBusy` and `Shed`.
 - **The limit:** the default manager of `SimpleServer` allows 16 MiB together. Give it a larger one to serve many clients
   that move large files at once. The manager must outlive the `io_context`, as a cancelled operation keeps its buffers
   until its handler is run or destroyed. The C library may keep freed memory for the process, to use it again.

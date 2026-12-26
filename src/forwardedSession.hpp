@@ -86,6 +86,9 @@ public:
 	/// End the session: handlers that run later no longer use the server or the observer, which may be gone by then.
 	Result<void> terminate() override;
 
+	/// End the session, and have the system free at once what it keeps for the connection.
+	void shed() noexcept;
+
 	/// End the session, as there was no memory to go on. @see guarded
 	void endWithoutMemory();
 

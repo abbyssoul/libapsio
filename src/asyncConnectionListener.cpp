@@ -410,8 +410,10 @@ struct Transport<TlsProtocol> {
 	apsio::Result<std::shared_ptr<SessionType>>
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<TlsProtocol>(TlsSocket{mv(connection), context}, server, mv(authPolicy), observer, config,
-										 mv(connectionToken));
+		// The kernel keeps a part of a record until the rest is there, which takes much memory if many clients do that
+		auto const isCrowded = server.levels()->sessions >= config.crowdSize;
+		auto channel = TlsSocket{mv(connection), context, isCrowded ? Decrypts::Library : Decrypts::KernelIfItCan};
+		return spawnSession<TlsProtocol>(mv(channel), server, mv(authPolicy), observer, config, mv(connectionToken));
 	}
 
 	template <typename Sessions>

@@ -75,6 +75,7 @@ enum class Route {
 	Unix,
 	Tls,  ///< Encrypted by the kernel, if it can
 	TlsInProcess,  ///< Encrypted by OpenSSL
+	TlsInACrowd,  ///< Encrypted by the kernel, but decrypted by OpenSSL, as if there were many clients
 	Copied,  ///< TLS to a gateway, that copies messages to the Unix socket
 	HandedOver  ///< TLS to a gateway, that hands the connection over, if the kernel can encrypt it
 };
@@ -85,6 +86,7 @@ nameOf(Route route) noexcept {
 	case Route::Unix: return "unix";
 	case Route::Tls: return "tls";
 	case Route::TlsInProcess: return "tls in the process";
+	case Route::TlsInACrowd: return "tls in a crowd";
 	case Route::Copied: return "gateway that copies";
 	case Route::HandedOver: return "gateway that hands over";
 	}
@@ -290,6 +292,20 @@ struct TestServer {
 		onThread([this]() { _listener->reloadCredentials(); });
 	}
 
+	/// End all sessions, and refuse one more client meanwhile.
+	void shedClients() {
+		onThread([this]() {
+			_server.refuseClients(true);
+			_listener->shedClients(1000);
+		});
+		try {
+			connect()->open("file");
+		} catch (std::exception const&) {
+			// It is refused
+		}
+		onThread([this]() { _server.refuseClients(false); });
+	}
+
 	/// End the server. False if something keeps it busy.
 	bool stop() {
 		onThread([this]() {
@@ -322,7 +338,7 @@ private:
 	}
 
 	bool listen() {
-		if (_route != Route::Tls && _route != Route::TlsInProcess) {
+		if (_route == Route::Unix || _route == Route::Copied || _route == Route::HandedOver) {
 			auto config = apsio::Server::Config{};
 #if defined(__linux__)
 			if (_route == Route::HandedOver) {
@@ -346,6 +362,7 @@ private:
 			auto tls			  = _environment.certificates.config;
 			tls.usesKernel		  = (_route != Route::TlsInProcess);
 			config.tls			  = mv(tls);
+			config.crowdSize	  = (_route == Route::TlsInACrowd) ? 0 : config.crowdSize;
 			auto const isGateway  = (_route == Route::Copied || _route == Route::HandedOver);
 			config.forwardTo	  = isGateway ? _environment.directory.file("sockets") : std::string{};
 			auto maybeListener	  = listenAt("tls:127.0.0.1:" + std::to_string(uint32{port}), mv(config));
@@ -545,6 +562,21 @@ checkReload(TestServer& server, Client&, unsigned number, bool fromThereOn, bool
 }
 
 
+/// Let one allocation fail while all clients are closed, as when the system has no memory left.
+/// @return What went wrong, or nothing.
+std::string
+checkShedding(TestServer& server, Client&, unsigned number, bool fromThereOn, bool& isReached) {
+	auto const client = server.connect();
+	client->open("file");
+	client->post(styxe::Request::Read{2, 0, 512 * 1024});
+	server.fail(number, fromThereOn);
+	server.shedClients();
+	isReached = server.stopFailing();
+
+	return findProblem(server);
+}
+
+
 using Check = std::string (*)(TestServer&, Client&, unsigned, bool, bool&);
 
 /// @return Number of problems.
@@ -595,11 +627,12 @@ main() {
 	for (auto const fromThereOn : {false, true}) {
 		problems += checkAll(environment, Route::Unix, "serving", checkServing, fromThereOn);
 #if defined(APSIO_WITH_TLS)
-		for (auto const route : {Route::Tls, Route::TlsInProcess, Route::Copied, Route::HandedOver}) {
+		for (auto const route : {Route::Tls, Route::TlsInProcess, Route::TlsInACrowd, Route::Copied, Route::HandedOver}) {
 			problems += checkAll(environment, route, "serving", checkServing, fromThereOn);
 		}
 		for (auto const route : {Route::Tls, Route::Copied}) {
 			problems += checkAll(environment, route, "reloading", checkReload, fromThereOn);
+			problems += checkAll(environment, route, "shedding", checkShedding, fromThereOn);
 		}
 #endif
 	}

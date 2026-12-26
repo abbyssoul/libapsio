@@ -26,6 +26,7 @@
 #include <sys/utsname.h>
 
 #include <cerrno>
+#include <cstdint>  // std::intptr_t
 #include <cstdio>  // std::sscanf
 #include <new>  // std::bad_alloc
 
@@ -65,10 +66,72 @@ expectNoPadding([[maybe_unused]] int socket) noexcept {
 #endif
 }
 
+/**
+ * Receives from a socket like the BIO of OpenSSL for that, but the kernel can not be told to decrypt: OpenSSL asks the
+ * BIO for it, and this one knows nothing of the kind.
+ */
+struct PlainReceiver {
+	static int read(BIO* bio, char* dest, int size) {
+		int socket = -1;
+		BIO_get_fd(bio, &socket);
+		BIO_clear_retry_flags(bio);
+		errno = 0;
+		auto const received = ::recv(socket, dest, static_cast<size_t>(size), MSG_DONTWAIT);
+		if (received < 0 && (errno == EAGAIN || errno == EINTR)) {
+			BIO_set_retry_read(bio);
+		} else if (received == 0) {
+			BIO_set_flags(bio, BIO_FLAGS_IN_EOF);
+		}
+		return static_cast<int>(received);
+	}
+
+	static long control(BIO* bio, int command, long number, void* pointer) {  // NOLINT(runtime/int): as OpenSSL has it
+		switch (command) {
+		case BIO_C_SET_FD:
+			BIO_set_data(bio, reinterpret_cast<void*>(static_cast<std::intptr_t>(*static_cast<int*>(pointer))));
+			BIO_set_init(bio, 1);
+			return 1;
+		case BIO_C_GET_FD: {
+			auto const socket = static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(bio)));
+			if (pointer) {
+				*static_cast<int*>(pointer) = socket;
+			}
+			return socket;
+		}
+		case BIO_CTRL_EOF:
+			return BIO_test_flags(bio, BIO_FLAGS_IN_EOF) != 0;
+		case BIO_CTRL_GET_CLOSE:
+			return BIO_get_shutdown(bio);
+		case BIO_CTRL_SET_CLOSE:
+			BIO_set_shutdown(bio, static_cast<int>(number));
+			return 1;
+		default:
+			return 0;
+		}
+	}
+
+	/// @return nullptr if there is no memory for it.
+	static BIO* make(int socket) noexcept {
+		static BIO_METHOD const* const method = []() {
+			auto* const made = BIO_meth_new(BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR | BIO_get_new_index(), "socket");
+			if (made) {
+				BIO_meth_set_read(made, read);
+				BIO_meth_set_ctrl(made, control);
+			}
+			return made;
+		}();
+		auto* const bio = method ? BIO_new(method) : nullptr;
+		if (bio) {
+			BIO_set_fd(bio, socket, BIO_NOCLOSE);
+		}
+		return bio;
+	}
+};
+
 }  // anonymous namespace
 
 
-TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context)
+TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context, Decrypts who)
 	: _socket{mv(connection)}
 	, _ssl{SSL_new(context.native_handle())}
 {
@@ -78,6 +141,15 @@ TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context)
 	}
 
 	SSL_set_mode(_ssl.get(), SSL_MODE_RELEASE_BUFFERS);
+
+	if (who == Decrypts::Library) {
+		auto* const receiver = PlainReceiver::make(_socket.native_handle());
+		if (!receiver) {
+			ERR_clear_error();
+			throw std::bad_alloc{};
+		}
+		SSL_set0_rbio(_ssl.get(), receiver);
+	}
 }
 
 
@@ -133,6 +205,9 @@ TlsStream::handshake(asio::ssl::stream_base::handshake_type type, asio::error_co
 			expectNoPadding(_socket.native_handle());
 		} else {
 			SSL_set_read_ahead(_ssl.get(), 1);  // Otherwise each record takes two reads: its size, and the rest
+			// With new keys OpenSSL would try the kernel again, and lose what it had read ahead when that fails. What is
+			// sent stays with the kernel
+			SSL_clear_options(_ssl.get(), SSL_OP_ENABLE_KTLS);
 		}
 	}
 	return next;
