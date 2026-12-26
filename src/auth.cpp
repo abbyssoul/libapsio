@@ -16,12 +16,11 @@
 #include "apsio/auth.hpp"
 
 #include "hostAccounts.hpp"
+#include "log.hpp"
 
-#include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>
-#include <iostream>  // std::clog
 
 
 using namespace Solace;
@@ -47,7 +46,7 @@ apsio::Result<kasofs::User>
 lookup(Auth::Claim const& claim) {
 	auto maybeUser = impl::findAccount(claim.uname);
 	if (!maybeUser && !(maybeUser.getError() == makeError(GenericError::NOENT, "account"))) {
-		std::clog << "Accounts can not be looked up: " << maybeUser.getError() << '\n';
+		impl::Log{claim.log}.error("Accounts can not be looked up: {}", maybeUser.getError());
 		return makeError(GenericError::AGAIN, "auth");
 	}
 	if (!maybeUser || (claim.uid && *claim.uid != (*maybeUser).uid)) {

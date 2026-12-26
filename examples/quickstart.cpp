@@ -13,6 +13,8 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+#include "consoleLog.hpp"
+
 #include <apsio/simpleServer.hpp>
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <solace/output_utils.hpp>
@@ -59,7 +61,8 @@ serve(Solace::StringView address) {
 
 	// The server is declared after the VFS, so it is destroyed, and closes the files in use, before the VFS is
 	asio::io_context iocontext;
-	auto server = apsio::SimpleServer{iocontext, vfs};
+	auto log = ConsoleLog{};
+	auto server = apsio::SimpleServer{iocontext, vfs, Solace::getSystemHeapMemoryManager(), {}, &log};
 	auto listener = server.listen(*endpoint, Solace::mv(config));
 	if (!listener)
 		return listener.moveError();

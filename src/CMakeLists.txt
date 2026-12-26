@@ -8,11 +8,14 @@ set(SOURCE_FILES
     handOver.cpp
     hostAccounts.cpp
     lockTable.cpp
+    log.cpp
     buffers.cpp
     pipes.cpp
+    protocolConvert.cpp
     sendGate.cpp
     server.cpp
     simpleServer.cpp
+    socketPeer.cpp
     )
 
 if (APSIO_WITH_TLS)

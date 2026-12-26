@@ -17,6 +17,7 @@
 #ifndef APSIO_AUTH_HPP
 #define APSIO_AUTH_HPP
 
+#include "log.hpp"
 #include "types.hpp"
 
 #include <kasofs/kasofs.hpp>
@@ -67,6 +68,7 @@ struct Claim {
 	Solace::Optional<Solace::uint32>	uid;  //!< Numeric user id, if the client sent one
 	Solace::StringView					resource;  //!< Name of the tree to attach to, as sent by the client
 	Peer								peer;
+	LogSink*							log{nullptr};  //!< Where to explain a refusal, or nullptr: see the server's
 };
 
 

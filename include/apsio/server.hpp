@@ -295,7 +295,8 @@ struct Server {
 		 */
 		Solace::Optional<Solace::uint32>	gatewayUid{};
 
-		/// Write the type, size and tag of every message to std::clog. This is for debugging: it takes time.
+		/// Write the type, size and tag of every message to the log, @see LogLevel::Debug.
+		/// This is for debugging: it takes time.
 		bool				logsMessages{false};
 	};
 
@@ -370,9 +371,10 @@ public:
 	 * @param vfs Filesystem to be served by the server instance.
 	 * @param memManager Memory manager used for memory allocation.
 	 * @param workers Threads of the application to use. By default the one that runs the IO context does everything.
+	 * @param log Where to log to, or nullptr to log nothing. It has to outlive the IO context and the server.
 	 */
 	Server(asio::io_context& iocontext, kasofs::Vfs& vfs, Solace::MemoryManager& memManager,
-		   Workers workers = {});
+		   Workers workers = {}, LogSink* log = nullptr);
 
 	asio::io_context& iocontext() noexcept { return _iocontext; }
 	asio::io_context const& iocontext() const noexcept { return _iocontext; }
@@ -388,6 +390,9 @@ public:
 
 	/// Threads of the application that this server may use.
 	Workers const& workers() const noexcept { return _workers; }
+
+	/// The log of the application, or nullptr.
+	LogSink* log() const noexcept { return _log; }
 
 	/// Buffers for large messages.
 	impl::BufferPool& buffers() noexcept { return *_buffers; }
@@ -432,6 +437,7 @@ private:
 	std::shared_ptr<impl::SendGate>		_sendGate;
 	std::shared_ptr<impl::OwnerNames>	_ownerNames;
 	Workers								_workers;
+	LogSink*							_log;
 };
 
 }  // end of namespace apsio

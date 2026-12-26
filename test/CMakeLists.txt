@@ -6,6 +6,7 @@ set(TEST_SOURCE_FILES
         test_buffers.cpp
         test_hostAccounts.cpp
         test_lockTable.cpp
+        test_log.cpp
         test_regularFs.cpp
         test_sendGate.cpp
         test_server.cpp

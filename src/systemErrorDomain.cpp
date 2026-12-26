@@ -45,32 +45,23 @@ textOf(std::error_category const& category, int code) noexcept {
 }
 
 
-struct GenericErrorDomain final : public ErrorDomain {
+struct CategoryErrorDomain final : public ErrorDomain {
+	explicit CategoryErrorDomain(std::error_category const& category) noexcept
+		: _category{category}
+	{}
 
-    StringView name() const noexcept override { return std::generic_category().name(); }
+	StringView name() const noexcept override { return _category.name(); }
 
-    String message(int code) const noexcept override { return textOf(std::generic_category(), code); }
+	String message(int code) const noexcept override { return textOf(_category, code); }
+
+private:
+	std::error_category const& _category;
 };
 
 
-struct SystemErrorDomain final : public ErrorDomain {
-
-    StringView name() const noexcept override { return std::system_category().name(); }
-
-    String message(int code) const noexcept override { return textOf(std::system_category(), code); }
-};
-
-struct AsioSystemErrorDomain final : public ErrorDomain {
-
-    StringView name() const noexcept override { return asio::system_category().name(); }
-
-    String message(int code) const noexcept override { return textOf(asio::system_category(), code); }
-};
-
-
-SystemErrorDomain systemErrorDomain{};
-GenericErrorDomain genericErrorDomain{};
-AsioSystemErrorDomain asioErrorDomain{};
+CategoryErrorDomain systemErrorDomain{std::system_category()};
+CategoryErrorDomain genericErrorDomain{std::generic_category()};
+CategoryErrorDomain asioErrorDomain{asio::system_category()};
 
 
 auto const rego_generic = registerErrorDomain(kGenericErrorCatergory, genericErrorDomain);

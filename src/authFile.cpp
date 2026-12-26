@@ -16,10 +16,8 @@
 #include "authFile.hpp"
 
 #include <solace/posixErrorDomain.hpp>
-#include <solace/output_utils.hpp>
 
 #include <algorithm>  // std::min
-#include <iostream>  // std::clog
 
 
 using namespace Solace;
@@ -28,19 +26,20 @@ using namespace apsio::impl;
 
 
 AuthFile::AuthFile(String user, Optional<uint32> uid, String resource, std::unique_ptr<Auth::Exchange> exchange,
-				   Limits limits) noexcept
+				   Limits limits, Log log) noexcept
 	: _uname{mv(user)}
 	, _resource{mv(resource)}
 	, _uid{mv(uid)}
 	, _exchange{mv(exchange)}
 	, _limits{limits}
+	, _log{log}
 {
 }
 
 
 Error
 AuthFile::fail(StringLiteral cause) {
-	std::clog << "Authentication failed: " << cause << '\n';
+	_log.warning("Authentication failed: {}", as_string(cause));
 	_exchange.reset();
 
 	return makeError(GenericError::ACCES, "auth");

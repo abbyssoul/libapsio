@@ -17,6 +17,8 @@
 #ifndef APSIO_AUTHFILE_HPP
 #define APSIO_AUTHFILE_HPP
 
+#include "log.hpp"
+
 #include "apsio/server.hpp"
 
 #include <solace/string.hpp>
@@ -46,7 +48,8 @@ struct AuthFile {
 			 Solace::Optional<Solace::uint32> uid,
 			 Solace::String resource,
 			 std::unique_ptr<Auth::Exchange> exchange,
-			 Limits limits) noexcept;
+			 Limits limits,
+			 Log log = {}) noexcept;
 
 	/// The user, if the exchange is complete and the names are exactly those that it was begun for.
 	Result<kasofs::User>
@@ -62,9 +65,6 @@ struct AuthFile {
 
 	bool hasFailed() const noexcept { return !_exchange; }
 
-	Solace::StringView uname() const noexcept { return _uname.view(); }
-	Solace::StringView resource() const noexcept { return _resource.view(); }
-
 private:
 	/// End the exchange. The cause is for the log only: a client that tries to guess must not be helped.
 	Error fail(Solace::StringLiteral cause);
@@ -78,6 +78,7 @@ private:
 
 	std::unique_ptr<Auth::Exchange>		_exchange;  //!< Nothing once it has failed
 	Limits								_limits;
+	Log									_log;
 };
 
 

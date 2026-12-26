@@ -203,6 +203,14 @@ struct Environment {
 };
 
 
+/// Lines are formatted, also when there is no memory, but not kept: that would need some.
+struct LengthOnly final : public apsio::LogSink {
+	void write(apsio::LogLevel, StringView text) noexcept override { total += text.size(); }
+
+	size_t total{0};
+};
+
+
 /// A server on a thread of its own.
 struct TestServer {
 	TestServer(Environment& environment, Route route)
@@ -360,11 +368,12 @@ private:
 	uint16				_port{0};
 	kasofs::VfsId		_ram{0};
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0777}};
+	LengthOnly			_log;
 	asio::io_context	_iocontext;
 	asio::thread_pool	_files{1};
 	asio::thread_pool	_sends{1};
 	apsio::SimpleServer _server{_iocontext, _vfs, getSystemHeapMemoryManager(),
-								apsio::Workers{_files.get_executor(), _sends.get_executor()}};
+								apsio::Workers{_files.get_executor(), _sends.get_executor()}, &_log};
 	std::shared_ptr<apsio::Server::ConnectionListener> _listener;
 	std::jthread									   _thread;
 };

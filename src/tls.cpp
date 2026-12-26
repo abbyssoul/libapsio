@@ -15,7 +15,6 @@
 */
 #include "tls.hpp"
 
-#include <solace/output_utils.hpp>
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -24,7 +23,6 @@
 
 #include <algorithm>
 #include <fstream>
-#include <iostream>  // std::clog
 #include <sstream>
 #include <string_view>
 
@@ -59,14 +57,14 @@ verifiedUserIndex() noexcept {
 
 /// Refuse a configuration. The log tells the administrator why: an Error only has a fixed text.
 Error
-refuse(StringLiteral what, std::string const& file) {
-	std::clog << "TLS: can not use the " << what << " '" << file << '\'';
+refuse(Log log, StringLiteral what, std::string const& file) {
 	if (auto const code = ERR_peek_last_error()) {
 		char reason[256];
 		ERR_error_string_n(code, reason, sizeof(reason));
-		std::clog << ": " << reason;
+		log.error("TLS: can not use the {} '{}': {}", as_string(what), file, std::string_view{reason});
+	} else {
+		log.error("TLS: can not use the {} '{}'", as_string(what), file);
 	}
-	std::clog << '\n';
 	ERR_clear_error();
 
 	return makeError(GenericError::INVAL, "tls");
@@ -88,7 +86,7 @@ isHexDigit(char c) noexcept {
 /// Convert ASCII letters to lower case, whatever the locale is.
 std::string
 toLower(std::string text) {
-	std::transform(text.begin(), text.end(), text.begin(), [](char c) {
+	std::ranges::transform(text, text.begin(), [](char c) noexcept {
 		return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 	});
 	return text;
@@ -100,10 +98,10 @@ toLower(std::string text) {
  * A line that is not understood is an error. If it was skipped, an administrator could not tell.
  */
 apsio::Result<std::map<std::string, std::string>>
-readPinnedKeys(std::string const& fileName) {
+readPinnedKeys(Log log, std::string const& fileName) {
 	auto file = std::ifstream{fileName};
 	if (!file) {
-		return refuse("list of keys", fileName);
+		return refuse(log, "list of keys", fileName);
 	}
 
 	std::map<std::string, std::string> keys;
@@ -120,14 +118,14 @@ readPinnedKeys(std::string const& fileName) {
 		digest = toLower(mv(digest));
 		auto const isDigest = digest.size() == 2 * SHA256_DIGEST_LENGTH && std::ranges::all_of(digest, isHexDigit);
 		if (!isDigest || !(words >> user) || (words >> rest)) {
-			return refuse("list of keys", fileName);
+			return refuse(log, "list of keys", fileName);
 		}
 		if (!keys.try_emplace(mv(digest), mv(user)).second) {  // Whose key is it?
-			return refuse("list of keys, as a key is repeated,", fileName);
+			return refuse(log, "list of keys, as a key is repeated,", fileName);
 		}
 	}
 	if (!file.eof()) {
-		return refuse("list of keys", fileName);
+		return refuse(log, "list of keys", fileName);
 	}
 
 	return apsio::Result<std::map<std::string, std::string>>{types::okTag, mv(keys)};
@@ -205,35 +203,36 @@ userInAddress(X509* certificate, std::string const& domain) {
 }  // anonymous namespace
 
 
-TlsContext::TlsContext(std::string domain)
+TlsContext::TlsContext(std::string domain, Log log)
 	: _context{asio::ssl::context::tls_server}
 	, _domain{toLower(mv(domain))}
+	, _log{log}
 {
 }
 
 
 apsio::Result<std::shared_ptr<TlsContext>>
-TlsContext::make(TlsConfig const& config) {
+TlsContext::make(TlsConfig const& config, Log log) {
 	ERR_clear_error();
 	if (config.userAuthoritiesFile.empty() && config.pinnedKeysFile.empty()) {
-		std::clog << "TLS: there is no way to verify clients: set userAuthoritiesFile or pinnedKeysFile\n";
+		log.error("TLS: there is no way to verify clients: set userAuthoritiesFile or pinnedKeysFile");
 		return makeError(GenericError::INVAL, "tls");
 	}
 	if (config.userAuthoritiesFile.empty() != config.userDomain.empty()) {
-		std::clog << "TLS: userAuthoritiesFile and userDomain need each other\n";
+		log.error("TLS: userAuthoritiesFile and userDomain need each other");
 		return makeError(GenericError::INVAL, "tls");
 	}
 	if (config.userAuthoritiesFile.empty() && !config.revocationListFile.empty()) {
-		std::clog << "TLS: revocationListFile has no use without userAuthoritiesFile\n";
+		log.error("TLS: revocationListFile has no use without userAuthoritiesFile");
 		return makeError(GenericError::INVAL, "tls");
 	}
 
-	auto context = std::shared_ptr<TlsContext>{new TlsContext{config.userDomain}};
+	auto context = std::shared_ptr<TlsContext>{new TlsContext{config.userDomain, log}};
 	auto* const ssl = context->_context.native_handle();
 
 	SSL_CTX_set_default_passwd_cb(ssl, noPassphrase);
 	if (SSL_CTX_set_min_proto_version(ssl, TLS1_3_VERSION) != 1) {
-		return refuse("version", "1.3");
+		return refuse(log, "version", "1.3");
 	}
 
 	// The kernel's 9P client can take over a connection. It understands no TLS message but data, and a session ticket
@@ -248,17 +247,17 @@ TlsContext::make(TlsConfig const& config) {
 #endif
 
 	if (SSL_CTX_use_certificate_chain_file(ssl, config.certificateChainFile.c_str()) != 1) {
-		return refuse("certificate", config.certificateChainFile);
+		return refuse(log, "certificate", config.certificateChainFile);
 	}
 	if (SSL_CTX_use_PrivateKey_file(ssl, config.privateKeyFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
 		SSL_CTX_check_private_key(ssl) != 1) {
-		return refuse("private key", config.privateKeyFile);
+		return refuse(log, "private key", config.privateKeyFile);
 	}
 
 	auto* const store = SSL_CTX_get_cert_store(ssl);
 	if (!config.userAuthoritiesFile.empty()) {
 		if (SSL_CTX_load_verify_file(ssl, config.userAuthoritiesFile.c_str()) != 1) {
-			return refuse("authorities", config.userAuthoritiesFile);
+			return refuse(log, "authorities", config.userAuthoritiesFile);
 		}
 		context->_hasAuthorities = true;
 	}
@@ -267,12 +266,12 @@ TlsContext::make(TlsConfig const& config) {
 		auto* const lookup = X509_STORE_add_lookup(store, X509_LOOKUP_file());
 		if (!lookup || X509_load_crl_file(lookup, config.revocationListFile.c_str(), X509_FILETYPE_PEM) <= 0 ||
 			X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) {
-			return refuse("revocation list", config.revocationListFile);
+			return refuse(log, "revocation list", config.revocationListFile);
 		}
 	}
 
 	if (!config.pinnedKeysFile.empty()) {
-		auto maybeKeys = readPinnedKeys(config.pinnedKeysFile);
+		auto maybeKeys = readPinnedKeys(log, config.pinnedKeysFile);
 		if (!maybeKeys) {
 			return maybeKeys.moveError();
 		}
@@ -297,18 +296,18 @@ TlsContext::verify(X509* certificate, X509_STORE_CTX* verification) const {
 	}
 
 	if (!_hasAuthorities) {
-		std::clog << "TLS: certificate refused: its key is not listed\n";
+		_log.warning("TLS: certificate refused: its key is not listed");
 		return {};
 	}
 	if (X509_verify_cert(verification) != 1) {
-		std::clog << "TLS: certificate refused: "
-				  << X509_verify_cert_error_string(X509_STORE_CTX_get_error(verification)) << '\n';
+		_log.warning("TLS: certificate refused: {}",
+					 X509_verify_cert_error_string(X509_STORE_CTX_get_error(verification)));
 		return {};
 	}
 
 	auto user = userInAddress(certificate, _domain);
 	if (user.empty()) {
-		std::clog << "TLS: certificate refused: it does not have one email address in the domain of users\n";
+		_log.warning("TLS: certificate refused: it does not have one email address in the domain of users");
 	}
 	return user;
 }
@@ -371,8 +370,8 @@ TlsSocket::identifyPeer() {
 	if (_user.empty()) {
 		_user = userIn(*_tls);
 	}
-	std::clog << "TLS: connection of '" << _user << "': the " << (sendsInKernel() ? "kernel" : "library")
-			  << " encrypts, and the " << (receivesInKernel() ? "kernel" : "library") << " decrypts\n";
+	_tls->log().info("TLS: connection of '{}': the {} encrypts, and the {} decrypts", _user,
+					 sendsInKernel() ? "kernel" : "library", receivesInKernel() ? "kernel" : "library");
 }
 
 

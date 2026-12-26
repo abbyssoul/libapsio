@@ -26,6 +26,7 @@
 #include "apsio/server.hpp"
 
 #include "handlerStorage.hpp"  // runsOutOfMemory
+#include "log.hpp"
 #include "pipes.hpp"  // NoSigPipe
 
 #include <solace/utils.hpp>
@@ -70,7 +71,7 @@ struct GatewaySocket {
 	using executor_type = next_layer_type::executor_type;
 
 	/// @param gatewayUid The user that the gateway runs as. Others can not hand anything over.
-	GatewaySocket(asio::local::stream_protocol::socket&& connection, Solace::uint32 gatewayUid);
+	GatewaySocket(asio::local::stream_protocol::socket&& connection, Solace::uint32 gatewayUid, Log log);
 
 	executor_type get_executor() noexcept { return _connection.get_executor(); }
 
@@ -165,6 +166,7 @@ private:
 	next_layer_type			_control;  //!< The Unix socket, once another connection has taken its place
 	Auth::Peer				_peer;
 	bool					_isGateway;
+	Log						_log;
 	std::shared_ptr<void>	_lifetime{std::make_shared<char>()};
 };
 

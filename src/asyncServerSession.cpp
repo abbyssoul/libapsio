@@ -20,29 +20,15 @@
 #include <styxe/styxe.hpp>
 
 #include <solace/inplaceVector.hpp>
-#include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>  // std::find_if
 #include <cstring>	  // strlen
-#include <iomanip>	  // std::setw
-#include <iostream>	  // std::clog
 #include <limits>
 #include <new>  // std::bad_alloc
 #include <optional>
 #include <stdexcept>  // std::length_error
 #include <utility>	  // std::to_underlying
-
-#ifndef _WIN32
-#include <sys/socket.h>  // SO_PEERCRED
-#include <unistd.h>  // getpeereid
-#endif
-#if defined(__linux__)
-#include <linux/sockios.h>  // SIOCOUTQ
-#include <netinet/in.h>
-#include <netinet/tcp.h>  // TCP_QUICKACK
-#include <sys/ioctl.h>
-#endif
 
 
 using namespace Solace;
@@ -50,346 +36,11 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
-
-void apsio::logConnection(asio::local::stream_protocol::socket const& channel) {
-	asio::error_code ec;  // The peer may be gone already
-	auto const peer = channel.remote_endpoint(ec);
-	std::clog << "Local connection from: '"
-			  << peer << "'\n";
-}
-
-void apsio::logConnection(asio::ip::tcp::socket const& channel) {
-	asio::error_code ec;  // The peer may be gone already
-	auto const peer = channel.remote_endpoint(ec);
-	std::clog << "Remote connection from: '"
-			  << peer.address() << ':' << peer.port() << "'\n";
-}
-
-
-Auth::Peer
-apsio::peerOf(asio::local::stream_protocol::socket& channel) noexcept {
-#if defined(__linux__)
-	ucred credentials{};
-	socklen_t size = sizeof(credentials);
-	if (getsockopt(channel.native_handle(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
-		size == sizeof(credentials)) {
-		return {kasofs::User{credentials.uid, credentials.gid}};
-	}
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-	uid_t uid = 0;
-	gid_t gid = 0;
-	if (getpeereid(channel.native_handle(), &uid, &gid) == 0) {
-		return {kasofs::User{uid, gid}};
-	}
-#else
-	(void)channel;
-#endif
-	return {};
-}
-
-
-Auth::Peer
-apsio::peerOf(asio::ip::tcp::socket&) noexcept {
-	return {};
-}
-
-
 // NOTE: The only reason to have it here - is to not emit vtable in each translation unit.
 void AsyncSessionBase::start() {}
 
 
-namespace /*anonymous */ {
-
-kasofs::Permissions
-modeToOp(styxe::OpenMode mode) {
-	switch (mode.mode & 0x03) {
-	case styxe::OpenMode::READ:  return kasofs::Permissions::READ;
-	case styxe::OpenMode::WRITE: return kasofs::Permissions::WRITE;
-	case styxe::OpenMode::RDWR:  return kasofs::Permissions::READ | kasofs::Permissions::WRITE;
-	case styxe::OpenMode::EXEC:  return kasofs::Permissions::EXEC;
-	default:
-		return 0;
-	}
-}
-
-
-/// A name that a client may give to a new or renamed file: one path element.
-bool
-isValidName(StringView name) noexcept {
-	return !name.empty() && !name.equals(".") && !name.equals("..") && !name.contains('/');
-}
-
-
-/// 9P wstat leaves a field unchanged when all of its bits are set, or when a string is empty.
-template <typename T>
-constexpr bool
-isDontTouch(T value) noexcept {
-	return value == static_cast<T>(~T{0});
-}
-
-bool
-isDontTouch(styxe::Qid const& qid) noexcept {
-	return isDontTouch(qid.path) && isDontTouch(qid.version) && isDontTouch(qid.type);
-}
-
-
-styxe::QidType
-mapType(kasofs::INode const& inode) noexcept {
-	switch (inode.kind) {
-	case kasofs::NodeKind::Directory: return styxe::QidType::DIR;
-	case kasofs::NodeKind::Symlink: return styxe::QidType::LINK;
-	case kasofs::NodeKind::File:
-	case kasofs::NodeKind::Special: break;
-	}
-
-	return styxe::QidType::FILE;
-}
-
-/**
- * Qid of a node. Its path must be unique among the files of the server: it is made of the node's id, which the
- * VFS never reuses, rather than of data of the node's driver, which several drivers can repeat.
- * A file of a mounted tree has a node only while it is used, so its own identity counts, together with its driver.
- * The first bit tells the two kinds apart: the VFS makes far fewer nodes than it would take to set it.
- */
-styxe::Qid
-nodeToQid(kasofs::INode::Id id, kasofs::INode const& inode) noexcept {
-	constexpr auto FileIdBits = 56;
-	auto const path = (inode.fileId == 0)
-			? (static_cast<uint64>(id.gen) << 32) | id.index
-			: (uint64{1} << 63) | ((uint64{inode.fsTypeId} & 0x7F) << FileIdBits)
-					| (inode.fileId & ((uint64{1} << FileIdBits) - 1));
-
-	return styxe::Qid {
-		path,
-		inode.version,
-		static_cast<byte>(mapType(inode))
-	};
-}
-
-
-uint32
-kasofsPermissionsTo9pMode(kasofs::INode const& inode) noexcept {
-	uint32 mode = inode.permissions.value & 0777;
-
-	if (kasofs::isDirectory(inode)) {
-		mode |= std::to_underlying(styxe::DirMode::DIR);
-	}
-	if (kasofs::isDirectory(inode) && inode.fileId == 0) {  // Directories in memory need no permission to search them
-		if (inode.permissions.user().can(kasofs::Permissions::READ)) { mode |= 0100; }
-		if (inode.permissions.group().can(kasofs::Permissions::READ)) { mode |= 0010; }
-		if (inode.permissions.others().can(kasofs::Permissions::READ)) { mode |= 0001; }
-	}
-
-	// TODO(abbyssoul): Set .u extended attributes
-	return mode;
-}
-
-styxe::Qid
-authQid() noexcept {
-	return styxe::Qid{0, 0, std::to_underlying(styxe::QidType::AUTH)};
-}
-
-
-/// Stat record of a node. Its owner and group names are views into 'names', valid until that is asked again.
-styxe::Stat
-nodeStats(kasofs::Vfs const& vfs, kasofs::Entry entry, kasofs::INode const& inode, OwnerNames& names) {
-	styxe::Stat stats;
-
-	stats.qid = nodeToQid(entry.nodeId, inode);
-	stats.type = inode.fsTypeId;       //!< server type (for kernel use)
-	stats.dev = inode.nodeTypeId;        //!< server subtype (for kernel use)
-	stats.mode = kasofsPermissionsTo9pMode(inode);
-	stats.atime = inode.atime;
-	stats.mtime = inode.mtime;
-	stats.length = inode.dataSize;
-
-	// FIX root name:
-	stats.name = (entry.nodeId == vfs.rootId())
-			? StringLiteral{"/"}
-			: entry.name;
-
-	stats.uid = names.user(inode.owner.uid);
-	stats.gid = names.group(inode.owner.gid);
-	stats.muid = stats.uid;  // Modifications are not tracked: report the owner
-
-	// Size the stats struct
-	stats.size = styxe::DirListingWriter::sizeStat(stats);
-
-	return stats;
-}
-
-
-
-/// 9P2000.u stat record: the base record plus numeric owner ids. Special files are not served: no extension.
-styxe::_9P2000U::StatEx
-unixStats(styxe::Stat const& stats, kasofs::INode const& inode) noexcept {
-	styxe::_9P2000U::StatEx extended;
-	static_cast<styxe::Stat&>(extended) = stats;
-	extended.extension = StringView{};
-	extended.n_uid = inode.owner.uid;
-	extended.n_gid = inode.owner.gid;
-	extended.n_muid = inode.owner.uid;  // Modifications are not tracked: report the owner
-	extended.size = styxe::DirListingWriter::sizeStat(extended);
-
-	return extended;
-}
-
-
-/**
- * Linux values that 9P2000.L carries: open(2) flags, file types and errno codes. The protocol defines them by their
- * Linux values, whatever the host the server runs on.
- */
-struct Linux {
-	static constexpr uint32 AccessMode = 03;  //!< O_ACCMODE
-	static constexpr uint32 WriteOnly = 01;  //!< O_WRONLY
-	static constexpr uint32 ReadWrite = 02;  //!< O_RDWR
-	static constexpr uint32 Truncate = 01000;  //!< O_TRUNC
-	static constexpr uint32 RemoveDirectory = 0x200;  //!< AT_REMOVEDIR of unlinkat(2)
-	static constexpr uint32 DirectoryMode = 0040000;  //!< S_IFDIR
-	static constexpr uint32 RegularMode = 0100000;  //!< S_IFREG
-	static constexpr uint32 SymlinkMode = 0120000;  //!< S_IFLNK
-	static constexpr uint32 NotSupported = 95;  //!< EOPNOTSUPP
-	static constexpr uint32 V9fsMagic = 0x01021997;  //!< Filesystem type of 9P mounts
-	static constexpr uint32 MaxNameLength = 255;
-	static constexpr uint32 BlockSize = 4096;
-	static constexpr size_t MaxPathLength = 4096;  //!< PATH_MAX
-
-	/// File type bits of a mode. Special files have those of a regular file, but no permissions.
-	static constexpr uint32
-	fileType(kasofs::NodeKind kind) noexcept {
-		return (kind == kasofs::NodeKind::Directory) ? DirectoryMode
-			 : (kind == kasofs::NodeKind::Symlink) ? SymlinkMode : RegularMode;
-	}
-};
-
-
-/// 9P open mode of Linux open(2) flags.
-styxe::OpenMode
-openModeOf(uint32 flags) noexcept {
-	byte mode = styxe::OpenMode::READ;
-	switch (flags & Linux::AccessMode) {
-	case Linux::WriteOnly: mode = styxe::OpenMode::WRITE; break;
-	case Linux::ReadWrite: mode = styxe::OpenMode::RDWR; break;
-	default: break;
-	}
-
-	if ((flags & Linux::Truncate) != 0) {
-		mode |= styxe::OpenMode::TRUNC;
-	}
-
-	return styxe::OpenMode{mode};
-}
-
-
-/// Largest file a 9P2000.e short read returns. Larger files are read with walk, open and read.
-constexpr size_t MaxShortReadSize = 8192;
-
-/// Largest part of a directory that a 9P2000.L readdir returns. More takes longer to make, and others wait for that.
-constexpr size_t MaxListingSize = 64 * 1024;
-
-
-/// A version the server speaks: one of the 9P2000 dialects.
-struct NegotiatedVersion {
-	StringView	version;
-	Dialect		dialect{Dialect::Base};
-	StringView	announced{version};  //!< What the client is told: the version, and promises that it has asked for
-	bool		tellsChanges{false};
-};
-
-/// Versions with the promises that a client can ask for: that requests are ordered, @see docs/ordered-requests.md, and
-/// that it is told of changes, @see docs/change-news.md.
-constexpr StringLiteral OrderedVersion{"9P2000.L+ordered"};
-constexpr StringLiteral ChangesVersion{"9P2000.L+changes"};
-constexpr StringLiteral OrderedChangesVersion{"9P2000.L+ordered+changes"};
-
-/// Name to walk to for news about changes. No file can have it.
-constexpr StringLiteral ChangesName{"/changes"};
-
-/// Bit of the masks of getattr: the client asks to be told of changes of the file, and the server agrees.
-constexpr uint64 WatchAttribute = uint64{1} << 63;
-
-/// Tell whether a client asks for a promise: "9P2000.L+a+b" asks for 'a' and 'b'.
-bool
-asksForPromise(StringView requestedVersion, StringView promise) noexcept {
-	auto isAsked = false;
-	requestedVersion.split('+', [&](StringView part) { isAsked = isAsked || part == promise; });
-	return isAsked;
-}
-
-/**
- * Select the version to speak for a client's proposal. An extension that is proposed and served is selected;
- * any other "9P2000…" proposal falls back to the base protocol, as 9P allows; anything else is unknown.
- */
-Optional<NegotiatedVersion>
-selectProtocol(StringView requestedVersion) noexcept {
-	if (requestedVersion == styxe::_9P2000U::kProtocolVersion) {
-		return NegotiatedVersion{styxe::_9P2000U::kProtocolVersion, Dialect::Unix};
-	}
-	if (requestedVersion == styxe::_9P2000E::kProtocolVersion) {
-		return NegotiatedVersion{styxe::_9P2000E::kProtocolVersion, Dialect::Erlang};
-	}
-	if (requestedVersion == styxe::_9P2000L::kProtocolVersion) {
-		return NegotiatedVersion{styxe::_9P2000L::kProtocolVersion, Dialect::Linux};
-	}
-	if (requestedVersion.startsWith("9P2000.L+")) {  // Promises that are not known are left out of the answer
-		auto const version = StringView{styxe::_9P2000L::kProtocolVersion};
-		auto const isOrdered = asksForPromise(requestedVersion, "ordered");
-		auto const tellsChanges = asksForPromise(requestedVersion, "changes");
-		auto const announced = (isOrdered && tellsChanges) ? StringView{OrderedChangesVersion}
-							 : isOrdered ? StringView{OrderedVersion}
-							 : tellsChanges ? StringView{ChangesVersion} : version;
-		return NegotiatedVersion{version, Dialect::Linux, announced, tellsChanges};
-	}
-	if (requestedVersion.startsWith(styxe::kProtocolVersion)) {
-		return NegotiatedVersion{styxe::kProtocolVersion, Dialect::Base};
-	}
-
-	return none;
-}
-
-
-}  // namespace
-
-
-void
-apsio::impl::acknowledgeAtOnce([[maybe_unused]] asio::detail::socket_type socket) noexcept {
-#if defined(__linux__)
-	static bool const isLimited = [socket]() {  // The same for all connections
-		int microseconds = 0;
-		socklen_t size = sizeof(microseconds);
-		return ::getsockopt(socket, IPPROTO_TCP, AckDelayOption, &microseconds, &size) == 0;
-	}();
-	if (!isLimited) {
-		int const isQuick = 1;
-		::setsockopt(socket, IPPROTO_TCP, TCP_QUICKACK, &isQuick, sizeof(isQuick));  // Without it, all is only slower
-	}
-#endif
-}
-
-
-int
-apsio::impl::unacknowledgedSize([[maybe_unused]] asio::detail::socket_type socket) noexcept {
-#if defined(__linux__)
-	int size = 0;
-	return ::ioctl(socket, SIOCOUTQ, &size) == 0 ? size : 0;
-#else
-	return 0;
-#endif
-}
-
-
-namespace  {
-
-/// Errno code of an error, for the dialects that report one. Errors that carry no errno are I/O errors.
-uint32
-errnoOf(Error const& error) noexcept {
-	auto const value = error.value();
-	return (error.domain() == SystemCategory && value > 0)
-			? static_cast<uint32>(value)
-			: static_cast<uint32>(GenericError::IO);
-}
-
-
+namespace /*anonymous*/ {
 
 /// Outcome of a request that is answered.
 struct SessionStateTransition {
@@ -410,40 +61,28 @@ unsupportedMessage() /*noexcept */{
 }
 
 
-/// Log text that a client sent: control characters must not let it forge log entries.
-struct ClientText {
-	StringView text;
-};
-
-std::ostream&
-operator<< (std::ostream& ostr, ClientText const& value) {
-	for (auto const c : value.text) {
-		auto const isControl = static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
-		ostr << (isControl ? '?' : c);
-	}
-	return ostr;
-}
-
-/// Record who was, or was not, let in.
+/// Record who was, or was not, let in. The names are the client's, so their size is limited.
 void
-logAuthDecision(Auth::Claim const& claim, bool isAllowed) {
-	std::clog << "Attach " << (isAllowed ? "allowed" : "denied")
-			  << ": user '" << ClientText{claim.uname} << "' resource '" << ClientText{claim.resource} << '\'';
-	if (claim.peer.user) {
-		std::clog << " peer uid " << (*claim.peer.user).uid;
+logAuthDecision(Log log, Auth::Claim const& claim, bool isAllowed) noexcept {
+	auto const user		   = as_string(claim.uname);
+	auto const resource	   = as_string(claim.resource);
+	auto const& peer	   = claim.peer;
+	auto const certificate = as_string(peer.certificateUser);
+	if (!isAllowed) {
+		if (peer.user) {
+			log.warning("Attach denied: user '{:.100}' resource '{:.100}' peer uid {}", user, resource, (*peer.user).uid);
+		} else {
+			log.warning("Attach denied: user '{:.100}' resource '{:.100}' certificate of '{:.100}'", user, resource,
+						certificate);
+		}
+	} else if (peer.user) {
+		log.info("Attach allowed: user '{:.100}' resource '{:.100}' peer uid {}", user, resource, (*peer.user).uid);
+	} else {
+		log.info("Attach allowed: user '{:.100}' resource '{:.100}' certificate of '{:.100}'", user, resource,
+				 certificate);
 	}
-	if (!claim.peer.certificateUser.empty()) {
-		std::clog << " certificate of '" << ClientText{claim.peer.certificateUser} << '\'';
-	}
-	std::clog << '\n';
 }
 
-
-/// The uid of a request, unless the client chose not to give one.
-Optional<uint32>
-claimedUid(uint32 uid) noexcept {
-	return uid == styxe::_9P2000U::kNonUid ? Optional<uint32>{none} : Optional<uint32>{uid};
-}
 
 /**
  * Put data of a file into an empty pipe, and what does not get there to the front of the space given.
@@ -549,57 +188,8 @@ SessionProtocolHandler::clunkAll() {
 
 
 struct BaseRequestVisiter {
-#define DECLARE(T) \
+	template <typename T>
 	MaybeTransition operator()(T const&) { return unsupportedMessage(); }
-
-	// Base 9P2000 protocol
-	DECLARE(styxe::Request::Version)
-	DECLARE(styxe::Request::Auth)
-	DECLARE(styxe::Request::Flush)
-	DECLARE(styxe::Request::Attach)
-	DECLARE(styxe::Request::Walk)
-	DECLARE(styxe::Request::Open)
-	DECLARE(styxe::Request::Create)
-	DECLARE(styxe::Request::Read)
-	DECLARE(styxe::Request::Write)
-	DECLARE(styxe::Request::Clunk)
-	DECLARE(styxe::Request::Remove)
-	DECLARE(styxe::Request::Stat)
-	DECLARE(styxe::Request::WStat)
-
-	// Handlers for 9P2000.U extention
-	DECLARE(styxe::_9P2000U::Request::Auth)
-	DECLARE(styxe::_9P2000U::Request::Attach)
-	DECLARE(styxe::_9P2000U::Request::Create)
-	DECLARE(styxe::_9P2000U::Request::WStat)
-
-	// Handlers for 9P2000.E extention
-	DECLARE(styxe::_9P2000E::Request::Session)
-	DECLARE(styxe::_9P2000E::Request::ShortRead)
-	DECLARE(styxe::_9P2000E::Request::ShortWrite)
-
-	// Handlers for 9P2000.L extention
-	DECLARE(styxe::_9P2000L::Request::StatFS)
-	DECLARE(styxe::_9P2000L::Request::LOpen)
-	DECLARE(styxe::_9P2000L::Request::LCreate)
-	DECLARE(styxe::_9P2000L::Request::Symlink)
-	DECLARE(styxe::_9P2000L::Request::MkNode)
-	DECLARE(styxe::_9P2000L::Request::Rename)
-	DECLARE(styxe::_9P2000L::Request::ReadLink)
-	DECLARE(styxe::_9P2000L::Request::GetAttr)
-	DECLARE(styxe::_9P2000L::Request::SetAttr)
-	DECLARE(styxe::_9P2000L::Request::XAttrWalk)
-	DECLARE(styxe::_9P2000L::Request::XAttrCreate)
-	DECLARE(styxe::_9P2000L::Request::ReadDir)
-	DECLARE(styxe::_9P2000L::Request::FSync)
-	DECLARE(styxe::_9P2000L::Request::Lock)
-	DECLARE(styxe::_9P2000L::Request::GetLock)
-	DECLARE(styxe::_9P2000L::Request::Link)
-	DECLARE(styxe::_9P2000L::Request::MkDir)
-	DECLARE(styxe::_9P2000L::Request::RenameAt)
-	DECLARE(styxe::_9P2000L::Request::UnlinkAt)
-
-#undef DECLARE
 };
 
 
@@ -881,7 +471,7 @@ protected:
 			return responseNAK(GenericError::MFILE, "auth: too many exchanges");
 		}
 
-		auto const claim = Auth::Claim{uname, uid, aname, _client.peer};
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _server.log()};
 		auto maybeName = makeString(uname);
 		auto maybeResource = makeString(aname);
 		if (!maybeName || !maybeResource) {
@@ -899,7 +489,7 @@ protected:
 				: AuthFile::Clock::now() + config.authTimeout;
 		_unauthenticatedHandler.beginAuth(afid, AuthFile{maybeName.moveResult(), uid, maybeResource.moveResult(),
 														 maybeExchange.moveResult(),
-														 {config.maxExchangeSize, expiresAt}});
+														 {config.maxExchangeSize, expiresAt}, Log{_server.log()}});
 		reply() << styxe::Response::Auth{authQid()};
 		return responseOk();
 	}
@@ -961,7 +551,7 @@ protected:
 			return responseNAK(GenericError::BADF, "attach: fid can not be used");
 		}
 
-		auto const claim = Auth::Claim{uname, uid, aname, _client.peer};
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _server.log()};
 		auto* const exchange = _unauthenticatedHandler.findAuth(afid);
 		auto const hadFailed = exchange && exchange->hasFailed();
 		auto user = [&]() -> apsio::Result<kasofs::User> {
@@ -978,7 +568,7 @@ protected:
 			return responseNAK(user.getError());
 		}
 
-		logAuthDecision(claim, user.isOk());
+		logAuthDecision(Log{_server.log()}, claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
 			countFailure(!hadFailed);
 			return responseNAK(GenericError::ACCES, "attach");
@@ -1913,7 +1503,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		auto const* const end = names.end();
 		for (auto const* next = names.begin(); next != end;) {
 			if (!isParent(*next)) {  // Walk down as far as possible at once: each walk looks at the node it starts from
-				auto const* const last = std::find_if(next, end, isParent);
+				auto const* const last = std::ranges::find_if(next, end, isParent);
 				auto step = vfs.walk(user, currentId, arrayView(next, static_cast<size_t>(last - next)),
 									 [&](kasofs::Entry const& entry, kasofs::INode const& node) {
 					if (!kasofs::Vfs::kThisDir.equals(entry.name)) {
@@ -2507,7 +2097,6 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 				req.fid});
 	}
 
-	// The VFS has no symbolic links, device nodes or extended attributes.
 	/// Make a symbolic link, in a mounted tree only. The client resolves links: the server never follows them.
 	MaybeTransition operator()(styxe::_9P2000L::Request::Symlink const& req) {
 		auto maybeOk = requiresNode(req.fid, "symlink");
@@ -2524,6 +2113,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		});
 	}
 
+	// The VFS has no device nodes or extended attributes.
 	MaybeTransition operator()(styxe::_9P2000L::Request::MkNode const&) {
 		return responseNAK(Linux::NotSupported, "mknod: not supported");
 	}
@@ -2676,22 +2266,12 @@ struct MessageTypeNamer {
 		return handler.parser().messageName(_type);
 	}
 
-	StringView operator()(SessionProtocolHandler const& handler) noexcept {
-		return handler.parser().messageName(_type);
-	}
-
 	constexpr MessageTypeNamer(byte type) noexcept
 		: _type{type}
 	{}
 
 	byte _type;
 };
-
-
-apsio::Result<styxe::MessageHeader>
-AsyncSessionBase::parseMessageHeader(ByteReader& reader) const {
-	return styxe::parseMessageHeader(reader);
-}
 
 
 styxe::size_type
@@ -3006,13 +2586,13 @@ AsyncSessionBase::endWithoutMemory() {
 
 void
 AsyncSessionBase::logError(asio::error_code const& ec) const {
-	std::cerr << "Session error: " << ec << ". Session will be closed.\n";
+	log().warning("Session error: {}. Session will be closed", ec);
 }
 
 
 void
 AsyncSessionBase::logError(Error const& ec) const {
-	std::cerr << "Session error: " << ec << ". Session will be closed.\n";
+	log().warning("Session error: {}. Session will be closed", ec);
 }
 
 
@@ -3022,9 +2602,6 @@ AsyncSessionBase::logHeader(styxe::MessageHeader const& header, char const* dirG
 		return;
 	}
 
-	std::clog << dirGlyph
-			<< " [" << std::setw(5) << header.messageSize << "] "
-			<< std::visit(MessageTypeNamer{header.type}, _protocolHandler) << ' '
-			<< header.tag
-			<< '\n';
+	log().debug("{} [{:5}] {} {}", dirGlyph, header.messageSize,
+				as_string(std::visit(MessageTypeNamer{header.type}, _protocolHandler)), header.tag);
 }

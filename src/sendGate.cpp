@@ -32,13 +32,6 @@ SendGate::SendGate(asio::io_context& iocontext)
 {}
 
 
-SendGate::~SendGate() {
-	while (_firstWaiting) {  // One by one: if each destroyed the next, a long queue would exhaust the stack
-		removeFirst();
-	}
-}
-
-
 size_t
 SendGate::turnCount() const noexcept {
 	return MaxTurns - static_cast<size_t>(std::popcount(_free));
@@ -47,7 +40,7 @@ SendGate::turnCount() const noexcept {
 
 bool
 SendGate::enter(std::shared_ptr<Sender> sender) noexcept {
-	if (!_firstWaiting) {
+	if (_waiting.empty()) {
 		if (sender->_turn != Sender::NoTurn) {  // Nobody wants the turn it had: go on with it
 			auto& turn = _turns[static_cast<size_t>(sender->_turn)];
 			turn.since = Clock::now();
@@ -65,10 +58,7 @@ SendGate::enter(std::shared_ptr<Sender> sender) noexcept {
 		leave(*sender);  // To the end of the line, or those who always have something to send would keep their turns
 	}
 
-	sender->_isWaiting = true;
-	auto* const last = sender.get();
-	(_lastWaiting ? _lastWaiting->_nextWaiting : _firstWaiting) = mv(sender);
-	_lastWaiting = last;
+	_waiting.push(mv(sender));
 	deliverLater();
 
 	return false;
@@ -96,7 +86,7 @@ SendGate::leave(Sender& sender) noexcept {
 	}
 
 	end(sender);
-	if (_firstWaiting) {
+	if (!_waiting.empty()) {
 		postDelivery();
 	}
 }
@@ -144,32 +134,19 @@ SendGate::endFinished() noexcept {
 }
 
 
-std::shared_ptr<SendGate::Sender>
-SendGate::removeFirst() noexcept {
-	auto first = mv(_firstWaiting);
-	_firstWaiting = mv(first->_nextWaiting);
-	if (!_firstWaiting) {
-		_lastWaiting = nullptr;
-	}
-	first->_isWaiting = false;
-
-	return first;
-}
-
-
 void
 SendGate::deliver() {
 	if (_free == 0) {
 		endFinished();
 	}
 	// Whoever has sent all at once can be back in line already. So this has an end
-	for (size_t i = 0; i < MaxTurns && _firstWaiting && _free != 0; ++i) {
-		auto const sender = removeFirst();
+	for (size_t i = 0; i < MaxTurns && !_waiting.empty() && _free != 0; ++i) {
+		auto const sender = _waiting.pop();
 		begin(sender);
 		sender->onSendTurn();
 	}
 
-	if (_firstWaiting) {
+	if (!_waiting.empty()) {
 		if (_free != 0) {
 			postDelivery();
 		} else {

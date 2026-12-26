@@ -55,6 +55,8 @@ namespace impl {
 struct FileId {
 	Solace::uint64	device{0};
 	Solace::uint64	inode{0};
+
+	constexpr bool operator== (FileId const&) const noexcept = default;
 };
 
 

@@ -256,7 +256,7 @@ ChangeFeed::write(MutableMemoryView dest) {
 	auto writer = ByteWriter{dest};
 	auto encoder = styxe::Encoder{writer};
 	auto const encode = [&encoder](kasofs::ChangeKind kind, styxe::Qid qid, StringView name) {
-		encoder << static_cast<byte>(kind) << qid << name;
+		encoder << std::to_underlying(kind) << qid << name;
 	};
 
 	if (_isEverything) {

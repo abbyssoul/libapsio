@@ -15,6 +15,7 @@
 */
 #include <apsio/simpleServer.hpp>
 
+#include "consoleLog.hpp"
 #include "regularFs.hpp"
 
 #include <kasofs/extras/ramfsDriver.hpp>
@@ -271,7 +272,8 @@ int main(int argc, char* const* argv) {
 		return logAndExit("Create VFS", maybeVfs);
 	}
 
-	auto mockServer = apsio::SimpleServer{iocontext, *maybeVfs};
+	auto log = ConsoleLog{};
+	auto mockServer = apsio::SimpleServer{iocontext, *maybeVfs, Solace::getSystemHeapMemoryManager(), {}, &log};
 	auto maybeConfig = configure(ramFsId, *maybeBind);
 	if (!maybeConfig) {
 		return logAndExit("Error configuring the server", maybeConfig);

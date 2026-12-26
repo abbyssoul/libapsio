@@ -17,6 +17,8 @@
  * Serve a directory over TLS, or files kept in memory, to users who have a certificate. See docs/tls.md for how to make
  * certificates.
  */
+#include "consoleLog.hpp"
+
 #include <apsio/simpleServer.hpp>
 #if defined(__linux__)
 #include <kasofs/extras/hostDriver.hpp>
@@ -110,12 +112,13 @@ serve(char const* address, std::string const& directory, char const* domain, cha
 	config.tls = Solace::mv(tls);
 	config.maxFids = 64 * 1024;  // A client that caches keeps one for each file that it has seen
 
+	auto log = ConsoleLog{};
 	auto memory = Solace::MemoryManager{MaxBufferMemory};
 	asio::io_context iocontext;
 	asio::thread_pool fileThreads{MaxWaitingForDisk};  // After what they work for, so that they end before it does
 	asio::thread_pool sendThreads{MaxSending};
 	auto server = apsio::SimpleServer{iocontext, vfs, memory,
-			apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}};
+			apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}, &log};
 	auto maybeListener = server.listen(*endpoint, Solace::mv(config));
 	if (!maybeListener)
 		return maybeListener.moveError();

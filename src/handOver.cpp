@@ -17,7 +17,7 @@
 
 #if defined(__linux__)
 
-#include "asyncServerSession.hpp"  // peerOf
+#include "socketPeer.hpp"  // peerOf
 
 #include <linux/tls.h>
 #include <netinet/in.h>
@@ -26,7 +26,6 @@
 
 #include <cerrno>
 #include <cstring>  // memcpy
-#include <iostream>
 
 #ifndef SOL_TLS
 #define SOL_TLS 282
@@ -103,11 +102,12 @@ impl::sendConnection(int socket, int connection) noexcept {
 }
 
 
-GatewaySocket::GatewaySocket(asio::local::stream_protocol::socket&& connection, uint32 gatewayUid)
+GatewaySocket::GatewaySocket(asio::local::stream_protocol::socket&& connection, uint32 gatewayUid, Log log)
 	: _connection{connection.get_executor()}
 	, _control{connection.get_executor()}
 	, _peer{peerOf(connection)}
 	, _isGateway{_peer.user && (*_peer.user).uid == gatewayUid}
+	, _log{log}
 {
 	_connection = mv(connection);
 }
@@ -160,7 +160,7 @@ GatewaySocket::takeConnection() {
 		return lastError();
 	}
 
-	std::clog << "The gateway has handed a connection over\n";
+	_log.info("The gateway has handed a connection over");
 	watchGateway();
 	return {};
 }

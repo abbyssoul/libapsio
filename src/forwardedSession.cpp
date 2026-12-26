@@ -20,14 +20,12 @@
 #include "pipes.hpp"  // NoSigPipe
 #include "socketPath.hpp"
 
-#include <solace/output_utils.hpp>
 
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
 #include <algorithm>
 #include <array>
-#include <iostream>
 
 #if defined(__linux__)
 #include <sys/socket.h>
@@ -136,7 +134,7 @@ ForwardedSession::connect() {
 	auto const& user = _client.user();
 	_backendPath = _directory + '/' + user;
 	if (!isSocketName(user) || _backendPath.size() > MaxSocketPathLength) {
-		std::clog << "Forwarding refused: a user can not have this name\n";
+		log().warning("Forwarding refused: a user can not have this name");
 		terminate();
 		return;
 	}
@@ -148,8 +146,7 @@ ForwardedSession::connect() {
 			return;
 		}
 		if (ec) {
-			std::clog << "Forwarding refused: user '" << _client.user() << "' has no server at '" << _backendPath << "': "
-					  << ec.message() << '\n';
+			log().warning("Forwarding refused: user '{}' has no server at '{}': {}", _client.user(), _backendPath, ec);
 			terminate();
 			return;
 		}
@@ -159,7 +156,7 @@ ForwardedSession::connect() {
 			return;
 		}
 
-		std::clog << "Forwarding user '" << _client.user() << "' to '" << _backendPath << "'\n";
+		log().info("Forwarding user '{}' to '{}'", _client.user(), _backendPath);
 		cancelDeadline();
 		copyRequests();
 		copyResponses();
@@ -192,7 +189,7 @@ ForwardedSession::handOver() {
 			return;
 		}
 
-		std::clog << "User '" << _client.user() << "' was handed over\n";
+		log().info("User '{}' was handed over", _client.user());
 		cancelDeadline();
 		_requests = {};
 		_responses = {};
@@ -310,8 +307,7 @@ ForwardedSession::cancelDeadline() {
 void
 ForwardedSession::recheckPeer(TlsContext const& credentials) {
 	if (!_isTerminated && !_client.isAcceptedBy(credentials)) {
-		std::clog << "Forwarding ended: the certificate of '" << _client.user() << "' is not accepted any more"
-				  << '\n';
+		log().warning("Forwarding ended: the certificate of '{}' is not accepted any more", _client.user());
 		terminate();
 	}
 }
@@ -320,7 +316,7 @@ ForwardedSession::recheckPeer(TlsContext const& credentials) {
 void
 ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
 	if (ec != asio::error::eof && ec != asio::error::operation_aborted && !TlsSocket::isEndOfStream(ec)) {
-		std::clog << "Forwarding ended: " << activity << ": " << ec.message() << '\n';
+		log().warning("Forwarding ended: {}: {}", activity, ec);
 	}
 	terminate();
 }
@@ -328,7 +324,7 @@ ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
 
 void
 ForwardedSession::endWithoutMemory() {
-	std::clog << "Forwarding ended: no memory\n";
+	log().error("Forwarding ended: no memory");
 	terminate();
 }
 

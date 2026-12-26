@@ -108,7 +108,20 @@ its threads. Without one, that is done on the server's thread.
 | `authTimeout` | 60 s | Time to attach, however busy the client is until then, and to complete an exchange |
 | `requestTimeout` | 30 s | Time to send each request until attached, to finish one it began, and to take a response |
 | `idleTimeout` | none | Time an attached session may go without a request |
-| `logsMessages` | off | Write the type, size and tag of each message to `std::clog`, for debugging |
+| `logsMessages` | off | Write the type, size and tag of each message to the [log](#log), as `LogLevel::Debug`, for debugging |
+
+## Log
+
+The library writes to no terminal or file. The application implements `apsio::LogSink` and gives it to the server, which
+passes on each line with its level. Without one, nothing is logged.
+
+- **A sink must not wait.** It is called by the thread that serves all clients, and they wait as long as it takes. With
+  `std::clog` as the sink and nobody to read it, a server stopped answering everybody. `ConsoleLog` in the examples does that, so it
+  is only good for examples. [apsiod](https://github.com/abbyssoul/apsiod) queues the lines for a thread of its own.
+- **Logging never fails.** A line is formatted into 1 KiB on the stack, and is cut if it is longer. If memory runs out,
+  which the text of some errors needs, the line has only its fixed part.
+- **Clients choose some of the text**, such as the name they attach with. Its length is limited, and control characters
+  are replaced, so that nobody can forge a line.
 
 ## Listening
 

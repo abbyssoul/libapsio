@@ -35,6 +35,8 @@ Apply them to library code, examples and tests. Keep changes local and require C
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
+- Log with `impl::Log`, see `src/log.hpp`, and never write to stderr or `std::clog`: when nobody read it, the server
+  stopped for all clients. Limit the length of what a client chose, such as `{:.100}` for its name.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after
   the writes before them. This is promised to clients in `docs/ordered-requests.md`. An unknown fid is an error reply, not ill-formed: a client that
   sends `walk` and what follows together can not know that the walk fails.

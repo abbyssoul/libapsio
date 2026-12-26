@@ -39,7 +39,8 @@ static_assert(std::is_move_assignable_v<Server::Config>);
 static_assert(std::is_move_constructible_v<Server::Config>);
 
 
-Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers)
+Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers,
+			   LogSink* log)
 	: _iocontext{iocontext}
 	, _memManager{memManager}
 	, _vfs{vfs}
@@ -50,6 +51,7 @@ Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& mem
 	, _sendGate{std::make_shared<impl::SendGate>(iocontext)}
 	, _ownerNames{std::make_shared<impl::OwnerNames>()}
 	, _workers{mv(workers)}
+	, _log{log}
 {}
 
 

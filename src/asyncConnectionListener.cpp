@@ -27,7 +27,6 @@
 #include <asio/local/stream_protocol.hpp>
 
 #include <charconv>
-#include <iostream>
 #include <string>
 
 #ifdef _WIN32
@@ -147,7 +146,7 @@ apsio::impl::SocketFile::remove() noexcept {
 	}
 
 	auto const maybeId = identify(_path);
-	if (maybeId && (*maybeId).device == _id.device && (*maybeId).inode == _id.inode) {
+	if (maybeId && *maybeId == _id) {
 		removeFile(_path);
 	}
 	_path.clear();
@@ -355,8 +354,8 @@ apsio::impl::prepareConnection(asio::ip::tcp::socket& connection) noexcept {
 namespace apsio::impl {
 
 void
-logConnection(GatewaySocket const& channel) {
-	std::clog << "Local connection from " << (channel.isGateway() ? "the gateway" : "a user") << '\n';
+logConnection(Log log, GatewaySocket const& channel) {
+	log.info("Local connection from {}", channel.isGateway() ? "the gateway" : "a user");
 }
 
 Auth::Peer
@@ -374,8 +373,8 @@ struct Transport<GatewayProtocol> {
 	apsio::Result<std::shared_ptr<SessionType>>
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid}, server, mv(authPolicy),
-											 observer, config, mv(connectionToken));
+		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid, Log{server.log()}},
+											 server, mv(authPolicy), observer, config, mv(connectionToken));
 	}
 
 	template <typename Sessions>
@@ -390,8 +389,8 @@ struct Transport<GatewayProtocol> {
 namespace apsio::impl {
 
 void
-logConnection(TlsSocket const& channel) {
-	apsio::logConnection(channel.next_layer());
+logConnection(Log log, TlsSocket const& channel) {
+	apsio::logConnection(log, channel.next_layer());
 }
 
 Auth::Peer
@@ -418,7 +417,7 @@ struct Transport<TlsProtocol> {
 	template <typename Sessions>
 	apsio::Result<void>
 	reload(Sessions const& sessions) {
-		auto maybeContext = TlsContext::make(tls);
+		auto maybeContext = TlsContext::make(tls, log);
 		if (!maybeContext) {
 			return maybeContext.moveError();
 		}
@@ -433,6 +432,7 @@ struct Transport<TlsProtocol> {
 
 	TlsConfig						tls{};
 	std::shared_ptr<TlsContext>		context{};
+	Log								log{};
 };
 
 
@@ -454,7 +454,7 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	apsio::Result<std::shared_ptr<SessionType>>
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		apsio::logConnection(connection);
+		apsio::logConnection(Log{server.log()}, connection);
 		return ForwardedSession::make(TlsSocket{mv(connection), context}, directory, server, mv(authPolicy), observer,
 									  config, mv(connectionToken));
 	}
@@ -478,14 +478,15 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 		return makeError(GenericError::INVAL, "listen: tls is not configured");
 	}
 
+	auto const log = apsio::impl::Log{server.log()};
 	auto tlsConfig = config.tls.move();
-	auto maybeContext = apsio::impl::TlsContext::make(tlsConfig);
+	auto maybeContext = apsio::impl::TlsContext::make(tlsConfig, log);
 	if (!maybeContext) {
 		return maybeContext.moveError();
 	}
 
 	auto policy = std::make_shared<apsio::Auth::Policy>(mv(config.authPolicy));
-	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult()};
+	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log};
 	if (!config.forwardTo.empty()) {
 		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
 		return apsio::makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,

@@ -23,14 +23,16 @@
 
 #include "apsio/server.hpp"
 #include "handlerStorage.hpp"
+#include "waitQueue.hpp"
 
 #include <solace/memoryManager.hpp>
 #include <solace/memoryResource.hpp>
 
 #include <asio/io_context.hpp>
 
+#include <array>
+#include <bit>
 #include <memory>
-#include <vector>
 
 
 namespace apsio {
@@ -105,6 +107,7 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 
 	private:
 		friend struct BufferPool;
+		friend struct WaitQueue<Receiver>;
 
 		std::shared_ptr<Receiver>	_nextWaiting{};
 		size_type					_sizeWanted{0};
@@ -117,8 +120,12 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	/// Sizes are multiples of this, so that a buffer fits more than one message.
 	static constexpr size_type SizeStep = 64 * 1024;
 
+	/// Maximum number of idle buffers that can ever fit in MaxIdleSize.
+	static constexpr size_t MaxIdleBuffers = MaxIdleSize / SizeStep;
+	static_assert(std::has_single_bit(MaxIdleBuffers), "MaxIdleBuffers must be a power of two");
+
 	BufferPool(asio::io_context& iocontext, Solace::MemoryManager& memoryManager);
-	~BufferPool();
+	~BufferPool() = default;
 
 	BufferPool(BufferPool const&) = delete;
 	BufferPool& operator= (BufferPool const&) = delete;
@@ -174,20 +181,19 @@ private:
 	/// Give the first of those who wait a buffer, if there is one now.
 	void deliver();
 
-	std::shared_ptr<Receiver>
-	removeFirst() noexcept;
-
-	asio::io_context&						_iocontext;
-	Solace::MemoryManager&					_memoryManager;
-	std::vector<Solace::MemoryResource>		_idle;  //!< The last one was used last: the processor may still have it cached
-	size_type								_idleSize{0};
-	size_type								_lentSize{0};
-	size_type								_reservedSize{0};
-	size_t									_lentCount{0};
-	std::shared_ptr<Receiver>				_firstWaiting{};  //!< Each keeps the next one alive
-	Receiver*								_lastWaiting{nullptr};
-	std::shared_ptr<HandlerStorage>			_deliveryStorage;  //!< The handler can outlive the pool
-	bool									_isDeliveryPosted{false};
+	asio::io_context&										_iocontext;
+	Solace::MemoryManager&									_memoryManager;
+	/// Circular buffer of idle resources, oldest at _idleHead and newest at (_idleHead + _idleCount - 1).
+	std::array<Solace::MemoryResource, MaxIdleBuffers>		_idle{};
+	size_t													_idleHead{0};
+	size_t													_idleCount{0};
+	size_type												_idleSize{0};
+	size_type												_lentSize{0};
+	size_type												_reservedSize{0};
+	size_t													_lentCount{0};
+	WaitQueue<Receiver>										_waiting{};
+	std::shared_ptr<HandlerStorage>							_deliveryStorage;  //!< The handler can outlive the pool
+	bool													_isDeliveryPosted{false};
 };
 
 }  // namespace impl

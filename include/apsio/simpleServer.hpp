@@ -37,8 +37,9 @@ struct SimpleServer final :
 	SimpleServer(asio::io_context& iocontext,
 				 kasofs::Vfs& vfs,
 				 Solace::MemoryManager& memManager = Solace::getSystemHeapMemoryManager(),
-				 Workers workers = {})
-		: Server{iocontext, vfs, memManager, Solace::mv(workers)}
+				 Workers workers = {},
+				 LogSink* log = nullptr)
+		: Server{iocontext, vfs, memManager, Solace::mv(workers), log}
 	{}
 
 	/// Terminates the server, @see terminate

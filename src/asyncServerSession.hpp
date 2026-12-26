@@ -27,7 +27,9 @@
 #include "hostAccounts.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
+#include "protocolConvert.hpp"
 #include "sendGate.hpp"
+#include "socketPeer.hpp"
 
 #include <styxe/styxe.hpp>
 #include <kasofs/kasofs.hpp>
@@ -64,23 +66,7 @@
 
 namespace apsio {
 
-void logConnection(asio::local::stream_protocol::socket const& channel);
-void logConnection(asio::ip::tcp::socket const& channel);
-
-/// What is known about the other end of a connection.
-Auth::Peer peerOf(asio::local::stream_protocol::socket& channel) noexcept;
-Auth::Peer peerOf(asio::ip::tcp::socket& channel) noexcept;
-
-
 namespace impl {
-
-/// 9P dialect negotiated for a session: the base protocol or one of its extensions.
-enum class Dialect : Solace::byte {
-	Base,  //!< 9P2000
-	Unix,  //!< 9P2000.u: Unix users, extended stat and errno codes
-	Erlang,  //!< 9P2000.e: session resumption, short reads and writes
-	Linux,  //!< 9P2000.L: Linux file operations and errno codes
-};
 
 
 /**
@@ -505,6 +491,9 @@ struct AsyncSessionBase
 	/// End the session, as there was no memory to go on. @see guarded
 	void endWithoutMemory();
 
+	/// The log of the application.
+	Log log() const noexcept { return Log{_server.log()}; }
+
 	void logError(asio::error_code const& ec) const;
 	void logError(Error const& ec) const;
 
@@ -560,9 +549,6 @@ protected:
 	/// Whether data can go from a pipe to the connection.
 	virtual bool
 	canSendPipes() const noexcept = 0;
-
-	Result<styxe::MessageHeader>
-	parseMessageHeader(Solace::ByteReader& reader) const;
 
 	/**
 	 * Handle a request that was received, except for work on the content of a file.
@@ -658,27 +644,8 @@ protected:
 
 
 /// Whether a connection has to be set up by asyncAccept before it can be used.
-template <typename Socket, typename = void>
-struct HasHandshake : std::false_type {};
-
 template <typename Socket>
-struct HasHandshake<Socket, std::void_t<decltype(&Socket::identifyPeer)>> : std::true_type {};
-
-
-/// Bytes that were written to a socket and that its peer has not acknowledged, or 0 if the system does not tell.
-int unacknowledgedSize(asio::detail::socket_type socket) noexcept;
-
-#if defined(__linux__)
-/// Longest delay of an acknowledgement in microseconds, TCP_DELACK_MAX_US. Few C libraries have it yet.
-inline constexpr int AckDelayOption = 46;
-#endif
-
-/**
- * Acknowledge what arrives next without delay, on systems where prepareConnection can not limit the delay. The kernel
- * forgets this when data flows the other way, so it has to be asked for after each response. It helps less than a limit:
- * the kernel only does it for a few packets after a pause.
- */
-void acknowledgeAtOnce(asio::detail::socket_type socket) noexcept;
+concept HasHandshake = requires(Socket& socket) { socket.identifyPeer(); };  // NOLINT(readability/braces)
 
 
 template<typename ProtocolType>
@@ -757,7 +724,7 @@ public:
 			return;
 		}
 
-		if constexpr (HasHandshake<Socket>::value) {
+		if constexpr (HasHandshake<Socket>) {
 			doHandshake();
 		} else {
 			doRead();
@@ -785,7 +752,7 @@ protected:
 	/// The TCP or Unix socket of the connection.
 	static auto&
 	socketOf(Socket& channel) noexcept {
-		if constexpr (HasHandshake<Socket>::value) {
+		if constexpr (HasHandshake<Socket>) {
 			return channel.next_layer();
 		} else {
 			return channel;
@@ -793,7 +760,7 @@ protected:
 	}
 
 	bool canSendPipes() const noexcept override {
-		if constexpr (HasHandshake<Socket>::value) {
+		if constexpr (HasHandshake<Socket>) {
 			return _channel.sendsInKernel();  // Otherwise what goes past TLS would not be encrypted
 		} else {
 			return true;  // If there are pipes at all
@@ -878,7 +845,7 @@ protected:
 
 	static bool
 	isUsualEnd(asio::error_code const& ec) noexcept {
-		if constexpr (HasHandshake<Socket>::value) {
+		if constexpr (HasHandshake<Socket>) {
 			if (Socket::isEndOfStream(ec)) {
 				return true;
 			}
@@ -1005,7 +972,7 @@ protected:
 
 					_isAwaitingRequest = false;
 					auto reader = Solace::ByteReader{Solace::wrapMemory(_headerStorage)};
-					auto maybeHeader = parseMessageHeader(reader);
+					auto maybeHeader = styxe::parseMessageHeader(reader);
 					if (!maybeHeader) {
 						terminate(maybeHeader.getError());
 						return;
@@ -1399,7 +1366,7 @@ protected:
 		if (!server().workers().sends) {
 			return false;
 		}
-		if constexpr (HasHandshake<Socket>::value) {
+		if constexpr (HasHandshake<Socket>) {
 			return _channel.canSendFromThread();
 		} else {
 			return true;
@@ -1433,7 +1400,7 @@ protected:
 		auto job = [self = shared_from_this(), this, socket = socketOf(_channel).native_handle(),
 					guard = asio::make_work_guard(server().iocontext())]() mutable {
 			auto ec = asio::error_code{};
-			if constexpr (HasHandshake<Socket>::value) {
+			if constexpr (HasHandshake<Socket>) {
 				ec = _channel.sendFromThread(_largeResponse, socket);
 			} else {
 				ec = _largeResponse.sendTo(socket);
@@ -1562,7 +1529,7 @@ spawnSession(typename Protocol::socket&& channel,
 			 Server::BaseConfig config,
 			 std::shared_ptr<void> connectionToken)
 {
-	logConnection(channel);
+	logConnection(impl::Log{server.log()}, channel);
 
 	auto& buffers = server.buffers();
 	// TODO(abbyssoul): Review memory allocation strategy used
@@ -1577,7 +1544,7 @@ spawnSession(typename Protocol::socket&& channel,
 
 	using SessionType = impl::AsyncSession<Protocol>;
 	constexpr auto OwnMemory = []() -> size_t {
-		if constexpr (impl::HasHandshake<typename Protocol::socket>::value) {
+		if constexpr (impl::HasHandshake<typename Protocol::socket>) {
 			return Protocol::socket::OwnMemory;
 		} else {
 			return 0;

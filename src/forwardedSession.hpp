@@ -115,6 +115,8 @@ private:
 
 	void terminate(char const* activity, asio::error_code const& ec);
 
+	Log log() const noexcept { return Log{_server.log()}; }
+
 	TlsSocket								_client;
 	asio::local::stream_protocol::socket	_backend;
 	asio::steady_timer						_deadline;

@@ -19,9 +19,7 @@
 #include <solace/error.hpp>
 #include <solace/utils.hpp>
 
-#include <algorithm>
 #include <cstddef>
-#include <exception>
 #include <utility>  // std::exchange
 
 
@@ -89,7 +87,7 @@ ReservedMemory::~ReservedMemory() {
 	}
 
 	pool->_reservedSize -= _size;
-	if (pool->_firstWaiting) {
+	if (!pool->_waiting.empty()) {
 		pool->postDelivery();
 	}
 }
@@ -101,18 +99,11 @@ BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager
 	, _deliveryStorage{std::make_shared<HandlerStorage>()} {}
 
 
-BufferPool::~BufferPool() {
-	while (_firstWaiting) {  // One by one: if each destroyed the next, a long queue would exhaust the stack
-		removeFirst();
-	}
-}
-
-
 void
 BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
 	assertTrue(!receiver->_isWaiting, "BufferPool::take(): already waiting");
 
-	if (!_firstWaiting) {
+	if (_waiting.empty()) {
 		auto maybeBuffer = tryTake(size);
 		if (maybeBuffer || _lentCount == 0) {
 			receiver->onBuffer(mv(maybeBuffer));
@@ -121,23 +112,7 @@ BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
 	}
 
 	receiver->_sizeWanted = size;
-	receiver->_isWaiting  = true;
-	auto* const last	  = receiver.get();
-	(_lastWaiting ? _lastWaiting->_nextWaiting : _firstWaiting) = mv(receiver);
-	_lastWaiting												= last;
-}
-
-
-std::shared_ptr<BufferPool::Receiver>
-BufferPool::removeFirst() noexcept {
-	auto first	  = mv(_firstWaiting);
-	_firstWaiting = mv(first->_nextWaiting);
-	if (!_firstWaiting) {
-		_lastWaiting = nullptr;
-	}
-	first->_isWaiting = false;
-
-	return first;
+	_waiting.push(mv(receiver));
 }
 
 
@@ -147,9 +122,11 @@ BufferPool::makeRoom(size_type size) noexcept {
 		auto const limit = _memoryManager.limit();
 		return limit >= _reservedSize && limit - _reservedSize >= size;
 	};
-	while (!hasRoom() && !_idle.empty()) {
-		_idleSize -= _idle.front().size();
-		_idle.erase(_idle.begin());
+	while (!hasRoom() && _idleCount > 0) {
+		_idleSize -= _idle[_idleHead].size();
+		_idle[_idleHead] = {};
+		_idleHead = (_idleHead + 1) & (MaxIdleBuffers - 1);
+		_idleCount -= 1;
 	}
 
 	return hasRoom();
@@ -182,17 +159,27 @@ BufferPool::reserve(size_type size) noexcept {
 apsio::Result<LentBuffer>
 BufferPool::tryTake(size_type size) {
 	auto const rounded = (size + SizeStep - 1) / SizeStep * SizeStep;
-	// A larger one would do, but then a small message could take the memory of many
-	auto const found = std::find_if(_idle.rbegin(), _idle.rend(), [&](MemoryResource const& memory) {
-		return memory.size() >= size && memory.size() <= 2 * rounded;
-	});
+	// A larger one would do, but then a small message could take the memory of many.
+	// Search newest-to-oldest so the processor is more likely to still have the buffer cached.
+	auto const slotAt = [this](size_t offset) noexcept -> MemoryResource& {
+		return _idle[(_idleHead + offset) & (MaxIdleBuffers - 1)];
+	};
 
 	auto memory = MemoryResource{};
-	if (found != _idle.rend()) {
-		memory = mv(*found);
-		_idle.erase(std::next(found).base());
-		_idleSize -= memory.size();
-	} else {
+	for (size_t offset = _idleCount; offset > 0; --offset) {
+		auto& candidate = slotAt(offset - 1);
+		if (candidate.size() >= size && candidate.size() <= 2 * rounded) {
+			memory = mv(candidate);
+			for (size_t i = offset; i < _idleCount; ++i) {
+				slotAt(i - 1) = mv(slotAt(i));
+			}
+			_idleCount -= 1;
+			_idleSize -= memory.size();
+			break;
+		}
+	}
+
+	if (memory.empty()) {
 		// Leave some for new sessions, which do not wait
 		auto const most = _memoryManager.capacity() - _memoryManager.capacity() / ShareOfOthers;
 		auto const taken = _lentSize + _reservedSize;
@@ -219,19 +206,15 @@ BufferPool::giveBack(MemoryResource&& memory) noexcept {
 	_lentCount -= 1;
 	_lentSize -= size;
 
-	try {
-		if (_idleSize + size <= MaxIdleSize) {
-			_idle.push_back(mv(memory));
-			_idleSize += size;
-		} else {
-			auto const freed = MemoryResource{mv(memory)};
-		}
-	} catch (std::exception const&) {
-		// No memory to keep a list: free the buffer. Whoever waits can get that memory
+	if (_idleSize + size <= MaxIdleSize && _idleCount < MaxIdleBuffers) {
+		_idle[(_idleHead + _idleCount) & (MaxIdleBuffers - 1)] = mv(memory);
+		_idleCount += 1;
+		_idleSize += size;
+	} else {
 		auto const freed = MemoryResource{mv(memory)};
 	}
 
-	if (_firstWaiting) {
+	if (!_waiting.empty()) {
 		postDelivery();
 	}
 }
@@ -255,17 +238,17 @@ BufferPool::postDelivery() noexcept {
 
 void
 BufferPool::deliver() {
-	if (!_firstWaiting) {
+	if (_waiting.empty()) {
 		return;
 	}
 
-	auto maybeBuffer = tryTake(_firstWaiting->_sizeWanted);
+	auto maybeBuffer = tryTake(_waiting.front()->_sizeWanted);
 	if (!maybeBuffer && _lentCount > 0) {  // The next one that is given back leads here again
 		return;
 	}
 
-	auto const receiver = removeFirst();
-	if (_firstWaiting) {  // There can be enough for more of them
+	auto const receiver = _waiting.pop();
+	if (!_waiting.empty()) {  // There can be enough for more of them
 		postDelivery();
 	}
 	receiver->onBuffer(mv(maybeBuffer));

@@ -15,9 +15,7 @@
 */
 #include "apsio/simpleServer.hpp"
 
-// Output formatting
-#include <solace/output_utils.hpp>
-#include <iostream>
+#include "log.hpp"
 
 using namespace Solace;
 using namespace apsio;
@@ -59,21 +57,19 @@ SimpleServer::listen(DialString endpoint, Config&& config) {
 
 void
 SimpleServer::onError(DialString endpoint, Error error) {
-	std::cerr << "Error Server::listen('" << endpoint << "'): " << error << '\n';
+	impl::Log{log()}.error("Can not accept connections on '{}': {}", as_string(endpoint.address), error);
 }
 
 
 void
 SimpleServer::onSessionAccepted(DialString endpoint, std::shared_ptr<Session> session) {
-	std::cerr << "New session on ('" << endpoint << "'): \n";
+	impl::Log{log()}.info("New session on '{}'", as_string(endpoint.address));
 	_sessions.insert(mv(session));
 }
 
 
 void
 SimpleServer::onSessionTerminated(std::shared_ptr<Session> session) {
-	auto const sessionCount = _sessions.size();
-	std::clog << ">>> Server session closed [" << sessionCount;
 	_sessions.erase(session);
-	std::clog << " -> " << _sessions.size() << "]\n";
+	impl::Log{log()}.info("Session closed. Sessions now: {}", _sessions.size());
 }

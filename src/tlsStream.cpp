@@ -25,7 +25,6 @@
 #include <sys/socket.h>
 #include <sys/utsname.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <cstdio>  // std::sscanf
 #include <new>  // std::bad_alloc

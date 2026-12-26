@@ -22,6 +22,7 @@
 #define APSIO_SRC_SENDGATE_HPP
 
 #include "handlerStorage.hpp"
+#include "waitQueue.hpp"
 
 #include <solace/types.hpp>
 
@@ -63,6 +64,7 @@ struct SendGate : public std::enable_shared_from_this<SendGate> {
 
 	private:
 		friend struct SendGate;
+		friend struct WaitQueue<Sender>;
 
 		static constexpr int NoTurn = -1;
 
@@ -81,7 +83,7 @@ struct SendGate : public std::enable_shared_from_this<SendGate> {
 	static constexpr std::chrono::microseconds PollInterval{1000};
 
 	explicit SendGate(asio::io_context& iocontext);
-	~SendGate();
+	~SendGate() = default;
 
 	SendGate(SendGate const&) = delete;
 	SendGate& operator= (SendGate const&) = delete;
@@ -123,9 +125,6 @@ private:
 	/// Deliver after a while.
 	void deliverLater() noexcept;
 
-	std::shared_ptr<Sender>
-	removeFirst() noexcept;
-
 	/// Memory for handlers, which can outlive this object.
 	struct Storage {
 		HandlerStorage		delivery;
@@ -137,8 +136,7 @@ private:
 	std::array<Turn, MaxTurns>	_turns{};
 	Solace::uint64				_free{~Solace::uint64{0}};  //!< A bit for each turn
 	Clock::time_point			_checkedAt{};
-	std::shared_ptr<Sender>		_firstWaiting{};  //!< Each keeps the next one alive
-	Sender*						_lastWaiting{nullptr};
+	WaitQueue<Sender>			_waiting{};
 	std::shared_ptr<Storage>	_storage;
 	bool						_isDeliveryPosted{false};
 	bool						_isTimerSet{false};

@@ -26,6 +26,7 @@
 #include "handOver.hpp"
 #include "pipes.hpp"
 #include "hostUser.hpp"
+#include "recordedLog.hpp"
 #include "sendGate.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
@@ -331,7 +332,8 @@ struct TestTls : public ::testing::Test {
 	explicit TestTls(bool sendsOnThreads = false)
 		: _apsio{_iocontext, _vfs, getSystemHeapMemoryManager(),
 				 Workers{_threads.get_executor(),
-						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}}}
+						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}},
+				 &_log}
 	{}
 
 	void SetUp() override {
@@ -422,6 +424,7 @@ struct TestTls : public ::testing::Test {
 	pki::Identity		_serverAuthority{makeAuthority("servers")};
 	pki::Identity		_server{makeServer(_serverAuthority)};
 
+	RecordedLog			_log;
 	asio::io_context	_iocontext;
 	kasofs::Vfs			_vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0777}};
 	asio::thread_pool	_threads{4};
@@ -452,6 +455,19 @@ TEST_F(TestTls, certificateIsForItsUserOnly) {
 	// A certificate for someone without an account
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), "nosuchuser"));
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), _me));
+}
+
+TEST_F(TestTls, logTellsWhyClientsAreRefused) {
+	listen();
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+	EXPECT_TRUE(_log.has(LogLevel::Info, "TLS: connection of '" + std::string{_me} + "': the "));
+	EXPECT_TRUE(_log.has(LogLevel::Info, "certificate of '" + std::string{_me} + "'"));
+
+	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), _me));
+	EXPECT_TRUE(_log.has(LogLevel::Warning, "Attach denied: user '" + std::string{_me} + "' resource '"));
+
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));
+	EXPECT_TRUE(_log.has(LogLevel::Warning, "TLS: certificate refused: "));
 }
 
 TEST_F(TestTls, rootNeedsPermission) {

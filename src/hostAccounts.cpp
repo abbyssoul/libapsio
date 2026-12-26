@@ -18,7 +18,7 @@
 #include <solace/posixErrorDomain.hpp>
 
 #include <cerrno>
-#include <cstdio>  // snprintf
+#include <charconv>  // std::to_chars
 #include <cstring>  // memchr, memcpy
 
 #ifndef _WIN32
@@ -36,9 +36,9 @@ namespace /*anonymous*/ {
 /// Write a numeric id as decimal into the buffer: the name of an id that has no account.
 StringView
 idAsName(uint32 id, AccountRecord& buffer) noexcept {
-	auto const length = snprintf(buffer, sizeof(buffer), "%u", id);
+	auto const [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), id);
 
-	return StringView{buffer, static_cast<StringView::size_type>(length > 0 ? length : 0)};
+	return StringView{buffer, static_cast<StringView::size_type>(ec == std::errc{} ? end - buffer : 0)};
 }
 
 }  // anonymous namespace

@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_TLS_HPP
 #define APSIO_SRC_TLS_HPP
 
+#include "log.hpp"
 #include "pipes.hpp"  // NoSigPipe
 #include "tlsStream.hpp"
 
@@ -48,12 +49,14 @@ struct TlsContext {
 	 * @return An error if any of them can not be used, or if there is no way to verify clients. The log has the details.
 	 */
 	static Result<std::shared_ptr<TlsContext>>
-	make(TlsConfig const& config);
+	make(TlsConfig const& config, Log log);
 
 	TlsContext(TlsContext const&) = delete;
 	TlsContext& operator= (TlsContext const&) = delete;
 
 	asio::ssl::context& sslContext() noexcept { return _context; }
+
+	Log log() const noexcept { return _log; }
 
 	/**
 	 * Name of the account that a client's certificate was issued to.
@@ -66,7 +69,7 @@ struct TlsContext {
 	userOf(X509* certificate, STACK_OF(X509)* chain) const;
 
 private:
-	explicit TlsContext(std::string domain);
+	TlsContext(std::string domain, Log log);
 
 	/// Called by OpenSSL during a handshake, instead of its own verification.
 	static int verifyPeer(X509_STORE_CTX* verification, void* self);
@@ -79,6 +82,7 @@ private:
 	std::string							_domain;  //!< Of the email addresses of users
 	std::map<std::string, std::string>	_pinnedKeys;  //!< SHA-256 of a public key -> user
 	bool								_hasAuthorities{false};
+	Log									_log;
 };
 
 

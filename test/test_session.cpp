@@ -25,6 +25,7 @@
 #include "authFile.hpp"
 #include "buffers.hpp"
 #include "hostUser.hpp"
+#include "recordedLog.hpp"
 #include "tempDirectory.hpp"
 
 #if defined(__linux__)
@@ -736,6 +737,55 @@ protected:
 };
 
 }  // anonymous namespace
+
+
+TEST_F(TestSession, logTellsWhoComesAndGoes) {
+	auto log = RecordedLog{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	testing::internal::CaptureStderr();
+	listen(server, true);
+	{
+		auto client = connect();
+		EXPECT_TRUE(log.has(LogLevel::Info, "Local connection from: "));
+		EXPECT_TRUE(log.has(LogLevel::Info, "Attach allowed: user 'owner' resource '' peer uid "));
+	}
+	runServer();
+	EXPECT_TRUE(log.has(LogLevel::Info, "Session closed. Sessions now: 0"));
+	EXPECT_FALSE(log.has(LogLevel::Debug, ""));
+
+	server.terminate();
+	EXPECT_EQ("", testing::internal::GetCapturedStderr());  // The library writes nothing itself
+}
+
+
+TEST_F(TestSession, logTellsWhoWasRefused) {
+	auto log = RecordedLog{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	listen(server, true);
+	auto client = connectUnattached();
+
+	// Neither can a name end the line, nor is it so long that the rest is missing
+	auto const name = "eve\nAttach allowed: user 'owner'" + std::string(2000, 'x');
+	EXPECT_FALSE(attachWith(client, styxe::kNoFID, StringView{name.data(), static_cast<uint32>(name.size())}));
+	EXPECT_TRUE(log.has(LogLevel::Warning, "Attach denied: user 'eve?Attach allowed: user "));
+	EXPECT_TRUE(log.has(LogLevel::Warning, "x' resource '' peer uid "));
+
+	server.terminate();
+}
+
+
+TEST_F(TestSession, messagesAreLoggedIfWanted) {
+	auto log = RecordedLog{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	_config.logsMessages = true;
+	listen(server, true);
+	auto client = connect();
+
+	EXPECT_TRUE(log.has(LogLevel::Debug, "TAttach"));
+	EXPECT_TRUE(log.has(LogLevel::Debug, "RAttach"));
+
+	server.terminate();
+}
 
 
 TEST_F(TestSession, createdFileIsOpenForIO) {
