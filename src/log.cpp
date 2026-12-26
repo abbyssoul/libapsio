@@ -22,6 +22,19 @@ using namespace apsio;
 LogSink::~LogSink() = default;
 
 
+char*
+apsio::impl::Log::beginLine(char* line) const noexcept {
+	if (_client.empty()) {
+		return line;
+	}
+
+	auto* end = std::copy_n(_client.data(), std::min(_client.size(), MaxLineSize / 2), line);
+	*end++	  = ':';
+	*end++	  = ' ';
+	return end;
+}
+
+
 void
 apsio::impl::Log::finish(LogLevel level, char* line, size_t size) const noexcept {
 	std::replace_if(line, line + size, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }, '?');

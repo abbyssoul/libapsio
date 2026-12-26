@@ -47,8 +47,8 @@ inline constexpr size_t ClientEventCount = 8;
 
 
 /**
- * A request that was answered. All times but memoryWait are parts of the total. What is left of that is the work of the
- * server's thread, and the time that the request waited for this thread or for earlier requests.
+ * A request that was answered. All times but receiving and memoryWait are parts of the total. What is left of that is
+ * the work of the server's thread, and the time that the request waited for this thread or for earlier requests.
  */
 struct RequestReport {
 	using Duration = std::chrono::nanoseconds;
@@ -58,6 +58,10 @@ struct RequestReport {
 	bool		   usedThread{false};  //!< It was done by one of Workers::files
 	Solace::uint64 bytesRead{0};	   //!< Content that the client got
 	Solace::uint64 bytesWritten{0};	   //!< Content that the client changed
+
+	/// From when the beginning of the request had arrived, and there was memory for the rest, until the rest was there.
+	/// Zero if it was already, as with small requests. The client or the network is slow if this is long.
+	Duration receiving{};
 
 	/// From when the request had arrived whole, or would have if there had been memory for it, until the system took
 	/// the last byte of the answer. A client that receives slowly makes this longer.

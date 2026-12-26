@@ -272,11 +272,22 @@ struct Server {
 		std::chrono::milliseconds	authTimeout{60000};
 
 		/**
-		 * Time a peer has to send each request until it is attached, to send the rest of a request it has begun, and
-		 * to receive a response.
+		 * Time a peer has to send each request until it is attached, and to receive a response.
 		 * The connection is closed when it is exceeded. Zero means no limit.
 		 */
 		std::chrono::milliseconds	requestTimeout{30000};
+
+		/// Bytes in a second that a request has to arrive with, on average. @see stallTimeout
+		static constexpr Solace::uint32 MinRequestRate = 1024;
+
+		/**
+		 * Longest pause while a request of an attached session arrives. On a full network, packets of a client can be
+		 * lost again and again. TCP then waits for twice as long each time, so nothing arrives for 102 s after 9 losses
+		 * in a row, although nobody has failed. For a client not to keep memory for ever, a request that takes longer
+		 * than this in total has to arrive with MinRequestRate at least.
+		 * The connection is closed when it is exceeded. Zero means no limit.
+		 */
+		std::chrono::milliseconds	stallTimeout{120000};
 
 		/// Time an attached session may go without a request before its connection is closed. Zero means no limit.
 		std::chrono::milliseconds	idleTimeout{0};

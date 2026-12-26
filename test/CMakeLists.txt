@@ -11,6 +11,7 @@ set(TEST_SOURCE_FILES
         test_sendGate.cpp
         test_server.cpp
         test_session.cpp
+        test_socketPeer.cpp
     )
 
 if (APSIO_WITH_TLS)

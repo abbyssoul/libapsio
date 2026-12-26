@@ -26,7 +26,7 @@ using namespace apsio::impl;
 
 
 AuthFile::AuthFile(String user, Optional<uint32> uid, String resource, std::unique_ptr<Auth::Exchange> exchange,
-				   Limits limits, Log log) noexcept
+				   Limits limits, Log const& log) noexcept
 	: _uname{mv(user)}
 	, _resource{mv(resource)}
 	, _uid{mv(uid)}

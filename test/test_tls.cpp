@@ -470,6 +470,17 @@ TEST_F(TestTls, logTellsWhyClientsAreRefused) {
 
 	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));
 	EXPECT_TRUE(_log.has(LogLevel::Warning, "TLS: certificate refused: "));
+
+	// Lines are found by the address of the client, whatever they are about
+	for (auto const* const about : {"TLS: connection of", "Attach allowed", "Attach denied", "Session error"}) {
+		auto const line = std::ranges::find_if(_log.lines,
+											   [&](auto const& each) { return each.second.contains(about); });
+		ASSERT_NE(_log.lines.end(), line) << about;
+		EXPECT_TRUE(line->second.starts_with("127.0.0.1:")) << line->second;
+	}
+#if defined(__linux__)  // Elsewhere OpenSSL does not know the socket
+	EXPECT_FALSE(std::ranges::any_of(_log.lines, [](auto const& line) { return line.second.starts_with("TLS: "); }));
+#endif
 }
 
 TEST_F(TestTls, handshakesAreReported) {
@@ -1202,6 +1213,10 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor(_me), "root"));  // By the server of the user
 	EXPECT_EQ(2U, _metrics.handshakes.size());
 	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
+	// The server of the user only knows where a client is if it has the connection itself
+	EXPECT_EQ(_log.has(LogLevel::Info, "was handed over"), std::ranges::any_of(_log.lines, [](auto const& line) {
+		return line.second.starts_with("127.0.0.1:") && line.second.contains(": Attach allowed: ");
+	}));
 
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("other"), _me));
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("../sockets/" + _me), _me));

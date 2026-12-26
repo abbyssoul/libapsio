@@ -489,10 +489,13 @@ protected:
 				: AuthFile::Clock::now() + config.authTimeout;
 		_unauthenticatedHandler.beginAuth(afid, AuthFile{maybeName.moveResult(), uid, maybeResource.moveResult(),
 														 maybeExchange.moveResult(),
-														 {config.maxExchangeSize, expiresAt}, Log{_server.log()}});
+														 {config.maxExchangeSize, expiresAt}, log()});
 		reply() << styxe::Response::Auth{authQid()};
 		return responseOk();
 	}
+
+	/// The log for lines about this client.
+	Log log() const noexcept { return Log{_server.log()}.of(_client.name.view()); }
 
 	bool
 	hasFailedTooOften() const noexcept {
@@ -568,7 +571,7 @@ protected:
 			return responseNAK(user.getError());
 		}
 
-		logAuthDecision(Log{_server.log()}, claim, user.isOk());
+		logAuthDecision(log(), claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
 			if (auto* const metrics = _server.metrics()) {
 				metrics->onClient(ClientEvent::LoginDenied);
@@ -2623,6 +2626,7 @@ AsyncSessionBase::reportRequest(RequestSlot const& slot) const noexcept {
 	auto	   report = RequestReport{
 		.type		= timing.type,
 		.usedThread = timing.usedThread,
+		.receiving	= timing.receiving,
 		.total		= now - timing.arrived,
 		.sending	= now - timing.ready,
 		.memoryWait = timing.memoryWait,

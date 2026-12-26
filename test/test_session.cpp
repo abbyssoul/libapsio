@@ -217,6 +217,31 @@ struct Client {
 		return tag;
 	}
 
+	/// Send a request in pieces, with pauses in between in which the server works.
+	/// @return False if the server closes the connection meanwhile.
+	template <typename Request>
+	bool postSlowly(Request const& request, size_t pieceSize, std::chrono::milliseconds pause) {
+		auto buffer = std::vector<byte>(_messageSize);
+		auto requestWriter = ByteWriter{wrapMemory(buffer.data(), buffer.size())};
+		auto messageWriter = styxe::RequestWriter{requestWriter, ++_tag};
+		messageWriter << request;
+		auto const message = requestWriter.viewWritten();
+		for (size_t sent = 0; sent < message.size(); sent += pieceSize) {
+			auto const piece = message.slice(sent, std::min<size_t>(sent + pieceSize, message.size()));
+			auto ec = asio::error_code{};
+			asio::write(_socket, asio_buffer(piece), ec);
+			if (ec) {
+				return false;
+			}
+			auto const nextAt = std::chrono::steady_clock::now() + pause;
+			while (std::chrono::steady_clock::now() < nextAt) {
+				_iocontext.restart();
+				_iocontext.run_one_until(nextAt);
+			}
+		}
+		return true;
+	}
+
 	/// Tag of the response received last.
 	styxe::Tag receivedTag() const noexcept { return _receivedTag; }
 
@@ -708,6 +733,16 @@ struct TestSession : public ::testing::Test {
 	Client connect(StringView uname = "owner", StringView version = styxe::kProtocolVersion) {
 		auto client = Client{_iocontext, _socketPath, version};
 		if (!std::holds_alternative<styxe::Response::Attach>(client.attach(uname))) {
+			throw std::runtime_error("attach");
+		}
+		return client;
+	}
+
+	/// A client whose messages can be larger than the buffers of a session.
+	Client connectForLarge() {
+		constexpr auto MessageSize = styxe::size_type{65536};
+		auto client = Client{_iocontext, _socketPath, styxe::kProtocolVersion, MessageSize};
+		if (!std::holds_alternative<styxe::Response::Attach>(client.attach("owner", {}, MessageSize))) {
 			throw std::runtime_error("attach");
 		}
 		return client;
@@ -2420,6 +2455,7 @@ TEST_F(TestSession, numberOfConnectionsIsLimited) {
 
 TEST_F(TestSession, peersThatStallAreDisconnected) {
 	_config.requestTimeout = std::chrono::milliseconds{50};
+	_config.stallTimeout = std::chrono::milliseconds{50};
 	listen();
 
 	auto silent = Client{_iocontext, _socketPath};
@@ -2435,6 +2471,68 @@ TEST_F(TestSession, peersThatStallAreDisconnected) {
 	auto idle = connect();
 	_iocontext.run_for(std::chrono::milliseconds{150});
 	EXPECT_TRUE(is<styxe::Response::Walk>(idle.walk(RootFid, 2)));
+}
+
+TEST_F(TestSession, slowRequestsAreCompleted) {
+	constexpr auto Limit = std::chrono::milliseconds{200};
+	constexpr auto Pause = std::chrono::milliseconds{50};
+	constexpr int  Pieces = 12;
+
+	auto metrics = RecordedMetrics{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	_config.stallTimeout = Limit;
+	listen(server, true);
+	auto client = connectForLarge();
+	createInRoot(client, "notes", 0644);
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::WRITE})));
+
+	// With the buffer of the session, and with one that is lent
+	auto const sizes = {size_t{3000}, size_t{30000}};
+	for (auto const size : sizes) {
+		auto const content = std::string(size, 'x');
+		ASSERT_TRUE(client.postSlowly(styxe::Request::Write{{2, 0}, wrapMemory(content.data(), content.size())},
+									  size / Pieces, Pause));
+		EXPECT_TRUE(is<styxe::Response::Write>(client.receive()));
+	}
+
+	auto const writes = metrics.of("TWrite");
+	ASSERT_EQ(sizes.size(), writes.size());
+	for (auto const& report : writes) {
+		EXPECT_GE(report.receiving, 2 * Limit);
+		EXPECT_LT(report.total, Limit);
+	}
+	EXPECT_EQ(0, metrics.of("TWalk")[0].receiving.count());  // It arrived whole
+	EXPECT_EQ(0, metrics.count(ClientEvent::TimedOut));
+	server.terminate();
+}
+
+TEST_F(TestSession, requestsMustNotStopArriving) {
+	auto metrics = RecordedMetrics{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	_config.stallTimeout = std::chrono::milliseconds{200};
+	listen(server, true);
+	auto const content = std::string(30000, 'x');
+	auto const write = styxe::Request::Write{{2, 0}, wrapMemory(content.data(), content.size())};
+
+	// Something arrives all the time, but less than MinRequestRate
+	auto trickling = connectForLarge();
+	auto const begin = std::chrono::steady_clock::now();
+	EXPECT_FALSE(trickling.postSlowly(write, 1, std::chrono::milliseconds{10}));
+	EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds{2});
+	EXPECT_EQ(1, metrics.count(ClientEvent::TimedOut));
+
+	// Nothing arrives after the first half
+	auto stalled = connectForLarge();
+	byte const header[] = {0, 100, 0, 0, 118, 1, 0};
+	stalled.send(wrapMemory(header));
+	runServer();
+	stalled.send(wrapMemory(content.data(), 12000));
+	EXPECT_TRUE(stalled.isClosed());
+	EXPECT_EQ(2, metrics.count(ClientEvent::TimedOut));
+	runServer();
+	EXPECT_EQ(0U, server.buffers().lentCount());
+	server.terminate();
 }
 
 TEST_F(TestSession, idleSessionsCanBeLimited) {

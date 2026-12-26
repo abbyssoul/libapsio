@@ -66,6 +66,7 @@ struct RequestTiming {
 	Solace::byte	  type{};
 	bool			  usedThread{false};
 	Clock::duration	  memoryWait{};
+	Clock::duration	  receiving{};
 	Clock::time_point arrived{};
 	Clock::time_point handedOver{};	 //!< To the threads for files
 	Clock::time_point begun{};		 //!< By one of them, which sets this and the next

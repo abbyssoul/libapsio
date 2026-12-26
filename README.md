@@ -79,8 +79,8 @@ a complete program, and [docs/design.md](docs/design.md) for how the server work
   client that reaches them gets an error. `Server::Config` bounds connections, message size (256 bytes to 16 MiB, header
   included, 1 MiB by default), and the fids, locks, authentication exchanges and simultaneous requests of a session. A client has `authTimeout`
   to attach, and its connection is closed after `maxAuthFailures` failed attempts. A peer has `requestTimeout` to send
-  each request until it is attached, to finish a request it began and to take a response. `idleTimeout`, off by default,
-  bounds the time between requests.
+  each request until it is attached and to take a response. Once it is attached, a request that it began must not stop
+  arriving for `stallTimeout`. `idleTimeout`, off by default, bounds the time between requests.
 - **TLS.** A `tls:` endpoint speaks TLS 1.3 only, and only to clients with a certificate. The certificate is issued by
   an authority of yours, or its key is on a list, like `authorized_keys` of SSH. Certificates can be renewed and revoked
   while the server runs, which ends the sessions of users who lost access. See [Serving over TLS](docs/tls.md).

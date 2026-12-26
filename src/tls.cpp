@@ -15,6 +15,8 @@
 */
 #include "tls.hpp"
 
+#include "socketPeer.hpp"
+
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -203,7 +205,7 @@ userInAddress(X509* certificate, std::string const& domain) {
 }  // anonymous namespace
 
 
-TlsContext::TlsContext(std::string domain, Log log)
+TlsContext::TlsContext(std::string domain, Log const& log)
 	: _context{asio::ssl::context::tls_server}
 	, _domain{toLower(mv(domain))}
 	, _log{log}
@@ -286,7 +288,7 @@ TlsContext::make(TlsConfig const& config, Log log) {
 
 
 std::string
-TlsContext::verify(X509* certificate, X509_STORE_CTX* verification) const {
+TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log log) const {
 	// A key that is listed belongs to its user, whoever signed the certificate and until when: the list is what counts
 	if (!_pinnedKeys.empty()) {
 		auto const pinned = _pinnedKeys.find(keyDigest(certificate));
@@ -296,18 +298,18 @@ TlsContext::verify(X509* certificate, X509_STORE_CTX* verification) const {
 	}
 
 	if (!_hasAuthorities) {
-		_log.warning("TLS: certificate refused: its key is not listed");
+		log.warning("TLS: certificate refused: its key is not listed");
 		return {};
 	}
 	if (X509_verify_cert(verification) != 1) {
-		_log.warning("TLS: certificate refused: {}",
-					 X509_verify_cert_error_string(X509_STORE_CTX_get_error(verification)));
+		log.warning("TLS: certificate refused: {}",
+					X509_verify_cert_error_string(X509_STORE_CTX_get_error(verification)));
 		return {};
 	}
 
 	auto user = userInAddress(certificate, _domain);
 	if (user.empty()) {
-		_log.warning("TLS: certificate refused: it does not have one email address in the domain of users");
+		log.warning("TLS: certificate refused: it does not have one email address in the domain of users");
 	}
 	return user;
 }
@@ -317,10 +319,14 @@ int
 TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 	try {
 		auto* const certificate = X509_STORE_CTX_get0_cert(verification);
-		auto user = static_cast<TlsContext const*>(self)->verify(certificate, verification);
+		auto* const ssl = static_cast<SSL*>(
+				X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()));
+		// Only on Linux does OpenSSL use the socket itself. Elsewhere there is no name
+		auto const peer = ssl ? PeerName{static_cast<asio::detail::socket_type>(SSL_get_rfd(ssl))} : PeerName{};
+		auto const& context = *static_cast<TlsContext const*>(self);
+		auto user = context.verify(certificate, verification, context._log.of(peer.view()));
 		if (!user.empty()) {
-			if (auto* const ssl = static_cast<SSL*>(
-					X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()))) {
+			if (ssl) {
 				auto const idx = verifiedUserIndex();
 				if (idx >= 0) {
 					auto cached = std::make_unique<std::string>(mv(user));
@@ -344,7 +350,7 @@ TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 
 
 std::string
-TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain) const {
+TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain, Log log) const {
 	auto const verification = StoreContextPtr{X509_STORE_CTX_new()};
 	auto* const store = SSL_CTX_get_cert_store(const_cast<asio::ssl::context&>(_context).native_handle());
 	if (!verification || X509_STORE_CTX_init(verification.get(), store, certificate, chain) != 1 ||
@@ -352,7 +358,7 @@ TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain) const {
 		return {};
 	}
 
-	return verify(certificate, verification.get());
+	return verify(certificate, verification.get(), log);
 }
 
 
@@ -370,8 +376,9 @@ TlsSocket::identifyPeer() {
 	if (_user.empty()) {
 		_user = userIn(*_tls);
 	}
-	_tls->log().info("TLS: connection of '{}': the {} encrypts, and the {} decrypts", _user,
-					 sendsInKernel() ? "kernel" : "library", receivesInKernel() ? "kernel" : "library");
+	auto const peer = PeerName{next_layer().native_handle()};
+	_tls->log().of(peer.view()).info("TLS: connection of '{}': the {} encrypts, and the {} decrypts", _user,
+									 sendsInKernel() ? "kernel" : "library", receivesInKernel() ? "kernel" : "library");
 }
 
 
@@ -380,7 +387,9 @@ TlsSocket::userIn(TlsContext const& context) const {
 	auto* const ssl = const_cast<TlsSocket*>(this)->native_handle();
 	auto* const certificate = SSL_get0_peer_certificate(ssl);
 
+	auto const peer = PeerName{const_cast<TlsSocket*>(this)->next_layer().native_handle()};
+
 	return certificate
-			? context.userOf(certificate, SSL_get_peer_cert_chain(ssl))
+			? context.userOf(certificate, SSL_get_peer_cert_chain(ssl), context.log().of(peer.view()))
 			: std::string{};
 }

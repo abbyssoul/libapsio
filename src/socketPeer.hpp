@@ -28,6 +28,9 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 
+#include <array>
+#include <string_view>
+
 
 namespace apsio {
 
@@ -39,6 +42,26 @@ Auth::Peer peerOf(asio::local::stream_protocol::socket& channel) noexcept;
 Auth::Peer peerOf(asio::ip::tcp::socket& channel) noexcept;
 
 namespace impl {
+
+/**
+ * Address and port of a client, by which its lines in the log are found. It is empty if the client is not on a network.
+ * It takes no memory of its own.
+ */
+class PeerName {
+public:
+	PeerName() noexcept = default;
+
+	/// @param socket Its connection. The name is empty if the client has left already.
+	explicit PeerName(asio::detail::socket_type socket) noexcept;
+
+	std::string_view view() const noexcept { return {_text.data(), _size}; }
+
+private:
+	/// For the longest one: "[", 45 characters of an IPv6 address, "]:", and 5 digits
+	std::array<char, 56> _text{};
+	Solace::byte		 _size{0};
+};
+
 
 /// Bytes that were written to a socket and that its peer has not acknowledged, or 0 if the system does not tell.
 int unacknowledgedSize(asio::detail::socket_type socket) noexcept;

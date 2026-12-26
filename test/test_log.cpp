@@ -78,6 +78,21 @@ TEST(TestLog, clientsCanNotForgeLines) {
 }
 
 
+TEST(TestLog, linesBeginWithTheClient) {
+	auto	   sink = RecordedLog{};
+	auto const log	= impl::Log{&sink};
+	log.of("192.0.2.1:564").info("user '{}'", std::string(5000, 'x'));
+	log.of("192.0.2.1:564").error("no memory: {}", Unprintable{});
+	log.of({}).info("a");
+
+	ASSERT_EQ(3U, sink.lines.size());
+	EXPECT_TRUE(sink.lines[0].second.starts_with("192.0.2.1:564: user 'xxx"));
+	EXPECT_EQ(impl::Log::MaxLineSize, sink.lines[0].second.size());
+	EXPECT_EQ("192.0.2.1:564: no memory: {}", sink.lines[1].second);
+	EXPECT_EQ("a", sink.lines[2].second);
+}
+
+
 TEST(TestLog, longLinesAreCut) {
 	auto sink = RecordedLog{};
 	impl::Log{&sink}.info("{}", std::string(5000, 'x'));

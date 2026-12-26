@@ -64,6 +64,7 @@ ForwardedSession::ForwardedSession(TlsSocket&& client,
 	: Session{server, mv(authPolicy), observer}
 	, _metrics{server.metrics()}
 	, _client{mv(client)}
+	, _peerName{_client.next_layer().native_handle()}
 	, _backend{server.iocontext()}
 	, _deadline{server.iocontext()}
 	, _timeout{timeout}

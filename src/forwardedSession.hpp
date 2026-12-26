@@ -23,6 +23,7 @@
 
 #include "buffers.hpp"
 #include "handlerStorage.hpp"
+#include "socketPeer.hpp"
 #include "tls.hpp"
 
 #include <solace/memoryResource.hpp>
@@ -118,7 +119,7 @@ private:
 
 	void terminate(char const* activity, asio::error_code const& ec);
 
-	Log log() const noexcept { return Log{_server.log()}; }
+	Log log() const noexcept { return Log{_server.log()}.of(_peerName.view()); }
 
 	/// Tell the application what happened to the client, if it wants to know.
 	void
@@ -130,6 +131,7 @@ private:
 
 	MetricsSink*							_metrics;  //!< Or nullptr
 	TlsSocket								_client;
+	PeerName								_peerName;
 	asio::local::stream_protocol::socket	_backend;
 	asio::steady_timer						_deadline;
 	Solace::uint64							_deadlineId{0};

@@ -16,15 +16,19 @@
 #include "socketPeer.hpp"
 
 #ifndef _WIN32
+#include <arpa/inet.h>  // inet_ntop
+#include <netinet/in.h>
 #include <sys/socket.h>  // SO_PEERCRED
 #include <unistd.h>  // getpeereid
 #endif
 #if defined(__linux__)
 #include <linux/sockios.h>  // SIOCOUTQ
-#include <netinet/in.h>
 #include <netinet/tcp.h>  // TCP_QUICKACK
 #include <sys/ioctl.h>
 #endif
+
+#include <charconv>
+#include <cstring>  // std::strlen
 
 
 using namespace apsio;
@@ -72,6 +76,38 @@ apsio::peerOf(asio::local::stream_protocol::socket& channel) noexcept {
 Auth::Peer
 apsio::peerOf(asio::ip::tcp::socket&) noexcept {
 	return {};
+}
+
+
+PeerName::PeerName(asio::detail::socket_type socket) noexcept {
+	sockaddr_storage address{};
+	socklen_t size = sizeof(address);
+	if (::getpeername(socket, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+		return;
+	}
+
+	auto const isV6 = (address.ss_family == AF_INET6);
+	if (!isV6 && address.ss_family != AF_INET) {
+		return;
+	}
+
+	auto const& v4 = reinterpret_cast<sockaddr_in const&>(address);
+	auto const& v6 = reinterpret_cast<sockaddr_in6 const&>(address);
+	auto* end = _text.data();
+	if (isV6) {
+		*end++ = '[';
+	}
+	auto const* const bytes = isV6 ? static_cast<void const*>(&v6.sin6_addr) : static_cast<void const*>(&v4.sin_addr);
+	if (!::inet_ntop(address.ss_family, bytes, end, INET6_ADDRSTRLEN)) {
+		return;
+	}
+	end += std::strlen(end);
+	if (isV6) {
+		*end++ = ']';
+	}
+	*end++ = ':';
+	end = std::to_chars(end, _text.data() + _text.size(), ntohs(isV6 ? v6.sin6_port : v4.sin_port)).ptr;
+	_size = static_cast<Solace::byte>(end - _text.data());
 }
 
 

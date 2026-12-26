@@ -343,6 +343,7 @@ static_assert(std::is_move_constructible_v<SessionProtocolHandler>);
 /// What is known about a client apart from its session: a client can not get rid of it by starting a new one.
 struct ClientRecord {
 	Auth::Peer		peer{};
+	PeerName		name{};
 	Solace::uint32	authFailures{0};
 };
 
@@ -496,8 +497,8 @@ struct AsyncSessionBase
 	/// End the session, as there was no memory to go on. @see guarded
 	void endWithoutMemory();
 
-	/// The log of the application.
-	Log log() const noexcept { return Log{_server.log()}; }
+	/// The log of the application, for lines about this client.
+	Log log() const noexcept { return Log{_server.log()}.of(_client.name.view()); }
 
 	void logError(asio::error_code const& ec) const;
 	void logError(Error const& ec) const;
@@ -696,6 +697,7 @@ public:
 		, _connectionToken{Solace::mv(connectionToken)}
 	{
 		_client.peer = peerOf(_channel);
+		_client.name = PeerName{socketOf(_channel).native_handle()};
 	}
 
 	/// Handlers are destroyed without being called if the IO context is. Then this can be all that closes the socket.
@@ -929,6 +931,7 @@ protected:
 
 			_channel.identifyPeer();
 			_client.peer = peerOf(_channel);
+			_client.name = PeerName{socketOf(_channel).native_handle()};  // A gateway can have replaced the connection
 			doRead();
 		}));
 	}
@@ -948,11 +951,11 @@ protected:
 						   handler({});
 					   }));
 		} else if (missing.size() >= _received.size()) {
-			asio::async_read(_channel, asio_buffer(missing),
+			asio::async_read(_channel, asio_buffer(missing), Arriving{*this, missing.size()},
 							 completion(_receiveStorage, [handler = Solace::fwd<Handler>(handler)]
 										(asio::error_code const& ec, std::size_t) mutable { handler(ec); }));
 		} else {
-			asio::async_read(_channel, asio::buffer(_received), asio::transfer_at_least(missing.size()),
+			asio::async_read(_channel, asio::buffer(_received), Arriving{*this, missing.size()},
 							 completion(_receiveStorage, [this, missing, handler = Solace::fwd<Handler>(handler)]
 										(asio::error_code const& ec, std::size_t bytesRead) mutable {
 				if (!ec) {
@@ -963,6 +966,33 @@ protected:
 				handler(ec);
 			}));
 		}
+	}
+
+	/// Decides how much Asio still has to receive, and takes note whenever something has arrived.
+	struct Arriving {
+		AsyncSession&	session;  //!< The handler of the operation keeps it alive
+		size_t			missing;
+
+		size_t operator() (asio::error_code const& ec, size_t received) const noexcept {
+			auto const left = asio::transfer_at_least(missing)(ec, received);
+			if (left > 0 && received > 0) {
+				session.onPartReceived(received);
+			}
+			return left;
+		}
+	};
+
+	/// Give a client more time for the rest of a request. The timer finds out: setting it again could need memory.
+	void onPartReceived(size_t received) noexcept {
+		if (!_payloadWantedAt || !_receiveDeadline.at || !isAttached()) {
+			return;
+		}
+
+		using Seconds = std::chrono::duration<double>;
+		auto const atMinRate = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				Seconds{static_cast<double>(received) / Server::BaseConfig::MinRequestRate});
+		_receiveDeadline.at = std::min(std::chrono::steady_clock::now(), *_payloadWantedAt + atMinRate)
+				+ _config.stallTimeout;
 	}
 
 	/// Copy what has arrived already to the front of a buffer. @return The rest of the buffer.
@@ -1091,7 +1121,6 @@ protected:
 	}
 
 	void receivePayload(styxe::MessageHeader header) {
-		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
 		auto const payload = _receiving->requestView().slice(0, header.payloadSize());
 		auto	   onPayload = [this, header](asio::error_code const& ec) {
 			if (_isTerminated) {
@@ -1103,11 +1132,16 @@ protected:
 			}
 
 			expectWithin(_receiveDeadline, NoDeadline);
+			auto const wantedAt = std::exchange(_payloadWantedAt, std::nullopt);
 			if (_metrics) {	 // It would have arrived earlier if it had not waited for memory
 				auto& timing	  = _receiving->timing;
 				timing.isMeasured = true;
 				timing.type		  = header.type;
-				timing.arrived	  = RequestTiming::Clock::now() - timing.memoryWait;
+				auto const now	  = RequestTiming::Clock::now();
+				timing.arrived	  = now - timing.memoryWait;
+				if (wantedAt) {
+					timing.receiving = now - *wantedAt;
+				}
 			}
 			if (header.type == std::to_underlying(styxe::MessageType::TVersion) && _workCount > 0) {
 				// A new session begins: nothing of the old one may happen after that
@@ -1128,6 +1162,8 @@ protected:
 		if (missing.empty()) {  // A small request arrives whole
 			onPayload({});
 		} else {
+			expectWithin(_receiveDeadline, isAttached() ? _config.stallTimeout : untilAttached(_config.requestTimeout));
+			_payloadWantedAt = std::chrono::steady_clock::now();
 			receive(missing, Solace::mv(onPayload));
 		}
 	}
@@ -1552,6 +1588,8 @@ private:
 	size_t					_receivedEnd{0};
 	RequestSlot*			_receiving{nullptr};  //!< Request that is received now
 	bool					_isAwaitingRequest{false};  //!< Nothing of the next request has arrived
+	/// Since when the rest of a request is received, if it is
+	std::optional<std::chrono::steady_clock::time_point>	_payloadWantedAt{};
 	BufferUse						_bufferUse{BufferUse::Request};
 	styxe::MessageHeader			_bufferHeader{};  //!< Only used while the pool holds this session as a receiver
 	RequestTiming::Clock::time_point	_bufferWantedAt{};

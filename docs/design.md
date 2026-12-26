@@ -106,7 +106,8 @@ its threads. Without one, that is done on the server's thread.
 | `maxExchangeSize` | 16 KiB | Data of one exchange, both directions together |
 | `maxAuthFailures` | 3 | Failed attempts per connection. When it tries again after that, it is closed |
 | `authTimeout` | 60 s | Time to attach, however busy the client is until then, and to complete an exchange |
-| `requestTimeout` | 30 s | Time to send each request until attached, to finish one it began, and to take a response |
+| `requestTimeout` | 30 s | Time to send each request until attached, and to take a response |
+| `stallTimeout` | 120 s | Longest pause while a request of an attached session arrives. One that takes longer in total needs 1 KiB/s on average |
 | `idleTimeout` | none | Time an attached session may go without a request |
 | `logsMessages` | off | Write the type, size and tag of each message to the [log](#log), as `LogLevel::Debug`, for debugging |
 
@@ -120,6 +121,10 @@ passes on each line with its level. Without one, nothing is logged.
   is only good for examples. [apsiod](https://github.com/abbyssoul/apsiod) queues the lines for a thread of its own.
 - **Logging never fails.** A line is formatted into 1 KiB on the stack, and is cut if it is longer. If memory runs out,
   which the text of some errors needs, the line has only its fixed part.
+- **Lines about a client on a network begin with its address and port**, such as `192.0.2.1:40123: Attach allowed: ...`.
+  So all lines of a connection can be found, and lines that are equal otherwise are not taken for one: Loki drops a line
+  if it has another one with the same text and time. The address is first, so a client can not fake it. Clients on the
+  same host have none.
 - **Clients choose some of the text**, such as the name they attach with. Its length is limited, and control characters
   are replaced, so that nobody can forge a line.
 
@@ -133,6 +138,9 @@ who come, are refused or fail. Without one, nothing is measured, and the clock i
 - **A request begins when it has arrived whole.** While it waits for memory for a large message, that is counted apart,
   as `memoryWait`. It ends when the system took the last byte of its answer, so a client that receives slowly makes it
   longer. Look at the time on the thread for files to judge the disk, not at the total.
+- **`receiving` is the time before that**, from when the beginning of a request was there, and memory for the rest. It is
+  0 for a request that arrives at once, as small ones do. When a network is full, uploads take long here, and nowhere
+  else.
 - **Queues are counted, not reported.** `Server::takeStats` tells how many sessions there are, what waits for threads,
   memory or its turn, and the most since it was last asked. Call it on the thread of the server, and from one place
   only, as it begins the peaks anew.
@@ -385,10 +393,13 @@ Handlers of cancelled operations still run later. They see that the session has 
   written, and for a read or a listing until the response is sent. So the memory depends on the work in progress, not on
   the number of clients. The server keeps up to 32 MiB of large buffers for the next messages, unless the memory is
   needed. Like pipes, they are shared by all sessions: a response only contains what was written for it.
-- **Without memory** for a large message, sessions wait in line until others give some back. Each waits for one buffer at
-  a time and reads no further request meanwhile, so requests stay in order, and a client that sends many does not keep
-  others from their turn. A client that sends or receives slowly keeps a buffer for `requestTimeout` at most. If nobody
-  has any and it still does not fit, the session ends. An eighth of the memory is not lent, for new sessions.
+- **Without memory** for a large message, sessions wait in line until others give some back. Each waits for one buffer
+  at a time and reads no further request meanwhile, so requests stay in order, and a client that sends many does not
+  keep others from their turn. A client that receives slowly keeps a buffer for `requestTimeout` at most. One that sends
+  slowly can keep it for longer, as long as it sends 1 KiB/s and does not pause for `stallTimeout`. That is long: with
+  30 s, healthy clients were closed when the network was full, as TCP waited longer after each lost packet. Only clients
+  that have attached can borrow. If nobody has any and it still does not fit, the session ends. An eighth of the memory
+  is not lent, for new sessions.
 - **A session counts its own size** too, and what OpenSSL has for it. A TLS client is about 60 KiB when it has connected,
   and 76 KiB once a request was worked on by another thread, as the session has room to receive the next one meanwhile.
   Others are 27 and 43 KiB. The manager does not allocate all of that, so `BufferPool::reserve` only keeps account.

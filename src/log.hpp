@@ -51,6 +51,17 @@ public:
 	constexpr Log(LogSink* sink = nullptr) noexcept	 // NOLINT(runtime/explicit)
 		: _sink{sink} {}
 
+	/**
+	 * The same log, for lines about one client: they begin with its name. What a client chose comes after that, so it
+	 * can neither pretend to be another one nor cut the name off.
+	 * @param client Not longer than PeerName. Nothing is added if it is empty. It has to outlive the result.
+	 */
+	constexpr Log of(std::string_view client) const noexcept {
+		auto log	= *this;
+		log._client = client;
+		return log;
+	}
+
 	/// Give at most 100 characters of each name that a client chose, "{:.100}", or it could cut off what follows.
 	template <typename... Args>
 	void error(std::format_string<Args...> format, Args&&... args) const noexcept {
@@ -80,21 +91,25 @@ private:
 		}
 
 		std::array<char, MaxLineSize> line;
-		size_t						  size = 0;
+		auto* const text = beginLine(line.data());
+		auto const	room = line.size() - static_cast<size_t>(text - line.data());
+		auto*		end	 = text;
 		try {
-			auto const end = std::format_to_n(line.data(), line.size(), format, Solace::fwd<Args>(args)...);
-			size		   = static_cast<size_t>(end.out - line.data());
+			end = std::format_to_n(text, room, format, Solace::fwd<Args>(args)...).out;
 		} catch (std::exception const&) {  // The text of an error needs memory. This still tells what it was about
-			size = std::min(format.get().size(), line.size());
-			std::copy_n(format.get().data(), size, line.data());
+			end = std::copy_n(format.get().data(), std::min(format.get().size(), room), text);
 		}
-		finish(level, line.data(), size);
+		finish(level, line.data(), static_cast<size_t>(end - line.data()));
 	}
+
+	/// Write the name of the client, if there is one. @return Where the rest of the line goes.
+	char* beginLine(char* line) const noexcept;
 
 	/// Make a line safe to read, and pass it on.
 	void finish(LogLevel level, char* line, size_t size) const noexcept;
 
-	LogSink* _sink;
+	LogSink*		 _sink;
+	std::string_view _client{};
 };
 
 }  // namespace impl

@@ -56,27 +56,28 @@ struct TlsContext {
 
 	asio::ssl::context& sslContext() noexcept { return _context; }
 
-	Log log() const noexcept { return _log; }
+	Log const& log() const noexcept { return _log; }
 
 	/**
 	 * Name of the account that a client's certificate was issued to.
 	 * The client must have proven to have its key: this only decides if the certificate is good.
 	 * @param certificate Certificate of the client.
 	 * @param chain Other certificates it has sent, or nullptr.
+	 * @param log Where to explain a refusal.
 	 * @return The name, or an empty string if the certificate is not accepted.
 	 */
 	std::string
-	userOf(X509* certificate, STACK_OF(X509)* chain) const;
+	userOf(X509* certificate, STACK_OF(X509)* chain, Log log) const;
 
 private:
-	TlsContext(std::string domain, Log log);
+	TlsContext(std::string domain, Log const& log);
 
 	/// Called by OpenSSL during a handshake, instead of its own verification.
 	static int verifyPeer(X509_STORE_CTX* verification, void* self);
 
 	/// Decide on a certificate with a verification that has been set up for it.
 	std::string
-	verify(X509* certificate, X509_STORE_CTX* verification) const;
+	verify(X509* certificate, X509_STORE_CTX* verification, Log log) const;
 
 	asio::ssl::context					_context;
 	std::string							_domain;  //!< Of the email addresses of users

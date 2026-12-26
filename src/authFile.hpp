@@ -49,7 +49,7 @@ struct AuthFile {
 			 Solace::String resource,
 			 std::unique_ptr<Auth::Exchange> exchange,
 			 Limits limits,
-			 Log log = {}) noexcept;
+			 Log const& log = {}) noexcept;
 
 	/// The user, if the exchange is complete and the names are exactly those that it was begun for.
 	Result<kasofs::User>
