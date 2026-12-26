@@ -148,4 +148,13 @@ TEST_F(TestLockTable, releaseByFid) {
 	EXPECT_TRUE(isFree(0, 9));
 	EXPECT_FALSE(isFree(10, 19));
 	EXPECT_FALSE(isFree(20, 29));  // The same fid number of another session is another fid
+	EXPECT_EQ(2U, table.size());
+
+	// Releasing a fid with no locks is a no-op and does not disturb other sessions
+	table.releaseFid(a, 99);
+	EXPECT_EQ(2U, table.size());
+	table.releaseFid(a, 2);
+	EXPECT_EQ(1U, table.size());
+	table.releaseFid(b, 1);
+	EXPECT_EQ(0U, table.size());
 }

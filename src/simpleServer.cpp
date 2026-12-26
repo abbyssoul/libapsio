@@ -59,13 +59,13 @@ SimpleServer::listen(DialString endpoint, Config&& config) {
 
 void
 SimpleServer::onError(DialString endpoint, Error error) {
-	std::cerr << "Error Server::listen('" << endpoint << "'): " << error << std::endl;
+	std::cerr << "Error Server::listen('" << endpoint << "'): " << error << '\n';
 }
 
 
 void
 SimpleServer::onSessionAccepted(DialString endpoint, std::shared_ptr<Session> session) {
-	std::cerr << "New session on ('" << endpoint << "'): " << std::endl;
+	std::cerr << "New session on ('" << endpoint << "'): \n";
 	_sessions.insert(mv(session));
 }
 

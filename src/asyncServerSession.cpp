@@ -55,16 +55,14 @@ void apsio::logConnection(asio::local::stream_protocol::socket const& channel) {
 	asio::error_code ec;  // The peer may be gone already
 	auto const peer = channel.remote_endpoint(ec);
 	std::clog << "Local connection from: '"
-			  << peer << '\''
-			  << std::endl;
+			  << peer << "'\n";
 }
 
 void apsio::logConnection(asio::ip::tcp::socket const& channel) {
 	asio::error_code ec;  // The peer may be gone already
 	auto const peer = channel.remote_endpoint(ec);
 	std::clog << "Remote connection from: '"
-			  << peer.address() << ':' << peer.port() << '\''
-			  << std::endl;
+			  << peer.address() << ':' << peer.port() << "'\n";
 }
 
 
@@ -721,6 +719,10 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 
 	MaybeTransition
 	responseNAK(Error const& err) {
+		if (dialect == Dialect::Linux) {  // 9P2000.L sends only the error number, so skip formatting a message
+			return responseNAK(errnoOf(err), {});
+		}
+
 		auto const domain = findErrorDomain(err.domain());
 		if (domain) {
 			auto const message = (*domain).message(err.value());
@@ -2438,7 +2440,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseOk();
 		}
 
-		auto const maybeAcquired = locks.acquire(lock, config.maxLocks);
+		auto const maybeAcquired = locks.acquire(mv(*maybeLock), config.maxLocks);
 		if (!maybeAcquired) {
 			return responseNAK(maybeAcquired.getError());
 		}

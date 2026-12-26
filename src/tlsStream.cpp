@@ -57,7 +57,8 @@ isKernelSince(int major, int minor) noexcept {
 void
 expectNoPadding([[maybe_unused]] int socket) noexcept {
 #if defined(TLS_RX_EXPECT_NO_PAD)
-	if (isKernelSince(7, 2)) {
+	static bool const isSupported = isKernelSince(7, 2);
+	if (isSupported) {
 		constexpr int TlsLevel = 282;  // SOL_TLS, which not every C library has
 		int const isExpected = 1;
 		setsockopt(socket, TlsLevel, TLS_RX_EXPECT_NO_PAD, &isExpected, sizeof(isExpected));

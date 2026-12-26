@@ -45,6 +45,17 @@ struct Deleter {
 using GeneralNamesPtr = std::unique_ptr<GENERAL_NAMES, Deleter<GENERAL_NAMES_free>>;
 using StoreContextPtr = std::unique_ptr<X509_STORE_CTX, Deleter<X509_STORE_CTX_free>>;
 
+void
+freeVerifiedUser(void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) noexcept {  // NOLINT(runtime/int)
+	delete static_cast<std::string*>(ptr);
+}
+
+int
+verifiedUserIndex() noexcept {
+	static int const index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, freeVerifiedUser);
+	return index;
+}
+
 
 /// Refuse a configuration. The log tells the administrator why: an Error only has a fixed text.
 Error
@@ -141,6 +152,7 @@ keyDigest(X509* certificate) {
 
 	constexpr char Digits[] = "0123456789abcdef";
 	std::string text;
+	text.reserve(2 * SHA256_DIGEST_LENGTH);
 	for (auto const value : digest) {
 		text += Digits[value >> 4];
 		text += Digits[value & 0xf];
@@ -277,9 +289,11 @@ TlsContext::make(TlsConfig const& config) {
 std::string
 TlsContext::verify(X509* certificate, X509_STORE_CTX* verification) const {
 	// A key that is listed belongs to its user, whoever signed the certificate and until when: the list is what counts
-	auto const pinned = _pinnedKeys.find(keyDigest(certificate));
-	if (pinned != _pinnedKeys.end()) {
-		return pinned->second;
+	if (!_pinnedKeys.empty()) {
+		auto const pinned = _pinnedKeys.find(keyDigest(certificate));
+		if (pinned != _pinnedKeys.end()) {
+			return pinned->second;
+		}
 	}
 
 	if (!_hasAuthorities) {
@@ -304,7 +318,19 @@ int
 TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 	try {
 		auto* const certificate = X509_STORE_CTX_get0_cert(verification);
-		if (!static_cast<TlsContext const*>(self)->verify(certificate, verification).empty()) {
+		auto user = static_cast<TlsContext const*>(self)->verify(certificate, verification);
+		if (!user.empty()) {
+			if (auto* const ssl = static_cast<SSL*>(
+					X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()))) {
+				auto const idx = verifiedUserIndex();
+				if (idx >= 0) {
+					auto cached = std::make_unique<std::string>(mv(user));
+					delete static_cast<std::string*>(SSL_get_ex_data(ssl, idx));
+					if (SSL_set_ex_data(ssl, idx, cached.get()) == 1) {
+						cached.release();
+					}
+				}
+			}
 			X509_STORE_CTX_set_error(verification, X509_V_OK);
 			return 1;
 		}
@@ -333,7 +359,18 @@ TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain) const {
 
 void
 TlsSocket::identifyPeer() {
-	_user = userIn(*_tls);
+	auto* const ssl = native_handle();
+	auto const idx = verifiedUserIndex();
+	if (idx >= 0) {
+		if (auto* const cached = static_cast<std::string*>(SSL_get_ex_data(ssl, idx))) {
+			_user = mv(*cached);
+			SSL_set_ex_data(ssl, idx, nullptr);
+			delete cached;
+		}
+	}
+	if (_user.empty()) {
+		_user = userIn(*_tls);
+	}
 	std::clog << "TLS: connection of '" << _user << "': the " << (sendsInKernel() ? "kernel" : "library")
 			  << " encrypts, and the " << (receivesInKernel() ? "kernel" : "library") << " decrypts\n";
 }

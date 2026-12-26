@@ -85,6 +85,7 @@ namespace impl {
 struct BufferPool;
 struct ChangeHub;
 struct LockTable;
+struct OwnerNames;
 struct PipePool;
 struct SendGate;
 }  // namespace impl
@@ -400,6 +401,9 @@ public:
 	/// What sessions need to tell their clients of changes that others make.
 	std::shared_ptr<impl::ChangeHub> const& changes() const noexcept { return _changes; }
 
+	/// Cached uid/gid names shared by all sessions on the server's thread.
+	impl::OwnerNames& ownerNames() noexcept { return *_ownerNames; }
+
 	/**
 	 * Begin listening for incoming connections using given configuration
 	 * @param endpoint Endpoint to listen on for connections: "tcp:<numeric address>:<port>",
@@ -426,6 +430,7 @@ private:
 	std::shared_ptr<impl::PipePool>		_pipes;
 	std::shared_ptr<impl::BufferPool>	_buffers;
 	std::shared_ptr<impl::SendGate>		_sendGate;
+	std::shared_ptr<impl::OwnerNames>	_ownerNames;
 	Workers								_workers;
 };
 

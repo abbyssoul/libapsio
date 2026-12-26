@@ -183,6 +183,7 @@ private:
 	bool canList(Solace::uint64 key) const;
 
 	std::shared_ptr<ChangeHub>		_hub;
+	size_t							_hubIndex{0};  //!< Slot in _hub->_feeds for O(1) removal on disconnect
 	kasofs::Vfs&					_vfs;
 	kasofs::User					_user;
 	kasofs::Vfs::ObserverId			_observer;

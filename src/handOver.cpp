@@ -160,7 +160,7 @@ GatewaySocket::takeConnection() {
 		return lastError();
 	}
 
-	std::clog << "The gateway has handed a connection over" << std::endl;
+	std::clog << "The gateway has handed a connection over\n";
 	watchGateway();
 	return {};
 }

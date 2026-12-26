@@ -29,12 +29,7 @@ using namespace apsio::impl;
 
 namespace /*anonymous*/ {
 
-bool
-isSameOwner(LockTable::Owner const& lhs, LockTable::Owner const& rhs) noexcept {
-	return lhs.session == rhs.session && lhs.processId == rhs.processId && lhs.clientId == rhs.clientId;
-}
-
-bool
+constexpr bool
 overlaps(LockTable::Range lhs, LockTable::Range rhs) noexcept {
 	return lhs.first <= rhs.last && rhs.first <= lhs.last;
 }
@@ -58,14 +53,19 @@ LockTable::makeRange(uint64 start, uint64 length) noexcept {
 
 LockTable::Lock const*
 LockTable::findConflict(Lock const& wanted) const noexcept {
-	auto const it = std::ranges::find_if(_locks, [&wanted](Lock const& held) noexcept {
-		return held.nodeId == wanted.nodeId
-				&& (held.isExclusive || wanted.isExclusive)
+	auto const nodeIt = _byNode.find(nodeKey(wanted.nodeId));
+	if (nodeIt == _byNode.end()) {
+		return nullptr;
+	}
+
+	auto const& locks = nodeIt->second;
+	auto const it = std::ranges::find_if(locks, [&wanted](Lock const& held) noexcept {
+		return (held.isExclusive || wanted.isExclusive)
 				&& overlaps(held.range, wanted.range)
-				&& !isSameOwner(held.owner, wanted.owner);
+				&& held.owner != wanted.owner;
 	});
 
-	return (it == _locks.end()) ? nullptr : &*it;
+	return (it == locks.end()) ? nullptr : &*it;
 }
 
 
@@ -75,32 +75,77 @@ LockTable::acquire(Lock wanted, size_t maxLocks) {
 		return Ok(false);
 	}
 
-	if (countOf(wanted.owner.session) >= maxLocks) {
+	auto const session = wanted.owner.session;
+	if (countOf(session) >= maxLocks) {
 		return makeError(SystemErrors::NoLock, "lock: too many locks");
 	}
 
-	_locks.reserve(_locks.size() + 2);  // The new lock and one that is split: allocate before anything changes
-	auto released = release(wanted.nodeId, wanted.range, wanted.owner, maxLocks);
+	auto const key = nodeKey(wanted.nodeId);
+	auto const fidKey = FidKey{session, wanted.fid};
+
+	// Allocate all map entries and vector capacity before mutating anything.
+	auto& nodeLocks = _byNode[key];
+	nodeLocks.reserve(nodeLocks.size() + 2);  // The new lock and one that may be split
+	auto& sessionCount = _sessionCounts[session];
+	auto& fidNodes = _fidNodes[fidKey];
+	auto const isNewFidNode = (std::ranges::find(fidNodes, key) == fidNodes.end());
+	if (isNewFidNode) {
+		fidNodes.reserve(fidNodes.size() + 1);
+	}
+
+	auto released = releaseIn(nodeLocks, wanted.range, wanted.owner, maxLocks, false);
 	if (!released) {
+		if (nodeLocks.empty()) {
+			_byNode.erase(key);
+		}
+		if (sessionCount == 0) {
+			_sessionCounts.erase(session);
+		}
+		if (fidNodes.empty()) {
+			_fidNodes.erase(fidKey);
+		}
 		return released.moveError();
 	}
 
-	_locks.emplace_back(mv(wanted));
+	// Everything below is already reserved and cannot allocate.
+	nodeLocks.emplace_back(mv(wanted));
+	sessionCount += 1;
+	_totalLocks += 1;
+	if (isNewFidNode) {
+		fidNodes.push_back(key);
+	}
+
 	return Ok(true);
 }
 
 
 apsio::Result<void>
 LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, size_t maxLocks) {
+	auto const nodeIt = _byNode.find(nodeKey(nodeId));
+	if (nodeIt == _byNode.end()) {
+		return Ok();
+	}
+
+	auto result = releaseIn(nodeIt->second, range, owner, maxLocks, true);
+	if (result && nodeIt->second.empty()) {
+		_byNode.erase(nodeIt);
+	}
+
+	return result;
+}
+
+
+apsio::Result<void>
+LockTable::releaseIn(std::vector<Lock>& locks, Range range, Owner const& owner, size_t maxLocks, bool eraseEmpty) {
 	auto const isAffected = [&](Lock const& held) noexcept {
-		return held.nodeId == nodeId && overlaps(held.range, range) && isSameOwner(held.owner, owner);
+		return overlaps(held.range, range) && held.owner == owner;
 	};
 
 	// Locks of one owner do not overlap: at most one of them extends past both ends of the range.
-	auto const split = std::ranges::find_if(_locks, [&](Lock const& held) noexcept {
+	auto const split = std::ranges::find_if(locks, [&](Lock const& held) noexcept {
 		return isAffected(held) && held.range.first < range.first && held.range.last > range.last;
 	});
-	if (split != _locks.end()) {
+	if (split != locks.end()) {
 		if (countOf(owner.session) >= maxLocks) {
 			return makeError(SystemErrors::NoLock, "lock: too many locks");
 		}
@@ -108,15 +153,25 @@ LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, si
 		auto rest = *split;
 		rest.range.first = range.last + 1;
 		split->range.last = range.first - 1;
-		_locks.emplace_back(mv(rest));
+		locks.emplace_back(mv(rest));
+		_sessionCounts[owner.session] += 1;
+		_totalLocks += 1;
 		return Ok();
 	}
 
-	_locks.erase(std::remove_if(_locks.begin(), _locks.end(), [&](Lock const& held) {
+	auto const removed = std::erase_if(locks, [&](Lock const& held) noexcept {
 		return isAffected(held) && held.range.first >= range.first && held.range.last <= range.last;
-	}), _locks.end());
+	});
+	if (removed > 0) {
+		_totalLocks -= removed;
+		if (eraseEmpty) {
+			decrementSessionCount(owner.session, removed);
+		} else {
+			_sessionCounts[owner.session] -= removed;
+		}
+	}
 
-	for (auto& held : _locks) {
+	for (auto& held : locks) {
 		if (!isAffected(held)) {
 			continue;
 		}
@@ -133,14 +188,50 @@ LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, si
 
 void
 LockTable::releaseFid(SessionId session, styxe::Fid fid) noexcept {
-	_locks.erase(std::remove_if(_locks.begin(), _locks.end(), [session, fid](Lock const& held) {
-		return held.owner.session == session && held.fid == fid;
-	}), _locks.end());
+	auto const fidIt = _fidNodes.find(FidKey{session, fid});
+	if (fidIt == _fidNodes.end()) {
+		return;
+	}
+
+	size_t removedTotal = 0;
+	for (auto const key : fidIt->second) {
+		auto const nodeIt = _byNode.find(key);
+		if (nodeIt == _byNode.end()) {
+			continue;
+		}
+
+		auto const removed = std::erase_if(nodeIt->second, [session, fid](Lock const& held) noexcept {
+			return held.owner.session == session && held.fid == fid;
+		});
+		removedTotal += removed;
+		if (nodeIt->second.empty()) {
+			_byNode.erase(nodeIt);
+		}
+	}
+
+	_fidNodes.erase(fidIt);
+	if (removedTotal > 0) {
+		_totalLocks -= removedTotal;
+		decrementSessionCount(session, removedTotal);
+	}
 }
 
 
 size_t
 LockTable::countOf(SessionId session) const noexcept {
-	return std::count_if(_locks.begin(), _locks.end(),
-						 [session](Lock const& held) { return held.owner.session == session; });
+	auto const it = _sessionCounts.find(session);
+	return (it != _sessionCounts.end()) ? it->second : 0;
+}
+
+
+void
+LockTable::decrementSessionCount(SessionId session, size_t count) noexcept {
+	auto const it = _sessionCounts.find(session);
+	if (it != _sessionCounts.end()) {
+		if (it->second <= count) {
+			_sessionCounts.erase(it);
+		} else {
+			it->second -= count;
+		}
+	}
 }

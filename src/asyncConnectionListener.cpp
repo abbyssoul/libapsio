@@ -356,7 +356,7 @@ namespace apsio::impl {
 
 void
 logConnection(GatewaySocket const& channel) {
-	std::clog << "Local connection from " << (channel.isGateway() ? "the gateway" : "a user") << std::endl;
+	std::clog << "Local connection from " << (channel.isGateway() ? "the gateway" : "a user") << '\n';
 }
 
 Auth::Peer

@@ -23,7 +23,6 @@
 #include <asio/posix/descriptor_base.hpp>
 #include <asio/posix/stream_descriptor.hpp>
 
-#include <algorithm>  // std::remove
 #include <system_error>
 #include <utility>  // std::pair
 
@@ -122,6 +121,7 @@ ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs:
 	, _vfs{vfs}
 	, _user{user}
 {
+	_hubIndex = _hub->_feeds.size();
 	_hub->_feeds.push_back(this);
 	try {
 		_observer = _vfs.addObserver([this](kasofs::Change const& change) noexcept { onChange(change); });
@@ -135,7 +135,10 @@ ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs:
 ChangeFeed::~ChangeFeed() {
 	_vfs.removeObserver(_observer);
 	auto& feeds = _hub->_feeds;
-	feeds.erase(std::remove(feeds.begin(), feeds.end(), this), feeds.end());
+	auto* const last = feeds.back();
+	feeds[_hubIndex] = last;
+	last->_hubIndex = _hubIndex;
+	feeds.pop_back();
 }
 
 

@@ -23,6 +23,7 @@
 #include <styxe/9p.hpp>
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 
@@ -43,6 +44,8 @@ struct LockTable {
 		SessionId		session;
 		Solace::uint32	processId;
 		std::string		clientId;
+
+		bool operator== (Owner const&) const noexcept = default;
 	};
 
 	/// A range of bytes, both ends included.
@@ -88,14 +91,39 @@ struct LockTable {
 	void
 	releaseFid(SessionId session, styxe::Fid fid) noexcept;
 
-	size_t size() const noexcept { return _locks.size(); }
+	size_t size() const noexcept { return _totalLocks; }
 
 private:
+	struct FidKey {
+		SessionId	session;
+		styxe::Fid	fid;
+
+		constexpr bool operator== (FidKey const&) const noexcept = default;
+	};
+
+	struct FidKeyHash {
+		size_t operator() (FidKey key) const noexcept {
+			return std::hash<SessionId>{}(key.session) ^ (std::hash<styxe::Fid>{}(key.fid) * 2654435761U);
+		}
+	};
+
+	static Solace::uint64
+	nodeKey(kasofs::INode::Id id) noexcept { return (Solace::uint64{id.gen} << 32) | id.index; }
+
 	size_t
 	countOf(SessionId session) const noexcept;
 
-	std::vector<Lock>	_locks;
-	SessionId			_nextSession{1};
+	void
+	decrementSessionCount(SessionId session, size_t count) noexcept;
+
+	Result<void>
+	releaseIn(std::vector<Lock>& locks, Range range, Owner const& owner, size_t maxLocks, bool eraseEmpty);
+
+	std::unordered_map<Solace::uint64, std::vector<Lock>>		_byNode;
+	std::unordered_map<SessionId, size_t>						_sessionCounts;
+	std::unordered_map<FidKey, std::vector<Solace::uint64>, FidKeyHash>	_fidNodes;
+	size_t														_totalLocks{0};
+	SessionId													_nextSession{1};
 };
 
 }  // namespace impl

@@ -51,14 +51,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>  // std::memcpy
-#include <deque>
 #include <functional>
 #include <memory>  // std::unique_ptr
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>  // std::to_underlying
 #include <variant>
 #include <vector>
@@ -189,13 +187,6 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		bool isRoot() const noexcept { return nodeId == parentId; }
 	};
 
-	/// Nodes of a mounted tree, such as files on a disk, are only known to the VFS while something holds them.
-	struct HeldEntry {
-		FidEntry			entry;
-		kasofs::Vfs::Hold	node{};
-		kasofs::Vfs::Hold	parent{};
-	};
-
 	/// How far a client has read the listing of a directory: the bytes it was sent, and the entry that comes next.
 	struct ListingPosition {
 		Solace::uint64	bytes{0};
@@ -209,6 +200,16 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		ListingPosition		listing{};
 
 		bool isDirectory() const noexcept { return kind == kasofs::NodeKind::Directory; }
+	};
+
+	/// Nodes of a mounted tree, such as files on a disk, are only known to the VFS while something holds them.
+	/// Opened file is declared after the holds so it is closed before the holds are released.
+	struct HeldEntry {
+		FidEntry					entry;
+		kasofs::Vfs::Hold			node{};
+		kasofs::Vfs::Hold			parent{};
+		std::optional<OpenedFile>	opened{};
+		bool						removeOnClunk{false};
 	};
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
@@ -270,8 +271,6 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 			_feed->unwatch(fid);
 		}
 		locks().releaseFid(_lockSession, fid);
-		_openedNodes.erase(fid);
-		_removeOnClunk.erase(fid);
 		_fidToEntry.erase(fid);
 	}
 
@@ -289,11 +288,16 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	/// Remove the file a fid names when the fid is clunked: the fid was opened with ORCLOSE.
 	void
-	removeOnClunk(styxe::Fid fid) {
-		_removeOnClunk.insert(fid);
+	removeOnClunk(styxe::Fid fid) noexcept {
+		if (auto const it = _fidToEntry.find(fid); it != _fidToEntry.end()) {
+			it->second.removeOnClunk = true;
+		}
 	}
 
-	bool isRemovedOnClunk(styxe::Fid fid) const noexcept { return _removeOnClunk.contains(fid); }
+	bool isRemovedOnClunk(styxe::Fid fid) const noexcept {
+		auto const it = _fidToEntry.find(fid);
+		return it != _fidToEntry.end() && it->second.removeOnClunk;
+	}
 
 	/// Current name of the link a fid was reached by, or none if the link was removed. The root is named "/".
 	Solace::Optional<Solace::StringView>
@@ -310,18 +314,20 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	}
 
 
-	auto addOpened(styxe::Fid fid, kasofs::File&& file, kasofs::NodeKind kind) {
-		return _openedNodes.try_emplace(fid, OpenedFile{Solace::mv(file), kind}).first;
+	void addOpened(styxe::Fid fid, kasofs::File&& file, kasofs::NodeKind kind) noexcept {
+		if (auto const it = _fidToEntry.find(fid); it != _fidToEntry.end() && !it->second.opened) {
+			it->second.opened.emplace(OpenedFile{Solace::mv(file), kind});
+		}
 	}
 
 	Solace::Optional<OpenedFile*>
 	findOpened(styxe::Fid fid) noexcept {
-		auto it = _openedNodes.find(fid);
-		if (it == _openedNodes.end()) {
+		auto const it = _fidToEntry.find(fid);
+		if (it == _fidToEntry.end() || !it->second.opened) {
 			return Solace::none;
 		}
 
-		return { &(it->second) };
+		return {&*it->second.opened};
 	}
 
 private:
@@ -336,8 +342,6 @@ private:
 
 	// Cache
 	std::unordered_map<styxe::Fid, HeldEntry>		_fidToEntry;
-	std::unordered_map<styxe::Fid, OpenedFile>	_openedNodes;
-	std::unordered_set<styxe::Fid>					_removeOnClunk;
 
 	ChangeHub::Attachment							_attachment;
 	std::unique_ptr<ChangeFeed>						_feed;
@@ -449,6 +453,7 @@ struct RequestSlot {
 		response = {};
 		work.reset();
 		priorWrite = nullptr;
+		nextToSend = nullptr;
 		largeRequest.giveBack();
 		largeResponse.giveBack();
 	}
@@ -464,6 +469,7 @@ struct RequestSlot {
 	std::atomic<bool>		isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	std::optional<FileWork> work{};				 //!< Only the worker uses the content and pipe until completion
 	RequestSlot*			priorWrite{nullptr};  //!< Previous outstanding write, for writes and fsyncs only
+	RequestSlot*			nextToSend{nullptr};  //!< Intrusive FIFO link for queued responses
 	ReservedMemory			ownMemory{};  //!< Of the slot itself. The first one is counted with its session
 	HandlerStorage			resultStorage;  //!< The worker has to be able to tell that it is done, even without memory
 };
@@ -532,7 +538,7 @@ struct AsyncSessionBase
 
 	/// Names of the owners of files.
 	OwnerNames&
-	ownerNames() noexcept { return _ownerNames; }
+	ownerNames() noexcept { return server().ownerNames(); }
 
 	/// The read of news that waits.
 	std::optional<NewsWait>&
@@ -632,7 +638,6 @@ protected:
 	Server::BaseConfig		_config;
 
 	ClientRecord			_client{};
-	OwnerNames				_ownerNames{};
 
 	/// State of the session:
 	SessionHandler			_protocolHandler;
@@ -1023,7 +1028,7 @@ protected:
 			return;
 		}
 
-		auto const isIdle = (_workCount == 0 && _responses.empty());
+		auto const isIdle = (_workCount == 0 && !_firstResponse);
 		expectWithin(_receiveDeadline, untilAttached(!isAttached() ? _config.requestTimeout
 														: isIdle ? _config.idleTimeout : NoDeadline));
 	}
@@ -1300,8 +1305,11 @@ protected:
 	void sendResponse(RequestSlot& slot) {
 		slot.state = RequestSlot::State::Sending;
 		slot.largeRequest.giveBack();
-		_responses.push_back(&slot);
-		if (_responses.size() == 1) {
+		slot.nextToSend = nullptr;
+		auto const wasEmpty = (_firstResponse == nullptr);
+		(_lastResponse ? _lastResponse->nextToSend : _firstResponse) = &slot;
+		_lastResponse = &slot;
+		if (wasEmpty) {
 			writeResponse();
 		}
 
@@ -1338,7 +1346,7 @@ protected:
 
 	/// Send the first of the responses, whole, then the next one. A large one waits for its turn. @see SendGate
 	void writeResponse() {
-		auto const& slot = *_responses.front();
+		auto const& slot = *_firstResponse;
 		auto const isLarge = slot.response.size() > SmallMessageSize || (slot.work && slot.work->piped);
 		if (isLarge && isRemote() && !server().sendGate()->enter(shared_from_this())) {
 			return;  // No deadline: it is not the client who takes time
@@ -1364,7 +1372,7 @@ protected:
 
 	void beginResponse() {
 		expectWithin(_sendDeadline, untilAttached(_config.requestTimeout));
-		auto& slot = *_responses.front();
+		auto& slot = *_firstResponse;
 		if (slot.work && slot.work->piped) {
 			constexpr auto PrefixSize = styxe::ReadResponsePrefix::capacity();
 			_largeResponse			  = {slot.response.slice(0, PrefixSize), &*slot.work->piped,
@@ -1478,9 +1486,13 @@ protected:
 			acknowledgeAtOnce(socketOf(_channel).native_handle());
 		}
 		server().sendGate()->onWritten(*this);
-		_responses.front()->release();
-		_responses.pop_front();
-		if (!_responses.empty()) {
+		auto* const sent = _firstResponse;
+		_firstResponse = sent->nextToSend;
+		if (!_firstResponse) {
+			_lastResponse = nullptr;
+		}
+		sent->release();
+		if (_firstResponse) {
 			writeResponse();
 		}
 
@@ -1501,7 +1513,8 @@ private:
 	BufferUse						_bufferUse{BufferUse::Request};
 	styxe::MessageHeader			_bufferHeader{};  //!< Only used while the pool holds this session as a receiver
 
-	std::deque<RequestSlot*>	_responses;  //!< To send, in this order. The first one is being sent
+	RequestSlot*			_firstResponse{nullptr};  //!< To send, in this order. The first one is being sent
+	RequestSlot*			_lastResponse{nullptr};
 	PipedMessage			_largeResponse{};  //!< What is left of the first one, if it is large or in a pipe
 	bool					_isThreadSending{false};  //!< Another thread uses the socket and the large response
 	OperationStorage		_receiveStorage;  //!< For the handshake, and then for what receives

@@ -128,11 +128,9 @@ SendGate::endFinished() noexcept {
 	}
 
 	_checkedAt = now;
-	for (size_t i = 0; i < MaxTurns; ++i) {
+	for (auto active = ~_free; active != 0; active &= active - 1) {
+		auto const i = static_cast<size_t>(std::countr_zero(active));
 		auto const bit = uint64{1} << i;
-		if (_free & bit) {
-			continue;
-		}
 
 		auto const& turn = _turns[i];
 		auto const sender = turn.sender.lock();
