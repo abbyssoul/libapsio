@@ -123,6 +123,22 @@ passes on each line with its level. Without one, nothing is logged.
 - **Clients choose some of the text**, such as the name they attach with. Its length is limited, and control characters
   are replaced, so that nobody can forge a line.
 
+## Metrics
+
+The application can also implement `apsio::MetricsSink`, in [metrics.hpp](../include/apsio/metrics.hpp). It is told of
+each request once its answer is sent, with its type and how long each part took, of each TLS handshake, and of clients
+who come, are refused or fail. Without one, nothing is measured, and the clock is not read.
+
+- **The same rule as for the log:** it is called by the thread that serves all clients, so it must not wait.
+- **A request begins when it has arrived whole.** While it waits for memory for a large message, that is counted apart,
+  as `memoryWait`. It ends when the system took the last byte of its answer, so a client that receives slowly makes it
+  longer. Look at the time on the thread for files to judge the disk, not at the total.
+- **Queues are counted, not reported.** `Server::takeStats` tells how many sessions there are, what waits for threads,
+  memory or its turn, and the most since it was last asked. Call it on the thread of the server, and from one place
+  only, as it begins the peaks anew.
+- **Reads of news about changes are left out.** They wait until something changes, which can take days.
+- **A connection that a gateway handed over is not a handshake** of the server that gets it. The gateway counts it.
+
 ## Listening
 
 `Server::listen` validates the endpoint, binds it and starts to accept connections. A TCP port is a decimal number up

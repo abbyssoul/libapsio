@@ -9,6 +9,7 @@ set(SOURCE_FILES
     hostAccounts.cpp
     lockTable.cpp
     log.cpp
+    metrics.cpp
     buffers.cpp
     pipes.cpp
     protocolConvert.cpp

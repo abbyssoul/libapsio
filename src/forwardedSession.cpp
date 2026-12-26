@@ -62,6 +62,7 @@ ForwardedSession::ForwardedSession(TlsSocket&& client,
 								   MemoryResource&& responses,
 								   ReservedMemory&& ownMemory)
 	: Session{server, mv(authPolicy), observer}
+	, _metrics{server.metrics()}
 	, _client{mv(client)}
 	, _backend{server.iocontext()}
 	, _deadline{server.iocontext()}
@@ -114,13 +115,19 @@ ForwardedSession::start() {
 	}
 
 	expectProgress();
-	_client.asyncAccept(completion(_requestsStorage, [this](asio::error_code const& ec) {
+	auto const begun = std::chrono::steady_clock::now();
+	_client.asyncAccept(completion(_requestsStorage, [this, begun](asio::error_code const& ec) {
 		if (_isTerminated) {
 			return;
 		}
 		if (ec) {
-			terminate("handshake", ec);
+			logEnd("handshake", ec);
+			count(ClientEvent::HandshakeFailed);
+			terminate();
 			return;
+		}
+		if (_metrics) {
+			_metrics->onHandshake(std::chrono::steady_clock::now() - begun);
 		}
 
 		_client.identifyPeer();
@@ -135,6 +142,7 @@ ForwardedSession::connect() {
 	_backendPath = _directory + '/' + user;
 	if (!isSocketName(user) || _backendPath.size() > MaxSocketPathLength) {
 		log().warning("Forwarding refused: a user can not have this name");
+		count(ClientEvent::Failed);
 		terminate();
 		return;
 	}
@@ -147,6 +155,7 @@ ForwardedSession::connect() {
 		}
 		if (ec) {
 			log().warning("Forwarding refused: user '{}' has no server at '{}': {}", _client.user(), _backendPath, ec);
+			count(ClientEvent::Failed);
 			terminate();
 			return;
 		}
@@ -308,15 +317,27 @@ void
 ForwardedSession::recheckPeer(TlsContext const& credentials) {
 	if (!_isTerminated && !_client.isAcceptedBy(credentials)) {
 		log().warning("Forwarding ended: the certificate of '{}' is not accepted any more", _client.user());
+		count(ClientEvent::Failed);
 		terminate();
 	}
 }
 
 
+bool
+ForwardedSession::logEnd(char const* activity, asio::error_code const& ec) const {
+	if (ec == asio::error::eof || ec == asio::error::operation_aborted || TlsSocket::isEndOfStream(ec)) {
+		return false;
+	}
+
+	log().warning("Forwarding ended: {}: {}", activity, ec);
+	return true;
+}
+
+
 void
 ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
-	if (ec != asio::error::eof && ec != asio::error::operation_aborted && !TlsSocket::isEndOfStream(ec)) {
-		log().warning("Forwarding ended: {}: {}", activity, ec);
+	if (logEnd(activity, ec)) {
+		count(ec == asio::error::timed_out ? ClientEvent::TimedOut : ClientEvent::Failed);
 	}
 	terminate();
 }
@@ -325,6 +346,7 @@ ForwardedSession::terminate(char const* activity, asio::error_code const& ec) {
 void
 ForwardedSession::endWithoutMemory() {
 	log().error("Forwarding ended: no memory");
+	count(ClientEvent::NoMemory);
 	terminate();
 }
 

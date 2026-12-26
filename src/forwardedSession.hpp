@@ -113,10 +113,22 @@ private:
 	void expectProgress();
 	void cancelDeadline();
 
+	/// Log why the session ends, unless that is usual. @return Whether it was logged.
+	bool logEnd(char const* activity, asio::error_code const& ec) const;
+
 	void terminate(char const* activity, asio::error_code const& ec);
 
 	Log log() const noexcept { return Log{_server.log()}; }
 
+	/// Tell the application what happened to the client, if it wants to know.
+	void
+	count(ClientEvent event) const noexcept {
+		if (_metrics) {
+			_metrics->onClient(event);
+		}
+	}
+
+	MetricsSink*							_metrics;  //!< Or nullptr
 	TlsSocket								_client;
 	asio::local::stream_protocol::socket	_backend;
 	asio::steady_timer						_deadline;

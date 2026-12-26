@@ -211,6 +211,16 @@ struct LengthOnly final : public apsio::LogSink {
 };
 
 
+/// The server has to measure requests without allocating too.
+struct CountOnly final : public apsio::MetricsSink {
+	void onRequest(apsio::RequestReport const&) noexcept override { total += 1; }
+	void onHandshake(std::chrono::nanoseconds) noexcept override { total += 1; }
+	void onClient(apsio::ClientEvent) noexcept override { total += 1; }
+
+	size_t total{0};
+};
+
+
 /// A server on a thread of its own.
 struct TestServer {
 	TestServer(Environment& environment, Route route)
@@ -369,11 +379,13 @@ private:
 	kasofs::VfsId		_ram{0};
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0777}};
 	LengthOnly			_log;
+	CountOnly			_metrics;
 	asio::io_context	_iocontext;
 	asio::thread_pool	_files{1};
 	asio::thread_pool	_sends{1};
 	apsio::SimpleServer _server{_iocontext, _vfs, getSystemHeapMemoryManager(),
-								apsio::Workers{_files.get_executor(), _sends.get_executor()}, &_log};
+								apsio::Workers{_files.get_executor(), _sends.get_executor()}, &_log,
+								&_metrics};
 	std::shared_ptr<apsio::Server::ConnectionListener> _listener;
 	std::jthread									   _thread;
 };

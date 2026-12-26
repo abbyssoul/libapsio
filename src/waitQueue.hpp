@@ -21,6 +21,8 @@
 #ifndef APSIO_SRC_WAITQUEUE_HPP
 #define APSIO_SRC_WAITQUEUE_HPP
 
+#include "levels.hpp"
+
 #include <solace/utils.hpp>  // mv
 
 #include <memory>
@@ -50,11 +52,15 @@ struct WaitQueue {
 	bool empty() const noexcept { return !_first; }
 	T* front() const noexcept { return _first.get(); }
 
+	/// How many wait. @see LevelCounter::take
+	Level takeSize() noexcept { return _size.take(); }
+
 	void push(std::shared_ptr<T> item) noexcept {
 		item->_isWaiting = true;
 		auto* const last = item.get();
 		(_last ? _last->_nextWaiting : _first) = Solace::mv(item);
 		_last = last;
+		_size.add();
 	}
 
 	std::shared_ptr<T> pop() noexcept {
@@ -64,12 +70,14 @@ struct WaitQueue {
 			_last = nullptr;
 		}
 		first->_isWaiting = false;
+		_size.remove();
 		return first;
 	}
 
 private:
 	std::shared_ptr<T>	_first{};
 	T*					_last{nullptr};
+	LevelCounter		_size{};
 };
 
 }  // namespace apsio::impl

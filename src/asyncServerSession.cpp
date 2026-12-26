@@ -570,6 +570,9 @@ protected:
 
 		logAuthDecision(Log{_server.log()}, claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
+			if (auto* const metrics = _server.metrics()) {
+				metrics->onClient(ClientEvent::LoginDenied);
+			}
 			countFailure(!hadFailed);
 			return responseNAK(GenericError::ACCES, "attach");
 		}
@@ -2580,6 +2583,7 @@ AsyncSessionBase::finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWo
 void
 AsyncSessionBase::endWithoutMemory() {
 	runsOutOfMemory([this]() { logError(makeError(GenericError::NOMEM, "session")); });
+	count(ClientEvent::NoMemory);
 	terminate();
 }
 
@@ -2593,6 +2597,61 @@ AsyncSessionBase::logError(asio::error_code const& ec) const {
 void
 AsyncSessionBase::logError(Error const& ec) const {
 	log().warning("Session error: {}. Session will be closed", ec);
+}
+
+
+void
+AsyncSessionBase::countEnd(Error const& reason) const noexcept {
+	if (!_metrics) {
+		return;
+	}
+
+	count(reason == makeError(SystemErrors::TIMEDOUT, "")  ? ClientEvent::TimedOut
+		  : reason == makeError(GenericError::NOMEM, "") ? ClientEvent::NoMemory
+														 : ClientEvent::Failed);
+}
+
+
+void
+AsyncSessionBase::reportRequest(RequestSlot const& slot) const noexcept {
+	auto const& timing = slot.timing;
+	if (!_metrics || !timing.isMeasured) {
+		return;
+	}
+
+	auto const now	  = RequestTiming::Clock::now();
+	auto	   report = RequestReport{
+		.type		= timing.type,
+		.usedThread = timing.usedThread,
+		.total		= now - timing.arrived,
+		.sending	= now - timing.ready,
+		.memoryWait = timing.memoryWait,
+	};
+	if (timing.usedThread) {
+		report.queued = timing.begun - timing.handedOver;
+		report.worked = timing.done - timing.begun;
+	}
+
+	// The answer was written by this server, so it is well-formed
+	auto reader = ByteReader{slot.response};
+	auto const header = styxe::parseMessageHeader(reader);
+	if (header) {
+		auto const type = (*header).type;
+		auto const isRead = type == styxe::messageCodeOf<styxe::Response::Read>()
+				|| type == styxe::messageCodeOf<styxe::_9P2000E::Response::ShortRead>();
+		auto const isWrite = type == styxe::messageCodeOf<styxe::Response::Write>()
+				|| type == styxe::messageCodeOf<styxe::_9P2000E::Response::ShortWrite>();
+		if (isRead || isWrite) {  // Both begin with the number of bytes
+			auto size = styxe::size_type{0};
+			if (reader.readLE(size)) {
+				(isRead ? report.bytesRead : report.bytesWritten) = size;
+			}
+		}
+		report.isError = type == styxe::messageCodeOf<styxe::Response::Error>()
+				|| type == styxe::messageCodeOf<styxe::_9P2000L::Response::LError>();
+	}
+
+	_metrics->onRequest(report);
 }
 
 

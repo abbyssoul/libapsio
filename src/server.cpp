@@ -40,7 +40,7 @@ static_assert(std::is_move_constructible_v<Server::Config>);
 
 
 Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers,
-			   LogSink* log)
+			   LogSink* log, MetricsSink* metrics)
 	: _iocontext{iocontext}
 	, _memManager{memManager}
 	, _vfs{vfs}
@@ -52,7 +52,23 @@ Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& mem
 	, _ownerNames{std::make_shared<impl::OwnerNames>()}
 	, _workers{mv(workers)}
 	, _log{log}
+	, _metrics{metrics}
+	, _levels{std::make_shared<impl::Levels>()}
 {}
+
+
+ServerStats
+Server::takeStats() noexcept {
+	return {
+		.sessions	   = _levels->sessions,
+		.fileWork	   = _levels->fileWork.take(),
+		.sendWork	   = _levels->sendWork.take(),
+		.waitForMemory = _buffers->takeWaiting(),
+		.waitForTurn   = _sendGate->takeWaiting(),
+		.memoryUsed	   = _memManager.size() - _buffers->idleSize() + _buffers->reservedSize(),
+		.memoryLimit   = _memManager.capacity(),
+	};
+}
 
 
 apsio::Result<std::shared_ptr<Server::ConnectionListener>>

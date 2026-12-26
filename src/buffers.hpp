@@ -160,6 +160,9 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	/// Number of buffers that are in use.
 	size_t lentCount() const noexcept { return _lentCount; }
 
+	/// Number of sessions that wait for a buffer. @see LevelCounter::take
+	Level takeWaiting() noexcept { return _waiting.takeSize(); }
+
 private:
 	friend struct LentBuffer;
 	friend struct ReservedMemory;

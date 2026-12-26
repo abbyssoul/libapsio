@@ -27,6 +27,7 @@
 #include "pipes.hpp"
 #include "hostUser.hpp"
 #include "recordedLog.hpp"
+#include "recordedMetrics.hpp"
 #include "sendGate.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
@@ -333,7 +334,7 @@ struct TestTls : public ::testing::Test {
 		: _apsio{_iocontext, _vfs, getSystemHeapMemoryManager(),
 				 Workers{_threads.get_executor(),
 						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}},
-				 &_log}
+				 &_log, &_metrics}
 	{}
 
 	void SetUp() override {
@@ -425,6 +426,7 @@ struct TestTls : public ::testing::Test {
 	pki::Identity		_server{makeServer(_serverAuthority)};
 
 	RecordedLog			_log;
+	RecordedMetrics		_metrics;
 	asio::io_context	_iocontext;
 	kasofs::Vfs			_vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0777}};
 	asio::thread_pool	_threads{4};
@@ -468,6 +470,21 @@ TEST_F(TestTls, logTellsWhyClientsAreRefused) {
 
 	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));
 	EXPECT_TRUE(_log.has(LogLevel::Warning, "TLS: certificate refused: "));
+}
+
+TEST_F(TestTls, handshakesAreReported) {
+	listen();
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+	ASSERT_EQ(1U, _metrics.handshakes.size());
+	EXPECT_GT(_metrics.handshakes[0].count(), 0);
+	EXPECT_LT(_metrics.handshakes[0], std::chrono::seconds{10});
+	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
+
+	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));
+	EXPECT_EQ(1U, _metrics.handshakes.size());
+	EXPECT_EQ(1, _metrics.count(ClientEvent::HandshakeFailed));
+	EXPECT_EQ(2, _metrics.count(ClientEvent::Connected));
+	EXPECT_EQ(0, _metrics.count(ClientEvent::Failed));  // It is counted once
 }
 
 TEST_F(TestTls, rootNeedsPermission) {
@@ -1183,12 +1200,15 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	listen();
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor(_me), "root"));  // By the server of the user
+	EXPECT_EQ(2U, _metrics.handshakes.size());
+	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
 
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("other"), _me));
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("../sockets/" + _me), _me));
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor("./" + _me), _me));
 	EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(std::string(150, 'x')), _me));
 	EXPECT_EQ(Outcome::NoSession, attachWith(pki::issue(userSpec(_me)), _me));  // Signed by itself
+	EXPECT_EQ(1, _metrics.count(ClientEvent::HandshakeFailed));  // Only this one: the others have a valid certificate
 	EXPECT_EQ(Outcome::NoSession, connect(nullptr).attach(_me));
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
 }

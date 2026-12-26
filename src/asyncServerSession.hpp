@@ -25,6 +25,7 @@
 #include "changeFeed.hpp"
 #include "handlerStorage.hpp"
 #include "hostAccounts.hpp"
+#include "levels.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
 #include "protocolConvert.hpp"
@@ -436,6 +437,7 @@ struct RequestSlot {
 	/// The request is done. Whatever it has borrowed goes back.
 	void release() noexcept {
 		state = State::Free;
+		timing.isMeasured = false;
 		response = {};
 		work.reset();
 		priorWrite = nullptr;
@@ -457,6 +459,7 @@ struct RequestSlot {
 	RequestSlot*			priorWrite{nullptr};  //!< Previous outstanding write, for writes and fsyncs only
 	RequestSlot*			nextToSend{nullptr};  //!< Intrusive FIFO link for queued responses
 	ReservedMemory			ownMemory{};  //!< Of the slot itself. The first one is counted with its session
+	RequestTiming			timing{};
 	HandlerStorage			resultStorage;  //!< The worker has to be able to tell that it is done, even without memory
 };
 
@@ -482,6 +485,8 @@ struct AsyncSessionBase
 		, _protocolHandler{UnversionedSessionHandler{config.maxMessageSize}}
 		, _changes{server.changes()}
 		, _sendGate{server.sendGate()}
+		, _metrics{server.metrics()}
+		, _levels{server.levels()}
 	{
 		_slots.emplace_back(std::make_unique<RequestSlot>(Solace::mv(inBuffer), Solace::mv(outBuffer)));
 	}
@@ -498,6 +503,18 @@ struct AsyncSessionBase
 	void logError(Error const& ec) const;
 
 	void logHeader(styxe::MessageHeader const& header, const char* dirGlyph) const;
+
+	/// Tell the application what happened to the client, if it wants to know.
+	void
+	count(ClientEvent event) const noexcept {
+		if (_metrics) {
+			_metrics->onClient(event);
+		}
+	}
+
+	/// Tell it that the session ends by an error.
+	void
+	countEnd(Error const& reason) const noexcept;
 
 	virtual void start();
 
@@ -560,6 +577,10 @@ protected:
 	/// Write the response of a request whose work is done. It is an error if there can not be one.
 	Result<Solace::MemoryView>
 	finishRequest(RequestSlot& slot, FileWork::Reply reply, FileWork::Outcome&& outcome);
+
+	/// Tell the application about a request that was answered, if it was measured.
+	void
+	reportRequest(RequestSlot const& slot) const noexcept;
 
 	/// Write the answer to the read of news that waits. False if there is nothing to send, or not yet.
 	Result<bool>
@@ -636,6 +657,8 @@ protected:
 	RequestSlot					_newsSlot{Solace::MemoryResource{}, Solace::MemoryResource{}};
 	std::weak_ptr<ChangeHub>	_changes;  //!< Gone with the server
 	std::weak_ptr<SendGate>		_sendGate;  //!< Gone with the server
+	MetricsSink*				_metrics;  //!< Or nullptr
+	std::shared_ptr<Levels>		_levels;  //!< Not gone with the server
 	ReservedMemory				_ownMemory{};
 
 	/// Storage buffer to read inbound fixed-size message header
@@ -767,6 +790,10 @@ protected:
 		}
 	}
 
+	/// Whether the handshake is that of TLS. A gateway only says whether it hands a connection over.
+	static constexpr bool HasTlsHandshake =
+		HasHandshake<Socket> && !requires(Socket& socket) { socket.isHandedOver(); };  // NOLINT(readability/braces)
+
 	using Timeout = std::chrono::milliseconds;
 	static constexpr Timeout NoDeadline{0};
 
@@ -833,12 +860,14 @@ protected:
 
 	void terminate(Error const& ec) {
 		logError(ec);
+		countEnd(ec);
 		terminate();
 	}
 
 	void terminate(asio::error_code const& ec) {
 		if (!isUsualEnd(ec)) {
 			logError(ec);
+			count(ClientEvent::Failed);
 		}
 		terminate();
 	}
@@ -876,11 +905,24 @@ protected:
 	/// Agree on keys and verify the client. There is no 9P before that.
 	void doHandshake() {
 		expectWithin(_receiveDeadline, untilAttached(_config.requestTimeout));
-		_channel.asyncAccept(completion(_receiveStorage, [this](asio::error_code const& ec) {
+		auto const begun = std::chrono::steady_clock::now();
+		_channel.asyncAccept(completion(_receiveStorage, [this, begun](asio::error_code const& ec) {
 			if (_isTerminated) {
 				return;
 			}
-			if (ec) {
+			if constexpr (HasTlsHandshake) {
+				if (ec) {
+					if (!isUsualEnd(ec)) {
+						logError(ec);
+					}
+					count(ClientEvent::HandshakeFailed);
+					terminate();
+					return;
+				}
+				if (_metrics) {
+					_metrics->onHandshake(std::chrono::steady_clock::now() - begun);
+				}
+			} else if (ec) {
 				terminate(ec);
 				return;
 			}
@@ -1006,6 +1048,9 @@ protected:
 	void borrowBuffer(size_t size, styxe::MessageHeader header, BufferUse use) {
 		_bufferHeader = header;
 		_bufferUse	  = use;
+		if (_metrics) {
+			_bufferWantedAt = RequestTiming::Clock::now();
+		}
 		server().buffers().take(size, shared_from_this());
 	}
 
@@ -1019,6 +1064,9 @@ protected:
 			return;
 		}
 
+		if (_metrics) {
+			_receiving->timing.memoryWait += RequestTiming::Clock::now() - _bufferWantedAt;
+		}
 		guarded(shared_from_this(), [&]() {
 			if (_bufferUse == BufferUse::Request) {
 				_receiving->largeRequest = maybeBuffer.moveResult();
@@ -1032,6 +1080,9 @@ protected:
 
 	void readPayload(styxe::MessageHeader header) {
 		expectWithin(_receiveDeadline, untilAttached(NoDeadline));  // It is not the client who takes time for a buffer
+		if (_metrics) {
+			_receiving->timing = {};
+		}
 		if (header.payloadSize() > SmallMessageSize) {
 			borrowBuffer(header.payloadSize(), header, BufferUse::Request);
 		} else {
@@ -1052,6 +1103,12 @@ protected:
 			}
 
 			expectWithin(_receiveDeadline, NoDeadline);
+			if (_metrics) {	 // It would have arrived earlier if it had not waited for memory
+				auto& timing	  = _receiving->timing;
+				timing.isMeasured = true;
+				timing.type		  = header.type;
+				timing.arrived	  = RequestTiming::Clock::now() - timing.memoryWait;
+			}
 			if (header.type == std::to_underlying(styxe::MessageType::TVersion) && _workCount > 0) {
 				// A new session begins: nothing of the old one may happen after that
 				abandonWork();
@@ -1193,9 +1250,19 @@ protected:
 		if (!_workGuard) {
 			_workGuard.emplace(server().iocontext().get_executor());
 		}
+		if (slot.timing.isMeasured) {
+			slot.timing.usedThread = true;
+			slot.timing.handedOver = RequestTiming::Clock::now();
+		}
 
 		auto job = [self = shared_from_this(), this, &slot, &iocontext = server().iocontext()]() mutable {
+			if (slot.timing.isMeasured) {
+				slot.timing.begun = RequestTiming::Clock::now();
+			}
 			auto outcome = Solace::mv(*slot.work).run(slot.isAbandoned);
+			if (slot.timing.isMeasured) {
+				slot.timing.done = RequestTiming::Clock::now();
+			}
 			postWithin(slot.resultStorage, iocontext,
 					   guarded(Solace::mv(self), [this, &slot, outcome = Solace::mv(outcome)]() mutable {
 						   onWorkDone(slot, Solace::mv(outcome));
@@ -1204,6 +1271,7 @@ protected:
 
 		try {
 			asio::post(server().workers().files, Solace::mv(job));
+			_levels->fileWork.add();
 		} catch (std::exception const&) {
 			slot.release();  // No worker took ownership of the operation.
 			terminate(makeError(Solace::GenericError::AGAIN, "no threads for files"));
@@ -1224,6 +1292,7 @@ protected:
 	}
 
 	void onWorkDone(RequestSlot& slot, FileWork::Outcome&& outcome) {
+		_levels->fileWork.remove();
 		// Tell watchers before confirming a write. Even a failed write can have changed the file.
 		if (auto const& written = slot.work->written) {
 			tellOfWrite(*written, _isTerminated);
@@ -1271,6 +1340,9 @@ protected:
 	/// Send a response after those that are to be sent already, and then the ones that wait for it.
 	void sendResponse(RequestSlot& slot) {
 		slot.state = RequestSlot::State::Sending;
+		if (slot.timing.isMeasured) {
+			slot.timing.ready = RequestTiming::Clock::now();
+		}
 		slot.largeRequest.giveBack();
 		slot.nextToSend = nullptr;
 		auto const wasEmpty = (_firstResponse == nullptr);
@@ -1408,6 +1480,7 @@ protected:
 
 			postWithin(_sendStorage, guard.get_executor().context(), guarded(Solace::mv(self), [this, ec]() {
 				_isThreadSending = false;
+				_levels->sendWork.remove();
 				if (_isTerminated) {
 					asio::error_code ignored;
 					_channel.close(ignored);
@@ -1420,6 +1493,7 @@ protected:
 		_isThreadSending = true;
 		try {
 			asio::post(server().workers().sends, Solace::mv(job));
+			_levels->sendWork.add();
 		} catch (std::exception const&) {
 			_isThreadSending = false;
 			terminate(makeError(Solace::GenericError::AGAIN, "no threads to send"));
@@ -1458,6 +1532,7 @@ protected:
 		if (!_firstResponse) {
 			_lastResponse = nullptr;
 		}
+		reportRequest(*sent);
 		sent->release();
 		if (_firstResponse) {
 			writeResponse();
@@ -1479,6 +1554,7 @@ private:
 	bool					_isAwaitingRequest{false};  //!< Nothing of the next request has arrived
 	BufferUse						_bufferUse{BufferUse::Request};
 	styxe::MessageHeader			_bufferHeader{};  //!< Only used while the pool holds this session as a receiver
+	RequestTiming::Clock::time_point	_bufferWantedAt{};
 
 	RequestSlot*			_firstResponse{nullptr};  //!< To send, in this order. The first one is being sent
 	RequestSlot*			_lastResponse{nullptr};

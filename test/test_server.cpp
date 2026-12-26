@@ -328,7 +328,8 @@ TEST_F(TestServer, goneClientsAreNoticed) {
 
 TEST_F(TestServer, endedSessionsAreForgotten) {
 	using List = impl::SessionList<int>;
-	auto list = std::make_shared<List>();
+	auto const levels = std::make_shared<impl::Levels>();
+	auto list = std::make_shared<List>(levels);
 	auto const first = std::make_shared<int>(1);
 	auto const second = std::make_shared<int>(2);
 	auto firstEntry = std::make_shared<List::Entry>(list);
@@ -337,6 +338,7 @@ TEST_F(TestServer, endedSessionsAreForgotten) {
 	firstEntry->setSession(first);
 	secondEntry->setSession(second);
 	EXPECT_EQ(3U, list->size());
+	EXPECT_EQ(3U, levels->sessions);
 	EXPECT_EQ((std::vector<std::shared_ptr<int>>{first, second}), list->hold());
 
 	unusedEntry.reset();
@@ -347,4 +349,5 @@ TEST_F(TestServer, endedSessionsAreForgotten) {
 
 	list.reset();  // The listener goes first
 	secondEntry.reset();
+	EXPECT_EQ(0U, levels->sessions);
 }

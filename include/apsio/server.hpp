@@ -19,6 +19,7 @@
 
 #include "types.hpp"
 #include "auth.hpp"
+#include "metrics.hpp"
 
 #include <kasofs/kasofs.hpp>
 #include <solace/dialstring.hpp>
@@ -84,6 +85,7 @@ struct TlsConfig {
 namespace impl {
 struct BufferPool;
 struct ChangeHub;
+struct Levels;
 struct LockTable;
 struct OwnerNames;
 struct PipePool;
@@ -372,9 +374,11 @@ public:
 	 * @param memManager Memory manager used for memory allocation.
 	 * @param workers Threads of the application to use. By default the one that runs the IO context does everything.
 	 * @param log Where to log to, or nullptr to log nothing. It has to outlive the IO context and the server.
+	 * @param metrics Who wants numbers about requests and clients, or nullptr to measure nothing. It has to live as long
+	 * as the log.
 	 */
 	Server(asio::io_context& iocontext, kasofs::Vfs& vfs, Solace::MemoryManager& memManager,
-		   Workers workers = {}, LogSink* log = nullptr);
+		   Workers workers = {}, LogSink* log = nullptr, MetricsSink* metrics = nullptr);
 
 	asio::io_context& iocontext() noexcept { return _iocontext; }
 	asio::io_context const& iocontext() const noexcept { return _iocontext; }
@@ -393,6 +397,18 @@ public:
 
 	/// The log of the application, or nullptr.
 	LogSink* log() const noexcept { return _log; }
+
+	/// Who wants numbers, or nullptr.
+	MetricsSink* metrics() const noexcept { return _metrics; }
+
+	/**
+	 * How busy this server is now. As with everything else, only its own thread can ask. It costs next to nothing, also
+	 * without a MetricsSink. The peaks are those since the last call, so there can only be one who asks.
+	 */
+	ServerStats takeStats() noexcept;
+
+	/// What the sessions of this server are busy with.
+	std::shared_ptr<impl::Levels> const& levels() const noexcept { return _levels; }
 
 	/// Buffers for large messages.
 	impl::BufferPool& buffers() noexcept { return *_buffers; }
@@ -438,6 +454,8 @@ private:
 	std::shared_ptr<impl::OwnerNames>	_ownerNames;
 	Workers								_workers;
 	LogSink*							_log;
+	MetricsSink*						_metrics;
+	std::shared_ptr<impl::Levels>		_levels;
 };
 
 }  // end of namespace apsio

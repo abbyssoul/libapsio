@@ -139,9 +139,14 @@ struct SessionList {
 		explicit Entry(std::shared_ptr<SessionList> list)
 			: _list{Solace::mv(list)}
 			, _place{_list->_sessions.emplace(_list->_sessions.end())}
-		{}
+		{
+			_list->_levels->sessions += 1;
+		}
 
-		~Entry() { _list->_sessions.erase(_place); }
+		~Entry() {
+			_list->_sessions.erase(_place);
+			_list->_levels->sessions -= 1;
+		}
 
 		Entry(Entry const&) = delete;
 		Entry& operator= (Entry const&) = delete;
@@ -152,6 +157,11 @@ struct SessionList {
 		std::shared_ptr<SessionList>								_list;  //!< It can outlive the listener
 		typename std::list<std::weak_ptr<SessionType>>::iterator	_place;
 	};
+
+	/// @param levels Counts the sessions of all listeners of a server.
+	explicit SessionList(std::shared_ptr<Levels> levels) noexcept
+		: _levels{Solace::mv(levels)}
+	{}
 
 	size_t size() const noexcept { return _sessions.size(); }
 
@@ -171,6 +181,7 @@ struct SessionList {
 
 private:
 	std::list<std::weak_ptr<SessionType>>	_sessions;
+	std::shared_ptr<Levels>					_levels;
 };
 
 
@@ -215,6 +226,7 @@ struct AsyncServer final :
 		, _transport{Solace::mv(transport)}
 		, _acceptor{_server.iocontext()}
 		, _retryTimer{_server.iocontext()}
+		, _sessions{std::make_shared<SessionList<SessionType>>(_server.levels())}
 	{
 	}
 
@@ -336,6 +348,7 @@ protected:
 		// The peer has left already
 		auto const isGone = (ec == asio::error::would_block || ec == asio::error::try_again);
 		if (ec && !isGone) {
+			count(isWithoutMemory ? ClientEvent::NoMemory : ClientEvent::AcceptFailed);
 			report(fromAsioError(ec));
 		}
 		if (!_acceptor.is_open()) {  // The observer has terminated this
@@ -369,6 +382,12 @@ protected:
 		}
 	}
 
+	void count(ClientEvent event) noexcept {
+		if (auto* const metrics = _server.metrics()) {
+			metrics->onClient(event);
+		}
+	}
+
 	void report(Error const& error) {
 		runsOutOfMemory([&]() { observer().onError(_boundTo, error); });
 	}
@@ -376,6 +395,7 @@ protected:
 	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
 	void startSession(Accepted&& peer) {
 		if (_sessions->size() >= _config.maxConnections) {  // The peer is dropped: its connection closes
+			count(ClientEvent::RefusedFull);
 			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
 			return;
 		}
@@ -384,12 +404,14 @@ protected:
 		auto entry = std::make_shared<typename SessionList<SessionType>::Entry>(_sessions);
 		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, entry);
 		if (!session) {
+			count(ClientEvent::NoMemory);
 			report(session.getError());
 			return;
 		}
 
 		entry->setSession(*session);
 		entry.reset();  // From now on it is the session's
+		count(ClientEvent::Connected);
 
 		// The observer comes first: a session can end as soon as it starts
 		guarded(*session, [&]() {
@@ -417,7 +439,7 @@ private:
 	asio::steady_timer			_retryTimer;
 	OperationStorage			_acceptStorage;  //!< For either: accepting, or waiting for the timer
 	Delay						_retryDelay{MinRetryDelay};
-	std::shared_ptr<SessionList<SessionType>>	_sessions{std::make_shared<SessionList<SessionType>>()};
+	std::shared_ptr<SessionList<SessionType>>	_sessions;
 
 	std::string					_address;
 	std::string					_service;

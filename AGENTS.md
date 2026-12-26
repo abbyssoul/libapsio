@@ -37,6 +37,8 @@ Apply them to library code, examples and tests. Keep changes local and require C
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
 - Log with `impl::Log`, see `src/log.hpp`, and never write to stderr or `std::clog`: when nobody read it, the server
   stopped for all clients. Limit the length of what a client chose, such as `{:.100}` for its name.
+- Measure with `RequestTiming`, see `src/levels.hpp`, and only if there is a `MetricsSink`. Every way in which a request
+  can end has to report it and to give back what it counted, or a queue seems to grow for ever.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after
   the writes before them. This is promised to clients in `docs/ordered-requests.md`. An unknown fid is an error reply, not ill-formed: a client that
   sends `walk` and what follows together can not know that the walk fails.

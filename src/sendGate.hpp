@@ -103,6 +103,9 @@ struct SendGate : public std::enable_shared_from_this<SendGate> {
 
 	size_t turnCount() const noexcept;
 
+	/// Number of sessions that wait for a turn. @see LevelCounter::take
+	Level takeWaiting() noexcept { return _waiting.takeSize(); }
+
 private:
 	struct Turn {
 		std::weak_ptr<Sender>	sender{};

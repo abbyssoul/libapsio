@@ -26,6 +26,7 @@
 #include "buffers.hpp"
 #include "hostUser.hpp"
 #include "recordedLog.hpp"
+#include "recordedMetrics.hpp"
 #include "tempDirectory.hpp"
 
 #if defined(__linux__)
@@ -785,6 +786,86 @@ TEST_F(TestSession, messagesAreLoggedIfWanted) {
 	EXPECT_TRUE(log.has(LogLevel::Debug, "RAttach"));
 
 	server.terminate();
+}
+
+
+TEST_F(TestSession, requestsAreReported) {
+	auto metrics = RecordedMetrics{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	listen(server, true);
+	{
+		auto client = connect();
+		createInRoot(client, "file");
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "file")));
+		ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
+		EXPECT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 0}, wrapMemory("hello", 5)})));
+		EXPECT_EQ("hel", readAll(client, 2, 3));
+		EXPECT_TRUE(isError(client.walk(RootFid, 3, "nothing")));
+		runServer();
+		EXPECT_EQ(1U, server.takeStats().sessions);
+	}
+	runServer();
+	EXPECT_EQ(0U, server.takeStats().sessions);
+
+	ASSERT_EQ(1U, metrics.of("TWrite").size());
+	EXPECT_EQ(5U, metrics.of("TWrite")[0].bytesWritten);
+	EXPECT_EQ(0U, metrics.of("TWrite")[0].bytesRead);
+	ASSERT_EQ(1U, metrics.of("TRead").size());
+	EXPECT_EQ(3U, metrics.of("TRead")[0].bytesRead);
+	EXPECT_EQ(0U, metrics.of("TRead")[0].bytesWritten);
+
+	auto const walks = metrics.of("TWalk");
+	ASSERT_EQ(3U, walks.size());
+	EXPECT_FALSE(walks[1].isError);
+	EXPECT_TRUE(walks[2].isError);
+	EXPECT_EQ(1U, metrics.of("TVersion").size());
+	for (auto const& report : metrics.requests) {
+		EXPECT_FALSE(report.usedThread);
+		EXPECT_GT(report.total.count(), 0);
+		EXPECT_LT(report.total, std::chrono::seconds{10});
+		EXPECT_GT(report.sending.count(), 0);
+		EXPECT_LE(report.sending, report.total);
+		EXPECT_EQ(0, report.memoryWait.count());
+	}
+
+	EXPECT_EQ((std::vector{ClientEvent::Connected}), metrics.events);  // That it leaves is nothing special
+	server.terminate();
+}
+
+
+TEST_F(TestSession, troubleWithClientsIsReported) {
+	auto metrics = RecordedMetrics{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	_config.maxConnections = 1;
+	_config.requestTimeout = std::chrono::milliseconds{50};
+	listen(server, true);
+	{
+		auto client = connectUnattached();
+		EXPECT_TRUE((Client{_iocontext, _socketPath}.isClosed()));
+		EXPECT_EQ(1, metrics.count(ClientEvent::RefusedFull));
+		EXPECT_FALSE(attachWith(client, styxe::kNoFID, "eve"));
+		EXPECT_EQ(1, metrics.count(ClientEvent::LoginDenied));
+		EXPECT_TRUE(client.isClosed());
+		EXPECT_EQ(1, metrics.count(ClientEvent::TimedOut));
+	}
+	{
+		auto client = connect();
+		byte const illFormed[] = {1, 0, 0, 0, 116, 1, 0};
+		client.send(wrapMemory(illFormed));
+		EXPECT_TRUE(client.isClosed());
+		EXPECT_EQ(1, metrics.count(ClientEvent::Failed));
+	}
+	EXPECT_EQ(2, metrics.count(ClientEvent::Connected));
+	EXPECT_EQ(6U, metrics.events.size());
+
+	server.terminate();
+}
+
+
+TEST_F(TestSession, requestsHaveNames) {
+	EXPECT_TRUE(requestName(100).equals("TVersion"));
+	EXPECT_TRUE(requestName(24).equals("Tgetattr"));  // 9P2000.L
+	EXPECT_TRUE(requestName(styxe::messageCodeOf<styxe::_9P2000E::Request::ShortRead>()).equals("TShortRead"));
 }
 
 
@@ -2749,6 +2830,151 @@ TEST_F(TestSlowDisk, flushIsAnsweredAfterItsRequest) {
 	EXPECT_TRUE(isAnswering(client));
 }
 
+TEST_F(TestSlowDisk, timesOnThreadsAreReported) {
+	constexpr auto Delay = std::chrono::milliseconds{20};
+	auto metrics = RecordedMetrics{};
+	auto thread = asio::thread_pool{1};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{thread.get_executor(), {}},
+							   nullptr, &metrics};
+	listen(server, true);
+	auto client = open();
+	EXPECT_EQ(0U, server.takeStats().fileWork.now);
+
+	beginRead(client, 1);
+	client.post(styxe::Request::Read{2, 2, 4});  // It has to wait for the only thread
+	runServer();
+	auto const busy = server.takeStats();
+	EXPECT_EQ(2U, busy.fileWork.now);
+	EXPECT_EQ(2U, busy.fileWork.peak);
+	std::this_thread::sleep_for(Delay);
+
+	_disk->release({1, 2});
+	EXPECT_EQ("1111", receiveData(client));
+	EXPECT_EQ("2222", receiveData(client));
+	runServer();
+	auto const idle = server.takeStats();
+	EXPECT_EQ(0U, idle.fileWork.now);
+	EXPECT_EQ(2U, idle.fileWork.peak);
+	EXPECT_EQ(0U, server.takeStats().fileWork.peak);
+
+	auto const reads = metrics.of("TRead");
+	ASSERT_EQ(2U, reads.size());
+	EXPECT_TRUE(reads[0].usedThread);
+	EXPECT_GE(reads[0].worked, Delay);
+	EXPECT_LT(reads[0].queued, reads[0].worked);
+	EXPECT_TRUE(reads[1].usedThread);
+	EXPECT_GE(reads[1].queued, Delay);
+	for (auto const& read : reads) {
+		EXPECT_GE(read.total, read.queued + read.worked + read.sending);
+	}
+
+	// Work of a client that has left still counts, until it is done
+	beginRead(client, 3);
+	server.terminate();
+	EXPECT_EQ(1U, server.takeStats().fileWork.now);
+	EXPECT_EQ(0U, server.takeStats().sessions);
+	_disk->release({3});
+	thread.join();
+	_iocontext.restart();
+	runServer();
+	EXPECT_EQ(0U, server.takeStats().fileWork.now);
+	EXPECT_EQ(2U, metrics.of("TRead").size());  // Nobody got an answer
+}
+
+TEST_F(TestSlowDisk, waitingForMemoryIsReported) {
+	constexpr auto Delay = std::chrono::milliseconds{20};
+	static auto memory = MemoryManager{LargeMessageSize};
+	auto metrics = RecordedMetrics{};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}, nullptr, &metrics};
+	listen(server, true);
+	auto first = openLarge();
+	auto second = openLarge();
+	auto const before = server.takeStats();
+	EXPECT_EQ(LargeMessageSize, before.memoryLimit);
+	EXPECT_GT(before.memoryUsed, 0U);
+
+	first.post(styxe::Request::Read{2, 1, LargeCount});
+	runServer();
+	_disk->waitFor(1);
+	second.post(styxe::Request::Read{2, 2, LargeCount});
+	runServer();
+	auto const busy = server.takeStats();
+	EXPECT_EQ(1U, busy.waitForMemory.now);
+	EXPECT_GE(busy.memoryUsed, before.memoryUsed + LargeCount);
+	EXPECT_LE(busy.memoryUsed, busy.memoryLimit);
+
+	std::this_thread::sleep_for(Delay);
+	_disk->release({1, 2});
+	EXPECT_EQ(std::string(LargeCount, '1'), receiveData(first));
+	EXPECT_EQ(std::string(LargeCount, '2'), receiveData(second));
+	runServer();
+	auto const after = server.takeStats();
+	EXPECT_EQ(0U, after.waitForMemory.now);
+	EXPECT_EQ(1U, after.waitForMemory.peak);
+	EXPECT_LT(after.memoryUsed, before.memoryUsed + LargeCount);  // Small buffers for a second request are kept
+
+	auto const reads = metrics.of("TRead");
+	ASSERT_EQ(2U, reads.size());
+	EXPECT_LT(reads[0].memoryWait, Delay);
+	EXPECT_GE(reads[1].memoryWait, Delay);
+	EXPECT_GE(reads[1].total, reads[1].memoryWait);
+	EXPECT_EQ(LargeCount, reads[1].bytesRead);
+
+	server.terminate();
+	runServer();
+}
+
+TEST_F(TestSlowDisk, writeThatWaitedForMemoryArrivedEarlier) {
+	constexpr auto Delay = std::chrono::milliseconds{20};
+	static auto memory = MemoryManager{LargeMessageSize};
+	auto metrics = RecordedMetrics{};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}, nullptr, &metrics};
+	listen(server, true);
+	auto first = openLarge();
+	auto second = open();
+	first.post(styxe::Request::Read{2, 1, LargeCount});
+	runServer();
+	_disk->waitFor(1);
+
+	// The header of a write, which needs a large buffer. The rest follows once there is one
+	auto writer = openLarge();
+	auto const size = uint32{LargeCount + 23};
+	auto message = std::vector<byte>(size);
+	auto messageWriter = ByteWriter{wrapMemory(message.data(), message.size())};
+	ASSERT_TRUE(messageWriter.writeLE(size).isOk());
+	ASSERT_TRUE(messageWriter.writeLE(styxe::messageCodeOf<styxe::Request::Write>()).isOk());
+	ASSERT_TRUE(messageWriter.writeLE(uint16{77}).isOk());
+	ASSERT_TRUE(messageWriter.writeLE(uint32{2}).isOk());
+	ASSERT_TRUE(messageWriter.writeLE(uint64{2}).isOk());
+	ASSERT_TRUE(messageWriter.writeLE(uint32{LargeCount}).isOk());
+	auto const all = wrapMemory(static_cast<byte const*>(message.data()), message.size());
+	writer.send(all.slice(0, styxe::headerSize()));
+	runServer();
+	EXPECT_EQ(1U, server.takeStats().waitForMemory.now);
+	std::this_thread::sleep_for(Delay);
+
+	_disk->release({1, 2});
+	EXPECT_EQ(std::string(LargeCount, '1'), receiveData(first));
+	runServer();
+	for (size_t sent = styxe::headerSize(); sent < size;) {  // In parts that fit into the socket: one thread does all
+		auto const end = std::min<size_t>(size, sent + 32 * 1024);
+		writer.send(all.slice(sent, end));
+		sent = end;
+		runServer();
+	}
+	EXPECT_TRUE(is<styxe::Response::Write>(writer.receive()));
+	runServer();
+
+	auto const writes = metrics.of("TWrite");
+	ASSERT_EQ(1U, writes.size());
+	EXPECT_EQ(LargeCount, writes[0].bytesWritten);
+	EXPECT_GE(writes[0].memoryWait, Delay);
+	EXPECT_GE(writes[0].total, writes[0].memoryWait);
+
+	server.terminate();
+	runServer();
+}
+
 TEST_F(TestSlowDisk, tagInUseIsIllFormed) {
 	listen();
 	auto client = open();
@@ -3198,6 +3424,23 @@ TEST_F(TestNews, tellsWhatOthersChange) {
 	EXPECT_EQ(2U, news.size());
 	EXPECT_EQ(1, std::count(news.begin(), news.end(), (News{ChangeKind::Name, root, "new"})));
 	EXPECT_EQ(1, std::count(news.begin(), news.end(), (News{ChangeKind::Name, root, "newer"})));
+}
+
+TEST_F(TestNews, readsOfNewsAreNotReported) {
+	auto metrics = RecordedMetrics{};
+	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	listen(server, true);
+	auto client = connectForNews();
+	askToWatch(client, RootFid);
+	awaitNews(client);
+	runServer();
+	createInVfs("directory");
+	EXPECT_FALSE(receiveNews(client).empty());
+	runServer();
+	EXPECT_EQ(0U, metrics.of("TRead").size());
+	EXPECT_EQ(1U, metrics.of("Tgetattr").size());
+
+	server.terminate();
 }
 
 TEST_F(TestNews, ownChangesAreNotTold) {
