@@ -50,7 +50,8 @@ Files on disk are served since `kasofs::HostFS`, and several requests at once. W
 - **Lookups and attributes off the server's thread**, so that a disk that hangs does not stop other clients. Reads and
   writes, `open`, `create`, `rename` and removing are.
 - **Many clients and fast networks:** receive on threads and divide connections among threads, see
-  the [proposal](proposals/ten-thousand-clients.md).
+  the [proposal](proposals/ten-thousand-clients.md). For a million, the session, the event loop and TLS would be
+  written anew, see the [plan](proposals/reactor-session-tls.md).
 
 ## 2. IPv6
 

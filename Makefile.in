@@ -64,7 +64,7 @@ cppcheck: build-config
 	$(CPPCHECK) --project=$(BUILD_DIR)/compile_commands.json --inline-suppr -q --error-exitcode=2 \
 		--enable=warning,performance,portability,missingInclude --check-level=exhaustive \
 		--suppress=missingIncludeSystem -i test/ci \
-		--suppress=duplInheritedMember:src/asyncServerSession.cpp \
+		--suppress=duplInheritedMember:src/protocol.cpp \
 		--suppress=duplInheritedMember:src/asyncConnectionListener.cpp  # Visitors and transports hide base members on purpose
 
 

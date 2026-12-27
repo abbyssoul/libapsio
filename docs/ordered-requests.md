@@ -47,7 +47,7 @@ What it does not promise:
 
 ## In libapsio
 
-`selectProtocol` in `src/asyncServerSession.cpp` has the names. Tests are in `test/test_session.cpp`:
+`selectProtocol` in `src/protocolConvert.cpp` has the names. Tests are in `test/test_session.cpp`:
 `announcesPromisesThatAreAskedFor`, `requestsSentTogetherTakeEffectInOrder`, `requestsThatFollowAFailedWalkAreErrors`,
 `clunkDoesNotBreakAnEarlierRead`, `syncCoversWritesThatArrivedBefore`, `attributesChangeAfterWritesThatArrivedBefore` and
 `requestsAfterThemFindWhatTheyLeave`. The last one is about files that another thread creates, renames and removes: the

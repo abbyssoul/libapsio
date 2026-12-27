@@ -12,6 +12,7 @@ set(SOURCE_FILES
     metrics.cpp
     buffers.cpp
     pipes.cpp
+    protocol.cpp
     protocolConvert.cpp
     sendGate.cpp
     server.cpp

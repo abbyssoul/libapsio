@@ -355,6 +355,11 @@ can not reach any other file.
 
 ## Processing a request
 
+The session (`src/asyncServerSession.hpp`) receives requests, keeps their order and sends the answers. What a request
+means is in `src/protocol.cpp`: its handlers change the state of the session (fids, files, locks, the user) and write the
+answer. They know nothing of the connection, and use only the few functions of `RequestContext` of the session. Keep it
+that way: see the [plan](proposals/reactor-session-tls.md) for what it is needed for.
+
 A request has exactly one response. Handlers write into a buffer limited to the negotiated size, and only a complete
 frame is sent. If a handler fails after it began to write, the partial response is discarded and replaced by an error in
 the format of the dialect.

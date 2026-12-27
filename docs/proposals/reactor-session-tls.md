@@ -1,0 +1,494 @@
+# Plan: Reactor, session and TLS anew
+
+**Status:** proposed on 27 December 2026. [Step 1](#steps) is built.
+
+This is the detailed plan for step 1 of apsiod's proposal for
+[a million clients](https://github.com/abbyssoul/apsiod/blob/master/docs/proposals/million-clients.md), which has the
+reasons and the measurements of the trial. This document says what the code will look like, which behaviour has to stay,
+and in which order to build it so that each step can be merged, measured and, if it disappoints, stopped.
+
+## In short
+
+- **About 2,000 of the session's 4,400 lines stay.** The code that handles 9P requests uses only six functions of the
+  session. It is separated first, and not rewritten.
+- **A session becomes a passive record.** One function, `advance`, takes it as far as it can go. Everything else that
+  happens (bytes, a finished job, a free buffer) only marks it as ready. No handler refers to a session any more.
+- **TLS is our own from the end of the handshake on.** OpenSSL works in memory only, gives us the secrets, and is freed.
+  The code that reads and writes records does no I/O, so it can be fuzzed and reviewed alone.
+- **TLS comes before the Reactor.** It works under Asio too, and saves about half of the memory by itself.
+- **Six steps.** The tests of 9P run unchanged until the last one, which changes the public interface. Of the tests of
+  TLS, only those about who decrypts change earlier.
+
+## What was checked for this plan
+
+Small programs, thrown away afterwards, on Linux 6.17 with OpenSSL 3.5.3 (Conan builds 3.6.5):
+
+| Question | Result |
+| --- | --- |
+| Can Asio wait for the `epoll` of a Reactor? Then both can run on one thread while we change over | Yes. 2,000,000 events on 500 sockets while events were left over on purpose: no wake-up was lost |
+| Can OpenSSL do the handshake without a socket, and is what follows left for us? | Yes. Two records that came in the same bytes as the end of the handshake were left whole, also when all arrived byte by byte. OpenSSL had nothing more to send |
+| What does a handshake take? | About 72 KiB at its peak, of which 29 KiB were freed with the connection |
+| Can the kernel get the keys later on? | Yes. After 512 records of our own, with 2.5 MB of them given to the socket and unread, the kernel took over and all 2.66 MB arrived right |
+| What do keys in the kernel take? | 1.6 KiB for each connection, for sending only |
+| What do request handlers use of the session? | `isPending`, `awaitNews`, `newsWait`, `prepareNews`, `takePipe`, `ownerNames` |
+
+A TLS session has 7,504 bytes of its own today, 4,096 of them for bytes received ahead, and one request slot with two
+buffers of 8 KiB. An entry for a fid has 136 bytes. The rest of the 61 KiB is mostly OpenSSL.
+
+## Layers
+
+```
+  shard        one thread: Reactor, sessions, clock, memory, finished work, turns to send
+    │
+    ├─ connection    a socket, and maybe TLS: bytes in, text out, and the other way around
+    │     └─ records       seal and open TLS records. No I/O, no state but keys and numbers
+    │
+    ├─ session       messages out of text, the order of requests, what it waits for, deadlines
+    │
+    └─ protocol      what a request means: fids, files, locks, attach. The code of today
+```
+
+Each layer knows only the one below it, and gives results by value. Two cuts matter for later:
+
+- **Between shard and connection,** for io_uring: only the shard makes system calls to receive. Then the kernel can fill
+  buffers of the shard, and the rest stays.
+- **Between session and protocol,** for several shards: the protocol's state holds fids and refers to the VFS. When one
+  thread serves files for all shards, that half moves there, and messages and answers are passed between them.
+
+| New file | What | About, lines |
+| --- | --- | --- |
+| `reactor.{hpp,cpp}` | `epoll`, and the same with Asio for other systems | 350 |
+| `shard.{hpp,cpp}` | The loop, table of sessions, finished work | 500 |
+| `clock.{hpp,cpp}` | Deadlines | 150 |
+| `tlsRecords.{hpp,cpp}` | Records and keys | 300 |
+| `tlsHandshake.{hpp,cpp}` | OpenSSL in memory, and the secrets | 250 |
+| `connection.{hpp,cpp}` | Receive, send, pass keys to the kernel | 350 |
+| `session.{hpp,cpp}` | Order and flow of requests | 800 |
+| `protocol.{hpp,cpp}` | Moved out of `asyncServerSession` | 2,300, not new |
+| `listener.{hpp,cpp}`, `gatewaySession.{hpp,cpp}` | As now, without Asio | 700 |
+
+They replace `asyncServerSession`, `asyncConnectionListener`, `forwardedSession`, `handOver`, `tlsStream`,
+`handlerStorage` and `waitQueue`. The numbers of lines are guesses.
+
+## The Reactor
+
+```cpp
+/// What an event is about. The kernel keeps only this number, never a pointer.
+struct Handle {
+	enum class Kind : uint8 { Listener, Session, Gateway, Wakeup, Descriptor };
+
+	Kind	kind;
+	uint32	generation;  //!< 24 bits. A slot that is used again has another one
+	uint32	slot;
+};
+
+struct Reactor {
+	static Result<Reactor> make() noexcept;
+
+	Result<void> add(int descriptor, Handle handle, Interest interest) noexcept;
+	Result<void> change(int descriptor, Handle handle, Interest interest) noexcept;
+	void		 remove(int descriptor) noexcept;
+
+	/// Events that were there, or came within the time. The view is valid until the next call.
+	ArrayView<Event const> wait(std::chrono::milliseconds limit) noexcept;
+};
+```
+
+- **Level-triggered.** An event is repeated as long as there is something to read. So one `recv` for each event is
+  enough, and nothing is lost if we stop early. Edge-triggered events need a second `recv` each time, to see that there
+  is nothing left. The price is a system call when a session stops or begins to listen, which is rare.
+- **`remove` before a descriptor is passed on.** `epoll` watches the connection, not the number of the descriptor. A
+  connection that another process also has would stay in the list after our `close`, and wake us for ever.
+- **An event for an earlier generation is dropped.** This happens when a session ends another one that has an event in
+  the same batch. After 16 million uses of a slot the generation repeats: that is harmless, as no event outlives a turn,
+  and jobs are matched in [another way](#finished-work).
+- **A hang-up is always reported,** wanted or not. A session that waits for something else then has to end, or the loop
+  would spin.
+
+**Other systems.** CI builds for macOS and Windows. There, the same interface is made with `async_wait` of Asio, which
+was one of the loops of the trial. It is also useful as a second opinion: the same tests run with both on Linux.
+
+### One turn of the shard
+
+```
+wait          until there are events, or the next deadline
+take          finished jobs from other threads
+receive       once for each session with data, and advance it
+advance       the sessions that something else made ready
+handshakes    a few steps at most: each can take a millisecond
+accept        some new connections, if the budget allows
+clock         deadlines that have passed
+sleep?        tell the other threads that a wake-up is needed, look for finished jobs once more, then wait
+```
+
+There is one `recv` for each session in a turn, so nobody can keep the others waiting by sending without a pause. The
+time is read once for each turn, and more often only when there is a `MetricsSink`.
+
+### Within Asio, for now
+
+Until the last step, the `Server` still gets an `io_context`, and Asio waits for the Reactor's `epoll`. The shard then
+does one turn. That costs two or three more system calls for each turn, not for each request. It is what keeps apsiod
+and about 250 tests of 9P and TLS as they are, since their clients run on the same `io_context`. Asio must have
+something to wait for only as long as there are listeners, sessions or jobs, so that `run` still returns at the end.
+
+### The clock
+
+Each session has at most three limits: to attach, to receive, and to send. It is in the clock once, with the earliest.
+
+- **A later limit changes only the session.** When the old one passes, the clock looks again and moves the entry. This
+  is what `Deadline` does now with Asio's timers. A busy session costs nothing there.
+- **A wheel of lists,** linked by numbers of slots, in steps of 16 ms. To set, move and drop takes the same time for any
+  number of sessions, and no memory. Today's tests use limits from 50 ms on.
+- **An idle session without `idleTimeout` is not in it.** The keepalive of TCP finds clients that are gone.
+- Turns to send, a second try to accept, and work of the application need a finer clock. They are a few fixed entries of
+  the shard.
+
+### Finished work
+
+Threads of the application put finished jobs into a list of the shard. Each job has its own link, so this takes no
+memory and can not fail. The thread writes to an `eventfd` only if the shard says that it sleeps.
+
+**A job owns all that it uses:** the reference to the file, its buffers, its pipe, its times. It has only the handle of
+the session. This changes most for the end of a session:
+
+| A session ends | Today | New |
+| --- | --- | --- |
+| while a file is read or written | Session and slot stay until the handler has run | The slot is freed at once. The result finds another generation, and is dropped. Other clients are still told of a write |
+| while names are changed | The same | The same, and the change is finished and told, as now |
+| while a thread sends | The socket is shut down, and closed when the thread is done | As today: the slot stays until then, as the thread has the descriptor |
+
+The last case is the only one in which a slot outlives its session. As jobs can take long, they have the whole
+number of the session, which counts up in 64 bits, and not only the 24 bits of its generation.
+
+## The session
+
+### One function
+
+```cpp
+/// Take a session as far as it can go: send what waits, handle whole messages, and find out what it waits for next.
+/// The only function that handles requests, and only the shard calls it.
+void Shard::advance(Session& session);
+```
+
+```
+if something is unsent: send. If the socket does not take all, wait for that
+while the session waits for nothing, and there is a whole message:
+	handle it
+	an answer goes to the shard's buffer for sending. A job goes to a thread
+send the buffer, as one TLS record
+keep what is left of the received text
+say to the Reactor what the session wants
+```
+
+Everything else marks the session as ready, and returns. Today, `BufferPool`, `SendGate`, news and finished work each
+call into the session, and each of them has to post a handler first, as the session may be in the middle of something.
+That goes away, and so do the reserved storage and the guard of each handler. There is one guard, around `advance`: if
+memory runs out there, that session ends.
+
+### What it waits for
+
+Today this is spread over `_receiving`, `_isNamesWorkPending`, `_deferred`, `_lastWrite`, `_isAwaitingRequest` and the
+states of slots. In the new session one value says why the next request is not handled:
+
+| `Waits` | The next request comes after | Now |
+| --- | --- | --- |
+| `Nothing` | It can be handled | |
+| `Slot` | One of `maxRequests` is done | `findSlot` returns nothing |
+| `Names` | Work on names is done: later requests have to find what it left | `_isNamesWorkPending` |
+| `Writes` | Earlier writes are done, before `setattr` and `wstat` | `_deferred`, `_lastWrite` |
+| `AllWork` | All work is done, before `version` | `_deferred` |
+| `Memory` | There is a buffer for a large message | `borrowBuffer` |
+| `Socket` | The client has taken earlier answers | Responses wait in a list |
+
+The request that has to wait is **not taken out of the text**. When the reason is gone, it is parsed again from the
+beginning. So there is no request that is half begun, and `_deferred` has no counterpart.
+
+Unchanged: `fsync` waits in its own job for the writes before it, `flush` for the request it names, and a read of news
+takes no place among the requests. Answers are sent as they become ready.
+
+### Where requests and answers are
+
+| | Where | Until |
+| --- | --- | --- |
+| Request that is handled at once | The shard's buffer, where it was decrypted | The next message |
+| Request for a thread | A copy in the job, or the lent buffer of a large one | The job is done |
+| Large request | Decrypted straight into a lent buffer | The job is done |
+| Small answer | The shard's buffer for sending. Several go out together | The end of the turn |
+| Large answer | A lent buffer, or a pipe, as now | It is sent |
+| What the socket did not take | A block of the session, already encrypted | It is sent |
+| An incomplete record or message | A block of the session | The rest has come |
+
+An idle session has none of these.
+
+### Memory can not run into a deadlock
+
+Sessions wait for memory that others hold, so the order matters. Three rules:
+
+1. **Receive only what can be kept.** Before each `recv` there has to be room for two whole records (of 16,645 bytes):
+   one that arrives in parts, and one with answers that the socket does not take. The second matters as much, as what is
+   sealed can not be thrown away. If there is no room, the session stays in the queue for memory and its data in the
+   kernel. So a client is not closed because its record came in two parts at a bad moment, and the total stays below the
+   limit.
+2. **Count a whole record from its first byte on,** but allocate only what has come. A session that holds a part can
+   then always complete it, and never waits for more.
+3. **First the record, then the large buffer.** A large buffer is counted together with a record. Who holds one needs
+   nothing more to receive the message.
+
+Unsent answers wait for their client only. So those who wait for a record wait for clients and disks, or for large
+buffers. Those who wait for large buffers wait for clients and disks only. Clients have `stallTimeout` and
+`requestTimeout`. There is no circle.
+
+With 1,000,000 clients that each leave half a record, this counts 16 GiB although only 8 are used. If that limits too
+early, rule 2 can be relaxed, with a way to end the sessions that block each other.
+
+### Size
+
+| | Bytes, about | |
+| --- | --- | --- |
+| What each request needs | 192 | Socket, state, `Waits`, counters, limits, links |
+| Keys for both directions | 240 | Zeroed when it ends |
+| Who the client is | 220 | Address, user, facts of its certificate |
+| 9P state | 350 | Only once attached |
+| Each fid | 180 | Twice for a client with one file |
+| **Together** | **about 1.4 KiB** | 7.5 KiB, 16 KiB of buffers and OpenSSL today |
+
+The settings of the listener (104 bytes) are shared instead of copied. The kernel takes 5 to 7 KiB more. The table
+of sessions is made at the start for `maxConnections`: for 1,000,000 that is address space, and becomes memory only as
+slots are used. All of it is counted, fids too, which are not counted today.
+
+## TLS
+
+### Handshake
+
+OpenSSL reads from memory and writes to memory (`BIO_s_mem`). The shard receives and sends. So the handshake is the same
+on all systems and with io_uring, and could run on another thread one day.
+
+1. **The first bytes arrive.** Only then is there an `SSL` object. A connection that sends nothing costs a slot.
+2. **OpenSSL verifies the certificate** with the same callback as today, `TlsContext::verifyPeer`. Nothing changes about
+   who is let in, also not the configuration files.
+3. **The callback for logging keys** gives us `CLIENT_TRAFFIC_SECRET_0` and `SERVER_TRAFFIC_SECRET_0`. It is the only
+   public way to get them in OpenSSL 3. All other lines are ignored, and nothing is ever written anywhere.
+4. **When it is done,** we take the user, the facts of the certificate and the bytes that OpenSSL has not read, free the
+   connection, and go on with those bytes. If a secret is missing, the session ends.
+
+If it fails, what OpenSSL has to send still goes out, so that the client learns the reason.
+
+Only handshakes that have begun count towards a limit, 256 for each shard, which is 18 MiB. If all places are taken, the
+one that has waited longest for its client goes when it is older than 3 s. Otherwise 256 connections that stay silent
+half way would lock everybody out for 30 s. The rest waits in the queue of the kernel.
+
+### Records
+
+```cpp
+/// Keys of one direction. Whoever has them is the only one who can use them.
+struct TrafficKeys {
+	TrafficKeys(TrafficKeys&&) noexcept;  // No copies
+	~TrafficKeys();  // Zeroes them
+};
+
+struct RecordReader {
+	/// Decrypt the first record, if it is whole.
+	/// @param dest Where to: over the record itself, or a lent buffer.
+	/// @return What it was, none if there is not enough, or an error, after which the connection must be closed.
+	Result<Optional<Opened>> open(MutableMemoryView arrived, MutableMemoryView dest) noexcept;
+};
+
+struct RecordWriter {
+	/// Each call uses up a number: send the result, or never use these keys again.
+	Result<MemoryView> seal(ContentType type, MemoryView text, MutableMemoryView dest) noexcept;
+
+	/// The kernel goes on from here. There is no way back.
+	TrafficKeys release() && noexcept;
+};
+```
+
+The ciphers are those that OpenSSL offers by default for TLS 1.3: AES-128 and AES-256 with GCM, and ChaCha20-Poly1305.
+OpenSSL does the encryption (`EVP`), with one context for each shard and cipher.
+
+**The rules, each with a test:**
+
+| | |
+| --- | --- |
+| The same number twice with the same key | Would break the encryption. `seal` is the only way to use a number. What was sealed is kept until it is sent, and never sealed again |
+| Keys in two places | Not possible: they are moved to the kernel, to a sending thread, or to another process |
+| Change to the kernel | Only when nothing sealed is left in our memory. What the socket has already taken does not matter |
+| Record longer than 16,384 + 256 bytes | Closed as soon as its 5-byte header has arrived |
+| Text longer than 16,384 bytes, only padding, wrong tag, unknown type | Closed |
+| Empty records | Allowed, but not more than 32 in a row |
+| `KeyUpdate` | Must be whole in one record, and the last thing in it. More than 32 without data in between: closed |
+| Answer to a `KeyUpdate` | One, before the next data. If a thread is sending, when it comes back |
+| Any other handshake message, `ChangeCipherSpec` | Closed. Both only belong to the handshake |
+| `close_notify`, and a connection that just ends | The normal end, as today |
+
+This is stricter than OpenSSL in one point: it would accept a `KeyUpdate` in several records.
+
+**A limit that stays:** with AES-GCM, one key should encrypt no more than about 24 million full records, 360 GiB. The
+server can not ask for new keys, as the kernel's 9P client understands no message but data. This is the same today. A
+client that wants to be safe asks for new keys itself.
+
+### Who encrypts
+
+1. **We do, after the handshake.** For small answers this took 13% fewer cycles than the kernel, and it saves 1.6 KiB
+   for each client that never reads a large file.
+2. **The kernel does from the first answer of 128 KiB on,** if `usesKernel` is set and it can. Files then go out without
+   copies, and on threads, as now.
+3. **Without the kernel,** a thread can still seal and send a large answer, as the keys for sending are separate from
+   those for receiving. With OpenSSL that was not possible.
+
+We always decrypt. So `crowdSize` is not needed any more, nor is the acknowledgement that has to be asked for because
+the kernel waits for whole records. The tests that found that delay stay.
+
+### Certificates that are revoked
+
+`reloadCredentials` has to decide again for each session whether its client is still accepted. Today it verifies the
+certificate again. A session will only keep these facts, 80 bytes:
+
+- the user, and the SHA-256 of the public key
+- the serial number and the end of validity
+- a reference to the authorities that issued it. All clients of one authority share these certificates
+
+| Accepted by | Stays if, with the new files |
+| --- | --- |
+| A listed key | It is still listed for the same user |
+| An authority | Its issuer, verified again with OpenSSL, is still trusted, all revocation lists needed are there and valid, its serial number is not on them, it has not expired, and the domain is the same |
+
+The signature on the client's certificate was verified when it connected, and does not change. If something can not be
+decided, the session ends, and the client connects again. Authorities are verified once, not for each client. The
+sessions are then looked at some thousands at a time, so that others do not wait. Until that is done, a revoked client
+can go on for a moment.
+
+### Gateway
+
+Today the kernel must have both keys before a connection can be handed over. In the new version the gateway sends the
+socket, both keys with their numbers, and the bytes that have arrived already. So it also works without the kernel
+module, and there is only one way to receive.
+
+- The secrets only go to the server that gets the connection anyway, over the Unix socket on which the kernel has told
+  us who is there. The gateway zeroes its own.
+- A new first message, `TLS2`, so that an old server refuses and the gateway copies, as now.
+- The Unix socket stays open, and its end is the end of the session, as now.
+- The gateway removes the connection from its Reactor before it sends it.
+
+This is also the first half of what is needed to pass sessions to a new version of the server.
+
+## Public interface
+
+Until step 5, only `crowdSize` goes, in step 2, when it has no effect any more. The last step changes much, as an object
+for each client in the application is what a million of them can not afford:
+
+```cpp
+struct Shard {  // In place of Server(asio::io_context&, ...)
+	static Result<Shard> make(ShardConfig const& config, kasofs::Vfs& vfs, MemoryManager& memory, Workers workers,
+							  LogSink* log, MetricsSink* metrics);
+
+	Result<ListenerId> listen(DialString endpoint, Config&& config);
+
+	void run();  //!< On a thread of the application, until stop
+	void post(Job& job) noexcept;  //!< Any thread: do this on the thread of the shard
+	void stop() noexcept;  //!< Any thread
+
+	size_t		shedClients(size_t count) noexcept;
+	void		refuseClients(bool isRefusing) noexcept;
+	ServerStats takeStats() noexcept;
+	...
+};
+```
+
+| | Today | New |
+| --- | --- | --- |
+| Sessions | `shared_ptr<Session>`, which apsiod keeps in a set | A number. The shard has the list, and ends all of them |
+| `Observer` | Told of each session | Errors of listeners only. Clients are counted by `MetricsSink` and `takeStats` |
+| `Workers` | Executors of Asio, which allocate for each job | An interface that takes a `Job` with its own link, and can not fail |
+| `maxConnections` | 16 bits | 32 bits |
+
+apsiod then has a loop of its own on the main thread, with Asio, for signals, telemetry and `MemoryGuard`, and starts
+the shard on another one. With several shards that part does not change again.
+
+## What must not change
+
+The tests are the list of what clients rely on: 197 tests of 9P over a Unix socket, 49 of TLS and the gateway, and those
+that let allocations fail. They work from the outside, with real sockets. Four files test parts that go away
+(`test_buffers`, `test_bufferAllocation`, `test_sendGate`, `test_threadAllocation`) and get new versions.
+
+Easy to lose, as the code for it is spread:
+
+- An ill-formed request closes the connection without a reply. An unknown fid is an error reply.
+- After `version`, nothing but its answer is sent, and work that has not begun is dropped.
+- Other clients are told of a write before its writer gets the answer, even if the write failed, or its session has
+  ended.
+- News is sent later, never from within the change that causes it.
+- A session that waits for memory or a turn has no deadline: it is not the client who is slow.
+- A slow upload of an attached client has `stallTimeout` for each pause, and 1 KiB/s in total.
+- Each request that was counted is given back, whichever way it ends.
+- Closing a file never happens on the shard's thread.
+- To shed clients is `noexcept`, takes the newest first, and resets their connections.
+
+## Tests for the new parts
+
+- **Records:** the vectors of RFC 8448. Each record we seal is opened by OpenSSL, and the other way around. All ways to
+  cut a stream into pieces, each byte changed once, numbers around 2³², and all rows of the table above.
+- **Fuzzer** for `RecordReader`, for the text to messages, and for the hand-over message, with the address and undefined
+  behaviour sanitizers. In CI for a minute, and for a night before a release.
+- **Other implementations:** OpenSSL, GnuTLS, Go, rustls, and the kernel's client through the VM tests of `mount.9ps`.
+- **Model of the session:** random orders of messages, finished jobs, full sockets and missing memory, with a check of
+  the rules after each step: no job is lost, all counters return to zero, and nobody waits without a reason. `advance`
+  does no I/O of its own, so this needs neither sockets nor threads.
+- **Failing allocations:** each allocation in turn, for all operations, as `test_serverAllocation` does now.
+- **Load:** the runs of apsiod with 10,000 and 100,000 clients, and the storm.
+
+**Before it is released, somebody other than its author has to review `tlsRecords` and `tlsHandshake`.** That is the
+reason to keep them at some 550 lines, and in a step of their own.
+
+## Steps
+
+Each is merged on its own, with all tests, and measured against the version before it on the same computer. For speed we
+compare cycles for a request, and medians of several rounds.
+
+| | What | Must reach | Otherwise |
+| --- | --- | --- | --- |
+| 1 | **Separate the protocol.** Move the handlers into `protocol`, behind an interface with the six functions. No other change | No change of speed or memory | |
+| 2 | **TLS.** Handshake in memory and own records, inside today's session with Asio. The gateway's `TLS2`. Facts instead of certificates | About 30 KiB for each client instead of 61. Large writes and reads not slower by more than 3% | Slower writes: let the kernel decrypt for clients that send much. Slower for small ones too: stop |
+| 3 | **Shard, Reactor, clock and session,** within Asio. The old session is deleted in the same step | 10 KiB for each client, all included. At most 36,000 cycles for a `getattr`: 39,600 now, 29,800 in the trial | More than now: find out why before going on |
+| 4 | **Gateway and listener** on the Reactor. Asio only for hosting | No change | |
+| 5 | **Handshake limit, the kernel's keys later, threads that seal** | In a storm of 100,000 clients, 9 of 10 handshakes that begin are finished | |
+| 6 | **Public interface,** and apsiod on it | A million clients can be configured. A turn no longer goes through Asio | |
+
+**Step 1 is done** (27 December 2026). The handlers are in `src/protocol.cpp`, moved without a change, and the session
+calls three functions: `handleMessage`, `finishWork` and `messageName`. With apsiod linked against the library before and
+after, a `getattr` took the same number of instructions in the server's own code (−0.2%, medians of 4 rounds), and a
+client the same memory. Reads and writes of 4 and 256 KiB differed by 1.5% at most, less than from one round to the next.
+
+After step 2 the memory that is left is mostly the 24 KiB of the session itself. Step 3 removes that.
+
+**The trial did not try reads and writes.** Our own decryption on large writes is the largest unknown of this plan, so
+step 2 measures it first, before the gateway and the reload are changed.
+
+**Step 3 is the large one,** and can not be divided without building something twice. Old and new session are in the
+branch together until all tests pass with the new one, but only one of them is ever merged.
+
+What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
+and io_uring, which replaces `Reactor` and the `recv` of the shard.
+
+**Found on the way, and not part of this:** each change to a file calls every session that asked for news, on the thread
+of the server (`Vfs::changed`), and to end such a session searches the list of all. With many such clients, that is what
+will limit writes. News needs an index by file before there are a million of them. That belongs to the step with several
+shards, as news has to be passed between them then anyway.
+
+## Decisions
+
+| | Proposed | Why, and what else |
+| --- | --- | --- |
+| Break the public interface | Yes, in step 6 | libapsio exists for apsiod. Two interfaces would keep the old session's objects alive |
+| macOS and Windows | Keep them until step 6, then decide | It costs about 100 lines with Asio. apsiod itself only runs on Linux, so to drop them would be fair too |
+| Give keys to the user's server when a connection is handed over | Yes | That server can read all of the connection already. Otherwise there have to be two ways to receive |
+| Keep facts of a certificate, not the certificate | Yes | To keep it would take some 500 bytes more, and to verify a million again takes minutes |
+| Who reviews the TLS code | Open | Not needed to begin, but needed before a release |
+
+**Not chosen:**
+
+- **To keep OpenSSL's connection** and let it free its buffers: that is what we do now, with 33 KiB.
+- **To let the kernel decrypt:** whole records then wait in memory that we can neither count nor limit.
+- **`SSL_set_quic_tls_cbs`** of OpenSSL 3.5, which also gives out secrets: we would have to read and write the records
+  of the handshake too, so there would be more code of our own, not less.
+- **Coroutines:** each session would have a frame on the heap that refers to buffers, which is what we want to get rid
+  of.
