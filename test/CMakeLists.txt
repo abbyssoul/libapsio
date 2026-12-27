@@ -24,6 +24,9 @@ add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})
 
 # Tests exercise private implementation headers.
 target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if (APSIO_WITH_TLS)
+  target_compile_definitions(test_${PROJECT_NAME} PRIVATE APSIO_WITH_TLS)  # Some of these depend on it
+endif()
 # The filesystem driver of the mock-9p example is tested too.
 target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/examples)
 

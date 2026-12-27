@@ -118,7 +118,7 @@ TlsCiphers::make() noexcept {
 
 
 apsio::Result<TlsTrafficKeys>
-TlsTrafficKeys::make(TlsCipher cipher, MemoryView secret) noexcept {
+TlsTrafficKeys::make(TlsCipher cipher, MemoryView secret, uint64 number) noexcept {
 	auto keys = TlsTrafficKeys{cipher};
 	if (secret.size() != keys.secretSize()) {
 		return makeError(GenericError::INVAL, "TLS secret");
@@ -128,6 +128,7 @@ TlsTrafficKeys::make(TlsCipher cipher, MemoryView secret) noexcept {
 	if (auto derived = keys.derive(); !derived) {
 		return derived.moveError();
 	}
+	keys._number = number;
 
 	return apsio::Result<TlsTrafficKeys>{types::okTag, mv(keys)};
 }

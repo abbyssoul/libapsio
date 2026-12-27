@@ -434,7 +434,7 @@ public:
 	/// End the session unless its client is accepted with new settings of the listener.
 	template <typename Credentials>
 	void
-	recheckPeer(Credentials const& credentials) {
+	recheckPeer(Credentials& credentials) {
 		if (!_isTerminated && !_channel.isAcceptedBy(credentials)) {
 			terminate(makeError(Solace::GenericError::ACCES, "certificate"));
 		}
@@ -1079,19 +1079,6 @@ protected:
 		}
 	}
 
-	/**
-	 * Whether the kernel decrypts what arrives. It hands over whole records only, and one is larger than what a client
-	 * may send after a pause. The client then waits for an acknowledgement, which the kernel delays by 40 ms, as nobody
-	 * has read anything.
-	 */
-	bool needsWholeRecords() const noexcept {
-		if constexpr (requires { _channel.isHandedOver(); }) {
-			return _channel.isHandedOver();
-		} else {
-			return false;
-		}
-	}
-
 	/// Send the first of the responses, whole, then the next one. A large one waits for its turn. @see SendGate
 	void writeResponse() {
 		auto const& slot = *_firstResponse;
@@ -1172,7 +1159,11 @@ protected:
 			return;
 		}
 
-		onPartSent(ec ? ec : _largeResponse.sendTo(socket.native_handle()));
+		if constexpr (HasHandshake<Socket>) {
+			onPartSent(ec ? ec : _channel.sendFromThread(_largeResponse, socket.native_handle()));
+		} else {
+			onPartSent(ec ? ec : _largeResponse.sendTo(socket.native_handle()));
+		}
 	}
 
 	/// Have another thread do what writeLargeResponse does. It never waits for the client.
@@ -1232,9 +1223,6 @@ protected:
 		}
 
 		expectWithin(_sendDeadline, NoDeadline);
-		if (needsWholeRecords()) {
-			acknowledgeAtOnce(socketOf(_channel).native_handle());
-		}
 		server().sendGate()->onWritten(*this);
 		auto* const sent = _firstResponse;
 		_firstResponse = sent->nextToSend;

@@ -374,12 +374,14 @@ struct Transport<GatewayProtocol> {
 	apsio::Result<std::shared_ptr<SessionType>>
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid, Log{server.log()}},
+		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid, workspace, Log{server.log()}},
 											 server, mv(authPolicy), observer, config, mv(connectionToken));
 	}
 
 	template <typename Sessions>
 	apsio::Result<void> reload(Sessions const&) { return Ok(); }
+
+	GatewaySocket::Workspace	workspace{};  //!< For connections that are handed over
 };
 
 }  // namespace apsio::impl
@@ -391,7 +393,8 @@ namespace apsio::impl {
 
 void
 logConnection(Log const& log, TlsSocket const& channel) {
-	apsio::logConnection(log, channel.next_layer());
+	auto const client = PeerName{const_cast<TlsSocket&>(channel).next_layer().native_handle()};
+	log.info("Remote connection from: '{}'", client.view());
 }
 
 Auth::Peer
@@ -457,7 +460,7 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
 		apsio::logConnection(Log{server.log()}, connection);
-		return ForwardedSession::make(ForwardedTlsSocket{mv(connection), context}, directory, server,
+		return ForwardedSession::make(TlsSocket{mv(connection), context, workspace}, directory, server,
 									  mv(authPolicy), observer, config, mv(connectionToken));
 	}
 
@@ -489,17 +492,17 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 
 	auto policy = std::make_shared<apsio::Auth::Policy>(mv(config.authPolicy));
 	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log, {}};
+	auto maybeWorkspace = apsio::impl::TlsWorkspace::make(server.buffers());
+	if (!maybeWorkspace) {
+		return maybeWorkspace.moveError();
+	}
+	transport.workspace = maybeWorkspace.moveResult();
 	if (!config.forwardTo.empty()) {
 		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
 		return apsio::makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,
 																	  mv(forwarding));
 	}
 
-	auto maybeWorkspace = apsio::impl::TlsWorkspace::make(server.buffers());
-	if (!maybeWorkspace) {
-		return maybeWorkspace.moveError();
-	}
-	transport.workspace = maybeWorkspace.moveResult();
 	return apsio::makeListener<apsio::impl::TlsProtocol>(server, mv(policy), observer, config, mv(transport));
 #else
 	return makeError(SystemErrors::OPNOTSUPP, "listen: built without tls");
@@ -527,10 +530,16 @@ apsio::createServer(AtomValue protocol, Server& server, Observer& observer, Serv
 
 #if defined(__linux__)
 	if (config.gatewayUid) {
-		return makeListener<impl::GatewayProtocol>(server,
-												   std::make_shared<Auth::Policy>(mv(config.authPolicy)),
-												   observer,
-												   config);
+		auto transport = impl::Transport<impl::GatewayProtocol>{};
+#if defined(APSIO_WITH_TLS)
+		auto maybeWorkspace = impl::TlsWorkspace::make(server.buffers());
+		if (!maybeWorkspace) {
+			return maybeWorkspace.moveError();
+		}
+		transport.workspace = maybeWorkspace.moveResult();
+#endif
+		return makeListener<impl::GatewayProtocol>(server, std::make_shared<Auth::Policy>(mv(config.authPolicy)), observer,
+												   config, mv(transport));
 	}
 #endif
 #ifdef ASIO_HAS_LOCAL_SOCKETS

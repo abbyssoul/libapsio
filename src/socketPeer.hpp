@@ -71,13 +71,6 @@ int unacknowledgedSize(asio::detail::socket_type socket) noexcept;
 inline constexpr int AckDelayOption = 46;
 #endif
 
-/**
- * Acknowledge what arrives next without delay, on systems where prepareConnection can not limit the delay. The kernel
- * forgets this when data flows the other way, so it has to be asked for after each response. It helps less than a limit:
- * the kernel only does it for a few packets after a pause.
- */
-void acknowledgeAtOnce(asio::detail::socket_type socket) noexcept;
-
 }  // namespace impl
 }  // namespace apsio
 #endif  // APSIO_SRC_SOCKETPEER_HPP

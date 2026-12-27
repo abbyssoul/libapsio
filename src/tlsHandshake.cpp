@@ -15,14 +15,11 @@
 */
 #include "tlsHandshake.hpp"
 
-#include "handlerStorage.hpp"  // runsOutOfMemory
-
 #include <solace/posixErrorDomain.hpp>
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
-#include <openssl/x509.h>
 
 #include <new>
 #include <string_view>
@@ -62,21 +59,6 @@ findCipher(SSL const* ssl, TlsCipher& dest) noexcept {
 	case 0x1303: dest = TlsCipher::ChaCha20Poly1305; return true;
 	default: return false;
 	}
-}
-
-
-/// Append a certificate in DER. @return False if OpenSSL can not do that.
-bool
-append(X509* certificate, std::string& dest) {
-	auto const size = certificate ? i2d_X509(certificate, nullptr) : 0;
-	if (size <= 0) {
-		return false;
-	}
-
-	auto const offset = dest.size();
-	dest.resize(offset + static_cast<size_t>(size));
-	auto* position = reinterpret_cast<unsigned char*>(dest.data() + offset);
-	return i2d_X509(certificate, &position) == size;
 }
 
 }  // anonymous namespace
@@ -232,23 +214,7 @@ TlsHandshake::finish() noexcept {
 		return maybeSent.moveError();
 	}
 
-	std::string certificates;
-	auto isComplete = false;
-	auto const hasNoMemory = runsOutOfMemory([&]() {
-		isComplete = append(SSL_get0_peer_certificate(ssl), certificates);
-		auto* const chain = SSL_get_peer_cert_chain(ssl);
-		for (int i = 0; isComplete && i < sk_X509_num(chain); ++i) {
-			isComplete = append(sk_X509_value(chain, i), certificates);
-		}
-		certificates.shrink_to_fit();
-	});
-	if (hasNoMemory || !isComplete) {
-		ERR_clear_error();
-		return makeError(GenericError::NOMEM, "TLS certificates");
-	}
-
-	return apsio::Result<TlsEstablished>{types::okTag, TlsEstablished{.received		= maybeReceived.moveResult(),
-																	  .sent			= maybeSent.moveResult(),
-																	  .user			= mv(_user),
-																	  .certificates = mv(certificates)}};
+	return apsio::Result<TlsEstablished>{types::okTag, TlsEstablished{.received = maybeReceived.moveResult(),
+																	  .sent = maybeSent.moveResult(),
+																	  .identity = mv(_identity)}};
 }

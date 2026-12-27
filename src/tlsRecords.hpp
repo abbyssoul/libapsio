@@ -95,9 +95,13 @@ struct TlsTrafficKeys {
 	/**
 	 * Keys from the secret that the handshake has agreed on for a direction.
 	 * @param secret Its size has to be that of the hash of the cipher: 48 bytes for AES-256, 32 for the others.
+	 * @param number That of the next record, if there were others already.
 	 */
 	[[nodiscard]]
-	static Result<TlsTrafficKeys> make(TlsCipher cipher, Solace::MemoryView secret) noexcept;
+	static Result<TlsTrafficKeys> make(TlsCipher cipher, Solace::MemoryView secret, Solace::uint64 number = 0) noexcept;
+
+	/// Size of the secrets of a cipher.
+	static constexpr size_t secretSizeOf(TlsCipher cipher) noexcept { return cipher == TlsCipher::Aes256Gcm ? 48 : 32; }
 
 	TlsTrafficKeys(TlsTrafficKeys&& rhs) noexcept;
 	TlsTrafficKeys& operator= (TlsTrafficKeys&& rhs) noexcept;
@@ -110,6 +114,9 @@ struct TlsTrafficKeys {
 
 	Solace::MemoryView key() const noexcept;
 	Solace::MemoryView iv() const noexcept { return Solace::wrapMemory(_iv); }
+
+	/// What the keys were made of.
+	Solace::MemoryView secret() const noexcept { return Solace::wrapMemory(_secret).slice(0, secretSize()); }
 
 	/// Go on to the next secret, after a KeyUpdate.
 	Result<void> update() noexcept;
@@ -124,7 +131,7 @@ private:
 	explicit TlsTrafficKeys(TlsCipher cipher) noexcept
 		: _cipher{cipher} {}
 
-	size_t secretSize() const noexcept { return _cipher == TlsCipher::Aes256Gcm ? 48 : 32; }
+	size_t secretSize() const noexcept { return secretSizeOf(_cipher); }
 
 	/// The key and the IV of the secret. Numbers begin anew.
 	Result<void> derive() noexcept;
@@ -177,6 +184,8 @@ struct TlsRecordReader {
 	Result<Solace::Optional<TlsOpened>> open(TlsCiphers& ciphers, Solace::MutableMemoryView arrived,
 											 Solace::MutableMemoryView dest) noexcept;
 
+	TlsTrafficKeys const& keys() const noexcept { return _keys; }
+
 	/// Give the keys to somebody else. There is no way back.
 	TlsTrafficKeys release() && noexcept { return Solace::mv(_keys); }
 
@@ -212,6 +221,8 @@ struct TlsRecordWriter {
 	/// Seal the answer to TlsOpened::Kind::KeysWanted. Later records have new keys.
 	[[nodiscard]]
 	Result<Solace::MemoryView> sealKeyUpdate(TlsCiphers& ciphers, Solace::MutableMemoryView dest) noexcept;
+
+	TlsTrafficKeys const& keys() const noexcept { return _keys; }
 
 	/// Give the keys to somebody else, such as the kernel. All records that were sealed go first. There is no way back.
 	TlsTrafficKeys release() && noexcept { return Solace::mv(_keys); }

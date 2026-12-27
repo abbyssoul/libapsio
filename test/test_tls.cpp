@@ -1397,6 +1397,7 @@ struct TestForwarding : public TestTls {
 struct Backend {
 	bool	takesConnections;
 	bool	sendsOnThreads;
+	bool	usesKernel{true};  //!< If it can
 };
 
 struct TestForwardingTo : public TestForwarding, public ::testing::WithParamInterface<Backend> {
@@ -1405,6 +1406,7 @@ struct TestForwardingTo : public TestForwarding, public ::testing::WithParamInte
 	void SetUp() override {
 		TestForwarding::SetUp();
 		_takesConnections = GetParam().takesConnections;
+		_tls.usesKernel = GetParam().usesKernel;
 	}
 };
 
@@ -1418,6 +1420,9 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor(_me), "root"));  // By the server of the user
 	EXPECT_EQ(2U, _metrics.handshakes.size());
 	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
+#if defined(__linux__)
+	EXPECT_EQ(GetParam().takesConnections, _log.has(LogLevel::Info, "was handed over"));
+#endif
 	// The server of the user only knows where a client is if it has the connection itself
 	EXPECT_EQ(_log.has(LogLevel::Info, "was handed over"), std::ranges::any_of(_log.lines, [](auto const& line) {
 		return line.second.starts_with("127.0.0.1:") && line.second.contains(": Attach allowed: ");
@@ -1522,16 +1527,22 @@ TEST_P(TestForwardingTo, stalledHandshakeIsEnded) {
 
 INSTANTIATE_TEST_SUITE_P(Copies, TestForwardingTo, ::testing::Values(Backend{false, false}));
 INSTANTIATE_TEST_SUITE_P(HandsOver, TestForwardingTo, ::testing::Values(Backend{true, false}));
+INSTANTIATE_TEST_SUITE_P(HandsOverWithoutKernel, TestForwardingTo, ::testing::Values(Backend{true, false, false}));
 INSTANTIATE_TEST_SUITE_P(HandsOverToThreads, TestForwardingTo, ::testing::Values(Backend{true, true}));
 
 TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
-	_tls.usesKernel = false;  // The server of the user does not answer an offer to take the connection
 	_config.requestTimeout = std::chrono::milliseconds{300};
 	// Windows does not bind a Unix socket that has the option to reuse its address, which is the default here
 	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}, false};
 	listen();
 	auto const mine = issueFor(_me);
 	auto client = connect(&mine);
+#if defined(__linux__)
+	{  // It is offered the connection first, and does not take it
+		auto offer = asio::local::stream_protocol::socket{_iocontext};
+		ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(offer, handler); }));
+	}
+#endif
 	auto connection = asio::local::stream_protocol::socket{_iocontext};
 	ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
 
@@ -1624,10 +1635,6 @@ TEST_F(TestTls, listOfKeysMustBeWellFormed) {
 //----------------------------------------------------------------------------------------------------------------------
 
 TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
-	if (!hasKernelTls()) {
-		GTEST_SKIP() << "The kernel has no TLS: sudo modprobe tls";
-	}
-
 	listen();
 	auto const mine = issueFor(_me);
 	auto const& memory = getSystemHeapMemoryManager();
@@ -1638,9 +1645,7 @@ TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
 		{
 			auto client = connect(&mine);
 			ASSERT_EQ(Outcome::Attached, client.attach(_me));
-#if !defined(OPENSSL_NO_KTLS)
 			EXPECT_EQ(isTaken, memory.size() - before < 2 * impl::ForwardedSession::BufferSize);
-#endif
 		}
 		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
 		ASSERT_TRUE(_backend->terminate().isOk());
@@ -1668,23 +1673,70 @@ TEST_P(TestForwardingTo, clientCanLeaveWhenItHasReadAll) {
 	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
 }
 
-TEST_F(TestForwarding, onlyProtectedConnectionsAreTaken) {
+TEST_P(TestForwardingTo, keysCanBeChanged) {
+	serve(_me);
+	listen();
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+	ASSERT_EQ(Outcome::Attached, client.attach(_me));
+	EXPECT_TRUE(client.isAlive());
+	ASSERT_EQ(1, SSL_key_update(client.ssl(), SSL_KEY_UPDATE_NOT_REQUESTED));  // Any kernel can go on with its own
+	EXPECT_TRUE(client.isAlive());
+	EXPECT_TRUE(client.isAlive());
+}
+
+/// What a client sends together with the end of the handshake is handed over too
+TEST_P(TestForwardingTo, earlyRequestIsServed) {
+	serve(_me);
+	listen();
+	for (size_t const pieceSize : {13, 100000}) {
+		auto client = PiecewiseClient{_iocontext, _port, file("ca.crt"), issueFor(_me)};
+		ASSERT_TRUE(client.shakeHands());
+		client.add(styxe::Request::Version{8192, styxe::kProtocolVersion});
+		client.add(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(_me), ""});
+		ASSERT_TRUE(client.sendInPieces(pieceSize));
+		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), client.receiveResponse());
+		EXPECT_EQ(styxe::messageCodeOf<styxe::Response::Attach>(), client.receiveResponse());
+	}
+}
+
+TEST_F(TestForwarding, onlyWholeOffersAreTaken) {
 	_takesConnections = true;
 	serve(_me);
 	auto acceptor = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
-	auto plain = asio::ip::tcp::socket{_iocontext};
-	plain.connect(acceptor.local_endpoint());
+	auto client = asio::ip::tcp::socket{_iocontext};
+	client.connect(acceptor.local_endpoint());
 
-	for (auto const offered : {plain.native_handle(), STDIN_FILENO}) {
+	struct Offer {
+		int				descriptor;
+		impl::TlsCipher	cipher;
+		uint32			toldSize;
+		size_t			arrivedSize;
+		bool			isTaken;
+	};
+	auto const connection = client.native_handle();
+	auto const good = impl::TlsCipher::Aes128Gcm;
+	auto const arrived = std::vector<byte>(impl::TlsRecord::MaxSize + 1);
+	for (auto const& offer : {Offer{connection, good, 100, 100, true},
+							  Offer{connection, good, impl::TlsRecord::MaxSize, impl::TlsRecord::MaxSize, true},
+							  Offer{STDIN_FILENO, good, 0, 0, false},
+							  Offer{connection, static_cast<impl::TlsCipher>(3), 0, 0, false},
+							  Offer{connection, good, 100, 99, false},
+							  Offer{connection, good, 0xffffffff, 0, false},
+							  Offer{connection, good, impl::TlsRecord::MaxSize + 1, arrived.size(), false}}) {
 		auto gateway = asio::local::stream_protocol::socket{_iocontext};
 		gateway.connect({_forwardTo + '/' + _me});
-		ASSERT_FALSE(impl::sendConnection(gateway.native_handle(), offered));
+		auto secrets = impl::TlsSecrets{};
+		secrets.cipher = offer.cipher;
+		secrets.arrivedSize = offer.toldSize;
+		ASSERT_FALSE(impl::sendConnection(gateway.native_handle(), offer.descriptor, secrets,
+										  wrapMemory(arrived.data(), offer.arrivedSize)));
 		char answer = 0;
 		auto const outcome = outcomeOf(_iocontext, [&](auto handler) {
 			gateway.async_read_some(asio::buffer(&answer, 1), handler);
 		});
 		ASSERT_TRUE(outcome);
-		EXPECT_EQ(asio::error::eof, *outcome);
+		EXPECT_EQ(offer.isTaken, !*outcome) << offer.toldSize;
 	}
 }
 

@@ -111,22 +111,6 @@ PeerName::PeerName(asio::detail::socket_type socket) noexcept {
 }
 
 
-void
-apsio::impl::acknowledgeAtOnce([[maybe_unused]] asio::detail::socket_type socket) noexcept {
-#if defined(__linux__)
-	static bool const isLimited = [socket]() {  // The same for all connections
-		int microseconds = 0;
-		socklen_t size = sizeof(microseconds);
-		return ::getsockopt(socket, IPPROTO_TCP, AckDelayOption, &microseconds, &size) == 0;
-	}();
-	if (!isLimited) {
-		int const isQuick = 1;
-		::setsockopt(socket, IPPROTO_TCP, TCP_QUICKACK, &isQuick, sizeof(isQuick));  // Without it, all is only slower
-	}
-#endif
-}
-
-
 int
 apsio::impl::unacknowledgedSize([[maybe_unused]] asio::detail::socket_type socket) noexcept {
 #if defined(__linux__)

@@ -28,8 +28,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdio>  // std::remove
+#include <ctime>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -71,28 +75,68 @@ struct Client {
 
 struct TestTlsHandshake : public ::testing::Test {
 	void SetUp() override {
-		auto authority		  = pki::Spec{};
-		authority.commonName  = "users";
-		authority.isAuthority = true;
-		users				  = pki::issue(authority);
+		users				  = makeAuthority();
 		auto server			  = pki::Spec{};
 		server.usage		  = "serverAuth";
 		pki::issue(server).writeTo(directory.file("server.crt"), directory.file("server.key"));
 		users.writeTo(directory.file("users.crt"), directory.file("users.key"));
 
-		auto config					= apsio::TlsConfig{};
 		config.certificateChainFile = directory.file("server.crt");
 		config.privateKeyFile		= directory.file("server.key");
 		config.userAuthoritiesFile	= directory.file("users.crt");
 		config.userDomain			= "example.org";
-		auto maybeContext			= TlsContext::make(config, Log{&log});
-		ASSERT_TRUE(maybeContext.isOk());
-		context = maybeContext.moveResult();
+		context						= read(config);
+		ASSERT_TRUE(context);
+		begin();
+	}
 
+	void begin() {
 		auto maybeHandshake = TlsHandshake::make(context->sslContext().native_handle(), PeerName{});
 		ASSERT_TRUE(maybeHandshake.isOk());
 		handshake = maybeHandshake.moveResult();
 	}
+
+	std::shared_ptr<TlsContext> read(apsio::TlsConfig const& settings) {
+		auto maybeContext = TlsContext::make(settings, Log{&log});
+		return maybeContext ? maybeContext.moveResult() : nullptr;
+	}
+
+	static pki::Identity makeAuthority(pki::Identity const* issuer = nullptr) {
+		auto spec		 = pki::Spec{};
+		spec.commonName	 = issuer ? "department" : "users";
+		spec.isAuthority = true;
+		return pki::issue(spec, issuer);
+	}
+
+	/// What a session keeps of a client.
+	TlsIdentity connect(pki::Identity const& identity, X509* intermediate = nullptr) {
+		begin();
+		auto client = Client{&identity, "TLS_AES_256_GCM_SHA384", intermediate};
+		EXPECT_EQ(State::Done, run(client, 100000));
+		auto maybeEstablished = handshake->finish();
+		EXPECT_TRUE(maybeEstablished.isOk());
+		return maybeEstablished ? maybeEstablished.moveResult().identity : TlsIdentity{};
+	}
+
+	/// Whether the client would still be accepted with these settings.
+	bool isAccepted(TlsIdentity const& identity, apsio::TlsConfig const& settings) {
+		auto const other = read(settings);
+		EXPECT_TRUE(other);
+		auto copy = identity;
+		return other && other->accepts(copy, PeerName{}) && other->accepts(copy, PeerName{});  // Also the second time
+	}
+
+	/// Settings with a list of revoked certificates.
+	template <typename... Lists>
+	apsio::TlsConfig withLists(Lists const&... lists) {
+		auto settings				= config;
+		settings.revocationListFile = directory.file("revoked");
+		std::remove(settings.revocationListFile.c_str());
+		(pki::writeRevoked(settings.revocationListFile, *lists.first, lists.second), ...);
+		return settings;
+	}
+
+	using Revoked = std::pair<pki::Identity const*, std::vector<X509 const*>>;
 
 	pki::Identity issueFor(std::string const& user, pki::Identity const* issuer = nullptr) const {
 		auto spec	= pki::Spec{};
@@ -128,6 +172,7 @@ struct TestTlsHandshake : public ::testing::Test {
 
 	TempDirectory				  directory;
 	RecordedLog					  log;
+	apsio::TlsConfig			  config{};
 	pki::Identity				  users{};
 	std::shared_ptr<TlsContext>	  context;
 	std::unique_ptr<TlsHandshake> handshake;
@@ -155,7 +200,7 @@ TEST_P(TestTlsHandshakeOf, keysAreThoseOfTheClient) {
 		auto maybeEstablished = handshake->finish();
 		ASSERT_TRUE(maybeEstablished.isOk());
 		auto established = maybeEstablished.moveResult();
-		EXPECT_EQ("ann", established.user);
+		EXPECT_EQ("ann", established.identity.user);
 
 		auto arrived = std::vector<byte>(handshake->leftSize());
 		handshake->takeLeft(wrapMemory(arrived.data(), arrived.size()));
@@ -189,23 +234,80 @@ INSTANTIATE_TEST_SUITE_P(Ciphers, TestTlsHandshakeOf,
 										   "TLS_CHACHA20_POLY1305_SHA256"));
 
 
-TEST_F(TestTlsHandshake, certificatesCanBeVerifiedAgain) {
-	auto spec		   = pki::Spec{};
-	spec.commonName	   = "intermediate";
-	spec.isAuthority   = true;
-	auto const between = pki::issue(spec, &users);
-	auto const mine	   = issueFor("ann", &between);
-	auto	   client  = Client{&mine, "TLS_AES_256_GCM_SHA384", between.certificate.get()};
-	ASSERT_EQ(State::Done, run(client, 100000));
-	auto maybeEstablished = handshake->finish();
-	ASSERT_TRUE(maybeEstablished.isOk());
+TEST_F(TestTlsHandshake, clientStaysWithTheSameSettings) {
+	auto const between = makeAuthority(&users);
+	auto const mine	   = connect(issueFor("ann"));
+	auto const others  = connect(issueFor("bob", &between), between.certificate.get());
+	EXPECT_EQ("bob", others.user);
+	EXPECT_NE(mine.authority, others.authority);
+	EXPECT_EQ(mine.authority, connect(issueFor("eve")).authority);  // There is one for all of its clients
 
-	auto const& certificates = (*maybeEstablished).certificates;
-	EXPECT_EQ("ann", context->userOf(certificates, Log{}));
-	EXPECT_EQ("", context->userOf(std::string_view{certificates}.substr(0, certificates.size() - 1), Log{}));
-	EXPECT_EQ("", context->userOf(std::string_view{}, Log{}));
-	auto const first = static_cast<size_t>(i2d_X509(mine.certificate.get(), nullptr));
-	EXPECT_EQ("", context->userOf(std::string_view{certificates}.substr(0, first), Log{}));	 // Needs the other one
+	EXPECT_TRUE(isAccepted(mine, config));
+	EXPECT_TRUE(isAccepted(others, config));  // The certificate between is not in any file
+	EXPECT_FALSE(isAccepted(TlsIdentity{}, config));
+}
+
+TEST_F(TestTlsHandshake, clientOfAnotherAuthorityDoesNotStay) {
+	auto const between = makeAuthority(&users);
+	auto const mine	   = connect(issueFor("ann"));
+	auto const others  = connect(issueFor("bob", &between), between.certificate.get());
+
+	auto settings				 = config;
+	settings.userAuthoritiesFile = directory.file("new.crt");
+	makeAuthority().writeTo(directory.file("new.crt"), directory.file("new.key"));  // Its name is the same
+	EXPECT_FALSE(isAccepted(mine, settings));
+	EXPECT_FALSE(isAccepted(others, settings));
+
+	settings			= config;
+	settings.userDomain = "example.com";
+	EXPECT_FALSE(isAccepted(mine, settings));
+}
+
+TEST_F(TestTlsHandshake, revokedClientDoesNotStay) {
+	auto const between = makeAuthority(&users);
+	auto const first   = issueFor("ann");
+	auto const second  = issueFor("bob", &between);
+	auto const ann	   = connect(first);
+	auto const bob	   = connect(second, between.certificate.get());
+
+	EXPECT_TRUE(isAccepted(ann, withLists(Revoked{&users, {}})));
+	EXPECT_FALSE(isAccepted(bob, withLists(Revoked{&users, {}})));  // There has to be a list of each authority
+	EXPECT_TRUE(isAccepted(bob, withLists(Revoked{&users, {}}, Revoked{&between, {}})));
+
+	EXPECT_FALSE(isAccepted(ann, withLists(Revoked{&users, {first.certificate.get()}})));
+	EXPECT_FALSE(isAccepted(bob, withLists(Revoked{&users, {}}, Revoked{&between, {second.certificate.get()}})));
+	EXPECT_FALSE(isAccepted(bob, withLists(Revoked{&users, {between.certificate.get()}}, Revoked{&between, {}})));
+
+	auto const stranger = makeAuthority();  // Has the name of the authority, but not its key
+	EXPECT_FALSE(isAccepted(ann, withLists(Revoked{&stranger, {}})));
+
+	auto const outdated = withLists();
+	pki::writeRevoked(outdated.revocationListFile, users, {}, -pki::Day);
+	EXPECT_FALSE(isAccepted(ann, outdated));
+}
+
+TEST_F(TestTlsHandshake, expiredClientDoesNotStay) {
+	auto client = connect(issueFor("ann"));
+	EXPECT_NEAR(static_cast<double>(std::time(nullptr) + pki::Day), static_cast<double>(client.validUntil), 5);
+	client.validUntil = std::time(nullptr) - 1;
+	EXPECT_FALSE(isAccepted(client, config));
+}
+
+TEST_F(TestTlsHandshake, listedKeyStaysWithItsUser) {
+	auto const mine		 = issueFor("ann");
+	auto const client	 = connect(mine);
+	auto	   settings	 = config;
+	settings.pinnedKeysFile = directory.file("keys");
+	std::ofstream{settings.pinnedKeysFile} << mine.keyDigest() << " ann\n";
+	EXPECT_TRUE(isAccepted(client, settings));
+	settings.userAuthoritiesFile.clear();
+	settings.userDomain.clear();
+	EXPECT_TRUE(isAccepted(client, settings));
+
+	std::ofstream{settings.pinnedKeysFile} << mine.keyDigest() << " bob\n";
+	EXPECT_FALSE(isAccepted(client, settings));
+	std::ofstream{settings.pinnedKeysFile} << "";
+	EXPECT_FALSE(isAccepted(client, settings));
 }
 
 TEST_F(TestTlsHandshake, clientIsToldWhyItIsRefused) {

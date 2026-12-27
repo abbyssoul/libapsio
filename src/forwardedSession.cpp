@@ -51,7 +51,7 @@ impl::isSocketName(std::string const& user) noexcept {
 }
 
 
-ForwardedSession::ForwardedSession(ForwardedTlsSocket&& client,
+ForwardedSession::ForwardedSession(TlsSocket&& client,
 								   std::string directory,
 								   Server& server,
 								   std::shared_ptr<Auth::Policy> authPolicy,
@@ -80,7 +80,7 @@ ForwardedSession::~ForwardedSession() { closeHandedOver(); }
 
 
 apsio::Result<std::shared_ptr<ForwardedSession>>
-ForwardedSession::make(ForwardedTlsSocket&& client,
+ForwardedSession::make(TlsSocket&& client,
 					   std::string directory,
 					   Server& server,
 					   std::shared_ptr<Auth::Policy> authPolicy,
@@ -96,7 +96,7 @@ ForwardedSession::make(ForwardedTlsSocket&& client,
 	if (!responses) {
 		return responses.moveError();
 	}
-	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + ForwardedTlsSocket::OwnMemory);
+	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + TlsSocket::OwnMemory);
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
@@ -131,7 +131,6 @@ ForwardedSession::start() {
 			_metrics->onHandshake(std::chrono::steady_clock::now() - begun);
 		}
 
-		_client.identifyPeer();
 		connect();
 	}));
 }
@@ -166,6 +165,7 @@ ForwardedSession::connect() {
 			return;
 		}
 
+		_client.identifyPeer();
 		log().info("Forwarding user '{}' to '{}'", _client.user(), _backendPath);
 		cancelDeadline();
 		copyRequests();
@@ -183,7 +183,9 @@ ForwardedSession::handOver() {
 		_backend.close(ignored);
 		connect();
 	};
-	if (sendConnection(_backend.native_handle(), _client.next_layer().native_handle())) {
+	auto secrets = TlsSecrets{};
+	_client.describe(secrets);
+	if (sendConnection(_backend.native_handle(), _client.next_layer().native_handle(), secrets, _client.arrived())) {
 		refuse();
 		return;
 	}
@@ -228,7 +230,7 @@ void
 ForwardedSession::closeHandedOver() noexcept {
 #if defined(__linux__)
 	if (_handedOver >= 0) {
-		auto const guard = NoSigPipe{};  // As with ForwardedTlsSocket::close
+		auto const guard = NoSigPipe{};  // As with TlsSocket::close
 		::shutdown(_handedOver, SHUT_RDWR);  // The other server may still have it
 		::close(exchange(_handedOver, -1));
 	}
@@ -315,7 +317,7 @@ ForwardedSession::cancelDeadline() {
 
 
 void
-ForwardedSession::recheckPeer(TlsContext const& credentials) {
+ForwardedSession::recheckPeer(TlsContext& credentials) {
 	if (!_isTerminated && !_client.isAcceptedBy(credentials)) {
 		log().warning("Forwarding ended: the certificate of '{}' is not accepted any more", _client.user());
 		count(ClientEvent::Failed);
@@ -326,7 +328,7 @@ ForwardedSession::recheckPeer(TlsContext const& credentials) {
 
 bool
 ForwardedSession::logEnd(char const* activity, asio::error_code const& ec) const {
-	if (ec == asio::error::eof || ec == asio::error::operation_aborted || ForwardedTlsSocket::isEndOfStream(ec)) {
+	if (ec == asio::error::eof || ec == asio::error::operation_aborted || TlsSocket::isEndOfStream(ec)) {
 		return false;
 	}
 

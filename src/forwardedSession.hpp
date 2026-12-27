@@ -24,7 +24,7 @@
 #include "buffers.hpp"
 #include "handlerStorage.hpp"
 #include "socketPeer.hpp"
-#include "tls.hpp"
+#include "tlsSocket.hpp"
 
 #include <solace/memoryResource.hpp>
 
@@ -44,8 +44,8 @@ bool isSocketName(std::string const& user) noexcept;
 
 /**
  * Proves the identity of a client by TLS, and then copies everything between it and the server that listens on the
- * socket named after its user. The messages are not looked at: that is up to the other server. If the kernel has the keys
- * of the connection, that server can take it over. Then there is nothing to copy, and this only waits for the end.
+ * socket named after its user. The messages are not looked at: that is up to the other server. If that one can take the
+ * connection over, it gets the keys. Then there is nothing to copy, and this only waits for the end.
  */
 class ForwardedSession final :
 		public Session,
@@ -56,7 +56,7 @@ public:
 	static constexpr Solace::uint32 BufferSize = 64 * 1024;
 
 	static Result<std::shared_ptr<ForwardedSession>>
-	make(ForwardedTlsSocket&& client,
+	make(TlsSocket&& client,
 		 std::string directory,
 		 Server& server,
 		 std::shared_ptr<Auth::Policy> authPolicy,
@@ -64,7 +64,7 @@ public:
 		 Server::BaseConfig const& config,
 		 std::shared_ptr<void> connectionToken);
 
-	ForwardedSession(ForwardedTlsSocket&& client,
+	ForwardedSession(TlsSocket&& client,
 					 std::string directory,
 					 Server& server,
 					 std::shared_ptr<Auth::Policy> authPolicy,
@@ -93,7 +93,7 @@ public:
 	void endWithoutMemory();
 
 	/// End the session unless its client is accepted with new settings of the listener.
-	void recheckPeer(TlsContext const& credentials);
+	void recheckPeer(TlsContext& credentials);
 
 private:
 	/// A handler for an operation of this session, that uses the given storage. @see guarded, within
@@ -133,7 +133,7 @@ private:
 	}
 
 	MetricsSink*							_metrics;  //!< Or nullptr
-	ForwardedTlsSocket								_client;
+	TlsSocket								_client;
 	PeerName								_peerName;
 	asio::local::stream_protocol::socket	_backend;
 	asio::steady_timer						_deadline;

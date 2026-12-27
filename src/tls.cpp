@@ -15,7 +15,6 @@
 */
 #include "tls.hpp"
 
-#include "socketPeer.hpp"
 #include "tlsHandshake.hpp"
 
 #include <openssl/err.h>
@@ -24,9 +23,13 @@
 #include <openssl/x509v3.h>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 
 using namespace Solace;
@@ -44,24 +47,38 @@ struct Deleter {
 
 using GeneralNamesPtr = std::unique_ptr<GENERAL_NAMES, Deleter<GENERAL_NAMES_free>>;
 using CertificatePtr = std::unique_ptr<X509, Deleter<X509_free>>;
+using IntegerPtr = std::unique_ptr<ASN1_INTEGER, Deleter<ASN1_INTEGER_free>>;
+using ListPtr = std::unique_ptr<X509_CRL, Deleter<X509_CRL_free>>;
 using StoreContextPtr = std::unique_ptr<X509_STORE_CTX, Deleter<X509_STORE_CTX_free>>;
 
-struct CertificatesDeleter {
+struct StackDeleter {
 	void operator() (STACK_OF(X509)* certificates) const noexcept { sk_X509_pop_free(certificates, X509_free); }
+	void operator() (STACK_OF(X509_CRL)* lists) const noexcept { sk_X509_CRL_pop_free(lists, X509_CRL_free); }
 };
-using CertificatesPtr = std::unique_ptr<STACK_OF(X509), CertificatesDeleter>;
+using CertificatesPtr = std::unique_ptr<STACK_OF(X509), StackDeleter>;
+using ListsPtr = std::unique_ptr<STACK_OF(X509_CRL), StackDeleter>;
 
-void
-freeVerifiedUser(void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) noexcept {  // NOLINT(runtime/int)
-	delete static_cast<std::string*>(ptr);
-}
+/// What became of an authority with the settings of a context.
+struct Standing {
+	bool					isTrusted{false};
+	bool					needsLists{false};  //!< Whether clients are only accepted if a list of the revoked exists
+	std::vector<ListPtr>	lists{};  //!< Those of the authority that are valid
+};
 
-int
-verifiedUserIndex() noexcept {
-	static int const index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, freeVerifiedUser);
-	return index;
-}
+}  // anonymous namespace
 
+
+/// Whoever issued certificates of clients. It is shared by the sessions of all of them.
+struct apsio::impl::TlsAuthority {
+	CertificatePtr			certificate;
+	CertificatesPtr			chain;  //!< All of the way to the root that is trusted, if there are others
+	TlsDigest				digest{};  //!< Of all of these
+	std::string				domain;	 //!< Of users, when it was trusted
+	std::optional<Standing>	standing{};	 //!< Once somebody has asked for it
+};
+
+
+namespace /*anonymous*/ {
 
 /// Refuse a configuration. The log tells the administrator why: an Error only has a fixed text.
 Error
@@ -86,9 +103,21 @@ noPassphrase(char*, int, int, void*) {
 }
 
 
-bool
-isHexDigit(char c) noexcept {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+/// Read a SHA-256 in lower case hexadecimal digits.
+std::optional<TlsDigest>
+parseDigest(std::string const& text) noexcept {
+	auto digest = TlsDigest{};
+	if (text.size() != 2 * digest.size()) {
+		return std::nullopt;
+	}
+	for (size_t i = 0; i < digest.size(); ++i) {
+		auto const* const digits = text.data() + 2 * i;
+		auto const [end, ec] = std::from_chars(digits, digits + 2, digest[i], 16);
+		if (ec != std::errc{} || end != digits + 2) {
+			return std::nullopt;
+		}
+	}
+	return digest;
 }
 
 /// Convert ASCII letters to lower case, whatever the locale is.
@@ -105,14 +134,14 @@ toLower(std::string text) {
  * Read a list of keys and their users: a SHA-256 in hexadecimal digits and a name on each line, '#' begins a comment.
  * A line that is not understood is an error. If it was skipped, an administrator could not tell.
  */
-apsio::Result<std::map<std::string, std::string>>
+apsio::Result<std::map<TlsDigest, std::string>>
 readPinnedKeys(Log log, std::string const& fileName) {
 	auto file = std::ifstream{fileName};
 	if (!file) {
 		return refuse(log, "list of keys", fileName);
 	}
 
-	std::map<std::string, std::string> keys;
+	std::map<TlsDigest, std::string> keys;
 	std::string line;
 	while (std::getline(file, line)) {
 		auto words = std::istringstream{line.substr(0, line.find('#'))};
@@ -123,12 +152,11 @@ readPinnedKeys(Log log, std::string const& fileName) {
 			continue;
 		}
 
-		digest = toLower(mv(digest));
-		auto const isDigest = digest.size() == 2 * SHA256_DIGEST_LENGTH && std::ranges::all_of(digest, isHexDigit);
-		if (!isDigest || !(words >> user) || (words >> rest)) {
+		auto const key = parseDigest(toLower(mv(digest)));
+		if (!key || !(words >> user) || (words >> rest)) {
 			return refuse(log, "list of keys", fileName);
 		}
-		if (!keys.try_emplace(mv(digest), mv(user)).second) {  // Whose key is it?
+		if (!keys.try_emplace(*key, mv(user)).second) {  // Whose key is it?
 			return refuse(log, "list of keys, as a key is repeated,", fileName);
 		}
 	}
@@ -136,34 +164,136 @@ readPinnedKeys(Log log, std::string const& fileName) {
 		return refuse(log, "list of keys", fileName);
 	}
 
-	return apsio::Result<std::map<std::string, std::string>>{types::okTag, mv(keys)};
+	return apsio::Result<std::map<TlsDigest, std::string>>{types::okTag, mv(keys)};
 }
 
 
-/// SHA-256 of the public key of a certificate, in hexadecimal digits. Empty on failure.
-std::string
-keyDigest(X509* certificate) {
+/// SHA-256 of the public key of a certificate, or none on failure.
+std::optional<TlsDigest>
+keyDigest(X509 const* certificate) noexcept {
 	unsigned char* der = nullptr;
 	auto const size = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(certificate), &der);
 	if (size <= 0) {
-		return {};
+		return std::nullopt;
 	}
 
-	unsigned char digest[SHA256_DIGEST_LENGTH];
-	auto const isOk = EVP_Digest(der, static_cast<size_t>(size), digest, nullptr, EVP_sha256(), nullptr) == 1;
+	auto digest = TlsDigest{};
+	auto const isOk = EVP_Digest(der, static_cast<size_t>(size), digest.data(), nullptr, EVP_sha256(), nullptr) == 1;
 	OPENSSL_free(der);
-	if (!isOk) {
-		return {};
+	return isOk ? std::optional{digest} : std::nullopt;
+}
+
+
+/// One digest for the first of some certificates, and all that follow it.
+std::optional<TlsDigest>
+digestFrom(STACK_OF(X509) const* chain, int first) noexcept {
+	auto digest = TlsDigest{};
+	for (int i = first; i < sk_X509_num(chain); ++i) {
+		std::array<TlsDigest, 2> both{digest};
+		if (X509_digest(sk_X509_value(chain, i), EVP_sha256(), both[1].data(), nullptr) != 1 ||
+			EVP_Digest(both.data(), sizeof(both), digest.data(), nullptr, EVP_sha256(), nullptr) != 1) {
+			return std::nullopt;
+		}
+	}
+	return digest;
+}
+
+
+/// Seconds since 1970, or 0 if it is not known.
+int64
+secondsOf(ASN1_TIME const* time) noexcept {
+	int days = 0;
+	int seconds = 0;
+	auto const now = std::chrono::system_clock::now();
+	if (ASN1_TIME_diff(&days, &seconds, nullptr, time) != 1) {
+		return 0;
+	}
+	return std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() +
+		   int64{days} * 24 * 60 * 60 + seconds;
+}
+
+
+/// Keep the number of a certificate. That of one that is not positive, or too long, is not valid: none is kept.
+void
+keepSerial(X509 const* certificate, TlsIdentity& identity) noexcept {
+	auto const* const serial = X509_get0_serialNumber(certificate);
+	auto const size = ASN1_STRING_length(serial);
+	if (ASN1_STRING_type(serial) == V_ASN1_INTEGER && size > 0 && static_cast<size_t>(size) <= identity.serial.size()) {
+		std::copy_n(ASN1_STRING_get0_data(serial), size, identity.serial.begin());
+		identity.serialSize = static_cast<byte>(size);
+	}
+}
+
+
+/**
+ * Whether a list of an authority tells which of all its certificates are revoked, as of now. OpenSSL knows other kinds,
+ * that only list some of them.
+ */
+bool
+isUsable(X509_CRL* list, X509* authority) noexcept {
+	auto* const key = X509_get0_pubkey(authority);
+	auto const* const nextUpdate = X509_CRL_get0_nextUpdate(list);
+	if (!key || X509_CRL_verify(list, key) != 1 || X509_cmp_current_time(X509_CRL_get0_lastUpdate(list)) >= 0 ||
+		(nextUpdate && X509_cmp_current_time(nextUpdate) <= 0)) {
+		return false;
+	}
+	if (X509_CRL_get_ext_by_NID(list, NID_issuing_distribution_point, -1) >= 0) {
+		return false;
+	}
+	return X509_CRL_get_ext_by_critical(list, 1, -1) < 0;  // Also that of a list that only has changes
+}
+
+
+/// Decide whether an authority may still issue certificates of clients.
+Standing
+judge(TlsAuthority const& authority, X509_STORE* store, Log const& log) {
+	auto standing = Standing{};
+	auto const verification = StoreContextPtr{X509_STORE_CTX_new()};
+	// All of the chain but the certificate of the client was made for authorities, so there is no purpose to check
+	if (!verification ||
+		X509_STORE_CTX_init(verification.get(), store, authority.certificate.get(), authority.chain.get()) != 1 ||
+		X509_STORE_CTX_set_trust(verification.get(), X509_TRUST_SSL_CLIENT) != 1) {
+		return standing;
+	}
+	if (X509_verify_cert(verification.get()) != 1) {
+		log.warning("TLS: an authority is not accepted any more: {}",
+					X509_verify_cert_error_string(X509_STORE_CTX_get_error(verification.get())));
+		return standing;
+	}
+	standing.isTrusted = true;
+
+	auto const flags = X509_VERIFY_PARAM_get_flags(X509_STORE_CTX_get0_param(verification.get()));
+	standing.needsLists = (flags & X509_V_FLAG_CRL_CHECK) != 0;
+	if (standing.needsLists) {
+		auto const lists = ListsPtr{
+			X509_STORE_CTX_get1_crls(verification.get(), X509_get_subject_name(authority.certificate.get()))};
+		while (lists && sk_X509_CRL_num(lists.get()) > 0) {
+			auto list = ListPtr{sk_X509_CRL_pop(lists.get())};
+			if (isUsable(list.get(), authority.certificate.get())) {
+				standing.lists.push_back(mv(list));
+			}
+		}
+	}
+	return standing;
+}
+
+
+/// Whether the certificate of a client is on a list. True if that can not be told.
+bool
+isRevoked(TlsIdentity const& identity, Standing const& standing) noexcept {
+	if (!standing.needsLists) {
+		return false;
 	}
 
-	constexpr char Digits[] = "0123456789abcdef";
-	std::string text;
-	text.reserve(2 * SHA256_DIGEST_LENGTH);
-	for (auto const value : digest) {
-		text += Digits[value >> 4];
-		text += Digits[value & 0xf];
+	auto const serial = IntegerPtr{ASN1_INTEGER_new()};
+	if (standing.lists.empty() || identity.serialSize == 0 || !serial ||
+		ASN1_STRING_set(serial.get(), identity.serial.data(), identity.serialSize) != 1) {
+		return true;
 	}
-	return text;
+	return std::ranges::any_of(standing.lists, [&](ListPtr const& list) {
+		X509_REVOKED* entry = nullptr;
+		return X509_CRL_get0_by_serial(list.get(), &entry, serial.get()) != 0;
+	});
 }
 
 
@@ -249,11 +379,6 @@ TlsContext::make(TlsConfig const& config, Log log) {
 	SSL_CTX_set_session_cache_mode(ssl, SSL_SESS_CACHE_OFF);
 
 	context->_usesKernel = config.usesKernel;
-#if defined(SSL_OP_ENABLE_KTLS)
-	if (config.usesKernel) {  // Without support for it, OpenSSL encrypts
-		SSL_CTX_set_options(ssl, SSL_OP_ENABLE_KTLS);
-	}
-#endif
 
 	if (SSL_CTX_use_certificate_chain_file(ssl, config.certificateChainFile.c_str()) != 1) {
 		return refuse(log, "certificate", config.certificateChainFile);
@@ -295,14 +420,21 @@ TlsContext::make(TlsConfig const& config, Log log) {
 }
 
 
-std::string
-TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log log) const {
+TlsIdentity
+TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log const& log) {
+	auto identity = TlsIdentity{};
+	auto const digest = keyDigest(certificate);
+	if (!digest) {
+		log.warning("TLS: certificate refused: it has no key that can be used");
+		return {};
+	}
+	identity.keyDigest = *digest;
+
 	// A key that is listed belongs to its user, whoever signed the certificate and until when: the list is what counts
-	if (!_pinnedKeys.empty()) {
-		auto const pinned = _pinnedKeys.find(keyDigest(certificate));
-		if (pinned != _pinnedKeys.end()) {
-			return pinned->second;
-		}
+	auto const pinned = _pinnedKeys.find(*digest);
+	if (pinned != _pinnedKeys.end()) {
+		identity.user = pinned->second;
+		return identity;
 	}
 
 	if (!_hasAuthorities) {
@@ -318,39 +450,54 @@ TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log log) con
 	auto user = userInAddress(certificate, _domain);
 	if (user.empty()) {
 		log.warning("TLS: certificate refused: it does not have one email address in the domain of users");
+		return {};
 	}
-	return user;
+
+	auto* const chain = X509_STORE_CTX_get0_chain(verification);
+	auto const hasIssuer = sk_X509_num(chain) > 1;  // Otherwise the certificate is trusted itself
+	auto* const issuer = sk_X509_value(chain, hasIssuer ? 1 : 0);
+	auto const authorityDigest = digestFrom(chain, hasIssuer ? 1 : 0);
+	if (!issuer || !authorityDigest) {
+		return {};
+	}
+	auto& shared = authority(*authorityDigest);
+	if (!shared) {
+		auto found = std::make_shared<TlsAuthority>();
+		found->chain.reset(X509_chain_up_ref(chain));
+		if (!found->chain || X509_up_ref(issuer) != 1) {
+			return {};
+		}
+		found->certificate.reset(issuer);
+		if (hasIssuer) {  // The next client has another one
+			X509_free(sk_X509_shift(found->chain.get()));
+		}
+		found->digest = *authorityDigest;
+		found->domain = _domain;
+		shared = mv(found);
+	}
+
+	identity.authority = shared;
+	identity.validUntil = secondsOf(X509_get0_notAfter(certificate));
+	keepSerial(certificate, identity);
+	identity.user = mv(user);
+	return identity;
 }
 
 
 int
 TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 	try {
-		auto* const certificate = X509_STORE_CTX_get0_cert(verification);
-		auto* const ssl = static_cast<SSL*>(
-				X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()));
-		auto* const handshake = TlsHandshake::of(ssl);
-		// For a gateway OpenSSL uses the socket itself, on Linux. Elsewhere there is no name
-		auto const peer = handshake ? handshake->client()
-						: ssl		? PeerName{static_cast<asio::detail::socket_type>(SSL_get_rfd(ssl))}
-									: PeerName{};
-		auto const& context = *static_cast<TlsContext const*>(self);
-		auto user = context.verify(certificate, verification, context._log.of(peer.view()));
-		if (!user.empty()) {
-			if (handshake) {
-				handshake->user(mv(user));
-			} else if (ssl) {
-				auto const idx = verifiedUserIndex();
-				if (idx >= 0) {
-					auto cached = std::make_unique<std::string>(mv(user));
-					delete static_cast<std::string*>(SSL_get_ex_data(ssl, idx));
-					if (SSL_set_ex_data(ssl, idx, cached.get()) == 1) {
-						cached.release();
-					}
-				}
+		auto const* const ssl =
+			static_cast<SSL*>(X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()));
+		auto& context = *static_cast<TlsContext*>(self);
+		if (auto* const handshake = TlsHandshake::of(ssl)) {
+			auto identity = context.verify(X509_STORE_CTX_get0_cert(verification), verification,
+										   context._log.of(handshake->client().view()));
+			if (!identity.user.empty()) {
+				handshake->identity(mv(identity));
+				X509_STORE_CTX_set_error(verification, X509_V_OK);
+				return 1;
 			}
-			X509_STORE_CTX_set_error(verification, X509_V_OK);
-			return 1;
 		}
 	} catch (std::exception const&) {  // Out of memory. OpenSSL is C: an exception must not pass through it.
 	}
@@ -362,73 +509,55 @@ TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 }
 
 
-std::string
-TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain, Log log) const {
-	auto const verification = StoreContextPtr{X509_STORE_CTX_new()};
-	auto* const store = SSL_CTX_get_cert_store(const_cast<asio::ssl::context&>(_context).native_handle());
-	if (!verification || X509_STORE_CTX_init(verification.get(), store, certificate, chain) != 1 ||
-		X509_STORE_CTX_set_default(verification.get(), "ssl_client") != 1) {
-		return {};
+bool
+TlsContext::accepts(TlsIdentity& identity, PeerName const& client) {
+	ERR_clear_error();
+	auto const log = _log.of(client.view());
+	auto const refuse = [&log](std::string_view why) {
+		ERR_clear_error();
+		log.warning("TLS: certificate not accepted any more: {}", why);
+		return false;
+	};
+
+	auto const pinned = _pinnedKeys.find(identity.keyDigest);
+	if (pinned != _pinnedKeys.end()) {
+		return pinned->second == identity.user || refuse("its key is listed for somebody else");
+	}
+	if (!identity.authority) {
+		return refuse("its key is not listed");
+	}
+	if (!_hasAuthorities || identity.authority->domain != _domain) {
+		return refuse("the settings for authorities are others");
 	}
 
-	return verify(certificate, verification.get(), log);
-}
+	auto const now = std::chrono::system_clock::now().time_since_epoch();
+	if (std::chrono::duration_cast<std::chrono::seconds>(now).count() >= identity.validUntil) {
+		return refuse("it has expired");
+	}
 
-
-std::string
-TlsContext::userOf(std::string_view certificates, Log log) const {
-	auto const others = CertificatesPtr{sk_X509_new_null()};
-	auto first = CertificatePtr{};
-	auto const* position = reinterpret_cast<unsigned char const*>(certificates.data());
-	auto const* const end = position + certificates.size();
-	while (position != end) {
-		auto const size = static_cast<long>(end - position);  // NOLINT(runtime/int): as OpenSSL has it
-		auto certificate = CertificatePtr{d2i_X509(nullptr, &position, size)};
-		if (!others || !certificate) {
-			ERR_clear_error();
-			return {};
+	auto& shared = authority(identity.authority->digest);
+	if (!shared) {
+		auto const& known = *identity.authority;
+		auto same = std::make_shared<TlsAuthority>();
+		same->chain.reset(X509_chain_up_ref(known.chain.get()));
+		if (!same->chain || X509_up_ref(known.certificate.get()) != 1) {
+			return refuse("there is no memory");
 		}
-		if (!first) {
-			first = mv(certificate);
-		} else if (sk_X509_push(others.get(), certificate.get()) > 0) {
-			static_cast<void>(certificate.release());  // The others have it
-		} else {
-			return {};
-		}
+		same->certificate.reset(known.certificate.get());
+		same->digest = known.digest;
+		same->domain = known.domain;
+		shared = mv(same);
+	}
+	if (!shared->standing) {
+		shared->standing = judge(*shared, SSL_CTX_get_cert_store(_context.native_handle()), _log);
 	}
 
-	return first ? userOf(first.get(), others.get(), log) : std::string{};
-}
-
-
-void
-ForwardedTlsSocket::identifyPeer() {
-	auto* const ssl = native_handle();
-	auto const idx = verifiedUserIndex();
-	if (idx >= 0) {
-		if (auto* const cached = static_cast<std::string*>(SSL_get_ex_data(ssl, idx))) {
-			_user = mv(*cached);
-			SSL_set_ex_data(ssl, idx, nullptr);
-			delete cached;
-		}
+	if (!shared->standing->isTrusted) {
+		return refuse("nor is its authority");
 	}
-	if (_user.empty()) {
-		_user = userIn(*_tls);
+	if (isRevoked(identity, *shared->standing)) {
+		return refuse("it is revoked, or there is no valid list of its authority");
 	}
-	auto const peer = PeerName{next_layer().native_handle()};
-	_tls->log().of(peer.view()).info("TLS: connection of '{}': the {} encrypts, and the {} decrypts", _user,
-									 sendsInKernel() ? "kernel" : "library", receivesInKernel() ? "kernel" : "library");
-}
-
-
-std::string
-ForwardedTlsSocket::userIn(TlsContext const& context) const {
-	auto* const ssl = const_cast<ForwardedTlsSocket*>(this)->native_handle();
-	auto* const certificate = SSL_get0_peer_certificate(ssl);
-
-	auto const peer = PeerName{const_cast<ForwardedTlsSocket*>(this)->next_layer().native_handle()};
-
-	return certificate
-			? context.userOf(certificate, SSL_get_peer_cert_chain(ssl), context.log().of(peer.view()))
-			: std::string{};
+	identity.authority = shared;  // What is known of the old settings is not needed any more
+	return true;
 }

@@ -22,6 +22,7 @@
 #define APSIO_SRC_TLSHANDSHAKE_HPP
 
 #include "socketPeer.hpp"  // PeerName
+#include "tlsIdentity.hpp"
 #include "tlsRecords.hpp"
 
 #include "apsio/types.hpp"
@@ -33,7 +34,6 @@
 #include <openssl/ssl.h>
 
 #include <memory>
-#include <string>
 
 
 namespace apsio {
@@ -43,8 +43,7 @@ namespace impl {
 struct TlsEstablished {
 	TlsTrafficKeys	received;  //!< For what the client sends
 	TlsTrafficKeys	sent;	   //!< For what we send
-	std::string		user;	   //!< Whom the certificate belongs to
-	std::string		certificates;  //!< That of the client, then the others it has sent, all in DER
+	TlsIdentity		identity;  //!< Of the client
 };
 
 
@@ -80,7 +79,7 @@ struct TlsHandshake {
 	PeerName const& client() const noexcept { return _client; }
 
 	/// Set by whoever verifies the certificate.
-	void user(std::string&& name) noexcept { _user = Solace::mv(name); }
+	void identity(TlsIdentity&& client) noexcept { _identity = Solace::mv(client); }
 
 	/// Go on with bytes of the client. Those that follow the handshake are kept, @see leftSize
 	State advance(Solace::MemoryView arrived) noexcept;
@@ -126,7 +125,7 @@ private:
 	PeerName						_client;
 	Secret							_clientSecret;
 	Secret							_serverSecret;
-	std::string						_user;
+	TlsIdentity						_identity;
 	unsigned long					_error{0};  // NOLINT(runtime/int)
 };
 
