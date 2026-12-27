@@ -15,7 +15,7 @@ set(TEST_SOURCE_FILES
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND TEST_SOURCE_FILES test_tls.cpp)
+  list(APPEND TEST_SOURCE_FILES test_tls.cpp test_tlsRecords.cpp)
 endif()
 
 find_package(GTest REQUIRED)
@@ -53,6 +53,9 @@ set(ALLOCATION_TESTS test_bufferAllocation)
 if (NOT WIN32)
   list(APPEND ALLOCATION_TESTS test_serverAllocation test_threadAllocation)
 endif()
+if (APSIO_WITH_TLS)
+  list(APPEND ALLOCATION_TESTS test_tlsRecordAllocation)
+endif()
 
 foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
   add_executable(${ALLOCATION_TEST} EXCLUDE_FROM_ALL ${ALLOCATION_TEST}.cpp)
@@ -69,6 +72,9 @@ endforeach()
 if (NOT WIN32 AND APSIO_WITH_TLS)
   target_compile_definitions(test_serverAllocation PRIVATE APSIO_WITH_TLS)
   target_link_libraries(test_serverAllocation PRIVATE OpenSSL::SSL)
+endif()
+if (APSIO_WITH_TLS)
+  target_link_libraries(test_tlsRecordAllocation PRIVATE OpenSSL::Crypto)
 endif()
 # With a shared library, its internals have to be part of the test
 target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)

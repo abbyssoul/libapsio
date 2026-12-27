@@ -60,7 +60,7 @@ Each layer knows only the one below it, and gives results by value. Two cuts mat
 | `reactor.{hpp,cpp}` | `epoll`, and the same with Asio for other systems | 350 |
 | `shard.{hpp,cpp}` | The loop, table of sessions, finished work | 500 |
 | `clock.{hpp,cpp}` | Deadlines | 150 |
-| `tlsRecords.{hpp,cpp}` | Records and keys | 300 |
+| `tlsRecords.{hpp,cpp}` | Records and keys | 610, with comments |
 | `tlsHandshake.{hpp,cpp}` | OpenSSL in memory, and the secrets | 250 |
 | `connection.{hpp,cpp}` | Receive, send, pass keys to the kernel | 350 |
 | `session.{hpp,cpp}` | Order and flow of requests | 800 |
@@ -281,29 +281,33 @@ half way would lock everybody out for 30 s. The rest waits in the queue of the k
 
 ```cpp
 /// Keys of one direction. Whoever has them is the only one who can use them.
-struct TrafficKeys {
-	TrafficKeys(TrafficKeys&&) noexcept;  // No copies
-	~TrafficKeys();  // Zeroes them
+struct TlsTrafficKeys {
+	TlsTrafficKeys(TlsTrafficKeys&&) noexcept;  // No copies
+	~TlsTrafficKeys();  // Zeroes them
 };
 
-struct RecordReader {
+struct TlsRecordReader {
 	/// Decrypt the first record, if it is whole.
-	/// @param dest Where to: over the record itself, or a lent buffer.
+	/// @param dest Where the text goes, as far as it fits. The rest stays where the record was.
 	/// @return What it was, none if there is not enough, or an error, after which the connection must be closed.
-	Result<Optional<Opened>> open(MutableMemoryView arrived, MutableMemoryView dest) noexcept;
+	Result<Optional<TlsOpened>> open(TlsCiphers&, MutableMemoryView arrived, MutableMemoryView dest) noexcept;
 };
 
-struct RecordWriter {
+struct TlsRecordWriter {
 	/// Each call uses up a number: send the result, or never use these keys again.
-	Result<MemoryView> seal(ContentType type, MemoryView text, MutableMemoryView dest) noexcept;
+	Result<MemoryView> seal(TlsCiphers&, TlsContent type, MemoryView text, MutableMemoryView dest) noexcept;
+
+	/// The answer to a client that wants new keys. Later records have them.
+	Result<MemoryView> sealKeyUpdate(TlsCiphers&, MutableMemoryView dest) noexcept;
 
 	/// The kernel goes on from here. There is no way back.
-	TrafficKeys release() && noexcept;
+	TlsTrafficKeys release() && noexcept;
 };
 ```
 
 The ciphers are those that OpenSSL offers by default for TLS 1.3: AES-128 and AES-256 with GCM, and ChaCha20-Poly1305.
-OpenSSL does the encryption (`EVP`), with one context for each shard and cipher.
+OpenSSL does the encryption (`EVP`), with one context for each shard and cipher, in `TlsCiphers`. A context gets its
+cipher once. To name it again for each record makes OpenSSL allocate memory each time: `test_tlsRecordAllocation`.
 
 **The rules, each with a test:**
 
@@ -437,7 +441,7 @@ Easy to lose, as the code for it is spread:
 - **Load:** the runs of apsiod with 10,000 and 100,000 clients, and the storm.
 
 **Before it is released, somebody other than its author has to review `tlsRecords` and `tlsHandshake`.** That is the
-reason to keep them at some 550 lines, and in a step of their own.
+reason to keep them small, and in a step of their own.
 
 ## Steps
 
@@ -460,8 +464,32 @@ client the same memory. Reads and writes of 4 and 256 KiB differed by 1.5% at mo
 
 After step 2 the memory that is left is mostly the 24 KiB of the session itself. Step 3 removes that.
 
-**The trial did not try reads and writes.** Our own decryption on large writes is the largest unknown of this plan, so
-step 2 measures it first, before the gateway and the reload are changed.
+**Step 2 has begun with the records** (27 December 2026): `src/tlsRecords.cpp`, tested against RFC 8448 and OpenSSL. No
+session uses them yet. Our own decryption on large writes was the largest unknown of this plan, so it was measured first,
+with the records put under today's session for a trial. The server had one core, and a file system in memory:
+
+| Processor time for a write, against the kernel decrypting | Loopback, i7-1370P | 1 Gb/s, i7-14700 |
+| --- | --- | --- |
+| 256 KiB, 16 clients | 24% less | 13% less |
+| 256 KiB, one client | 21% less | 13% less |
+| 64 KiB | 14% less | 11% less* |
+| 4 KiB | 11% less | 18% less |
+
+These are medians of three rounds each, in cycles. On loopback they were counted. On the servers, where that is not
+allowed, they are the processor time multiplied by the clock rate, and less exact. The one with * was measured before
+OpenSSL's allocation for each record was removed. Time alone fell by 14% for 256 KiB on the i7-14700, but only by 2% for
+4 KiB, as the clock rate was lower then: do not rely on that line. An i7-9700T as the server, also before that, took 12 to 23% less.
+
+- **Throughput was the same** over 1 Gb/s: 116 MB/s, with as many wake-ups. So small pieces from a network card, which
+  loopback does not have, are no problem.
+- **Reads of 256 KiB** changed by 1% over the network. The kernel still encrypted them.
+- **OpenSSL as it is used for a crowd today** takes 12 to 31% more than the kernel, not less. So a crowd gains most.
+- **Most of the gain** is less work around the decryption: in a profile, crypto and TLS were 38% of the kernel's way and
+  36% of ours, of a smaller total, and the other work of the kernel fell from 38% to 25%.
+
+So the way back that was planned, to let the kernel decrypt for clients that send much, is not needed on these computers.
+**Not measured:** a processor of ARM such as the Raspberry Pi, more than 1 Gb/s between two computers, and slow disks. The
+trial did not answer requests for new keys, and it still had OpenSSL's memory, so the 30 KiB are not confirmed either.
 
 **Step 3 is the large one,** and can not be divided without building something twice. Old and new session are in the
 branch together until all tests pass with the new one, but only one of them is ever merged.
