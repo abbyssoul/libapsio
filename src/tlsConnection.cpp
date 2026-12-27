@@ -242,9 +242,7 @@ TlsConnection::describe(TlsSecrets& dest) const noexcept {
 
 MemoryView
 TlsConnection::arrived() const noexcept {
-	return _received.empty() ? MemoryView{}
-							 : wrapMemory(static_cast<byte const*>(_received.memory.get()), _received.end)
-								   .slice(_received.textEnd, _received.end);
+	return _received.memory.view().slice(_received.textEnd, _received.end);
 }
 
 
@@ -267,7 +265,7 @@ size_t
 TlsConnection::takeText(MutableMemoryView dest) noexcept {
 	auto const size = std::min<size_t>(_received.textEnd - _received.begin, dest.size());
 	if (size > 0) {
-		std::memcpy(dest.dataAddress(), _received.memory.get() + _received.begin, size);
+		std::memcpy(dest.dataAddress(), _received.memory.view().slice(_received.begin, _received.end).dataAddress(), size);
 		_received.begin += static_cast<uint32>(size);
 		if (_received.empty()) {
 			_received = {};
@@ -284,15 +282,18 @@ TlsConnection::keep(MemoryView text, MemoryView records) noexcept {
 		return true;
 	}
 
-	_received.memory.reset(new (std::nothrow) byte[size]);
-	if (!_received.memory) {
+	auto const buffers = _workspace->buffers.lock();
+	auto maybeMemory = buffers ? buffers->allocate(size) : makeError(GenericError::NOMEM, "TLS record");
+	if (!maybeMemory) {
 		return false;
 	}
+	_received.memory = maybeMemory.moveResult();
+	auto dest = _received.memory.view();
 	if (!text.empty()) {
-		std::memcpy(_received.memory.get(), text.dataAddress(), text.size());
+		std::memcpy(dest.dataAddress(), text.dataAddress(), text.size());
 	}
 	if (!records.empty()) {
-		std::memcpy(_received.memory.get() + text.size(), records.dataAddress(), records.size());
+		std::memcpy(dest.slice(text.size(), size).dataAddress(), records.dataAddress(), records.size());
 	}
 	_received.begin = 0;
 	_received.textEnd = static_cast<uint32>(text.size());
@@ -340,7 +341,8 @@ TlsConnection::read(asio::mutable_buffer buffer, size_t& size, asio::error_code&
 	auto scratch = _workspace->memory.view();
 	auto arrived = scratch.slice(0, _received.end - _received.begin);
 	if (!arrived.empty()) {
-		std::memcpy(arrived.dataAddress(), _received.memory.get() + _received.begin, arrived.size());
+		auto const kept = _received.memory.view().slice(_received.begin, _received.end);
+		std::memcpy(arrived.dataAddress(), kept.dataAddress(), kept.size());
 		_received = {};
 	}
 

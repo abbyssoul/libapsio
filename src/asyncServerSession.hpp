@@ -1318,14 +1318,7 @@ spawnSession(typename Protocol::socket&& channel,
 		return outBuf.moveError();
 
 	using SessionType = impl::AsyncSession<Protocol>;
-	constexpr auto OwnMemory = []() -> size_t {
-		if constexpr (impl::HasHandshake<typename Protocol::socket>) {
-			return Protocol::socket::OwnMemory;
-		} else {
-			return 0;
-		}
-	}();
-	auto ownMemory = buffers.reserve(sizeof(SessionType) + sizeof(impl::RequestSlot) + OwnMemory);
+	auto ownMemory = buffers.reserve(sizeof(SessionType) + sizeof(impl::RequestSlot));
 	if (!ownMemory)
 		return ownMemory.moveError();
 

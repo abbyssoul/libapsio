@@ -182,35 +182,50 @@ counts towards `maxConnections`, has `requestTimeout` and `authTimeout`, and hap
 
 The strategy `CertificateUsers` then compares that user with the name in the `attach`.
 
-`ConnectionListener::reloadCredentials` reads all files again and applies them to new connections. It also verifies the certificates of open
-sessions again, and ends those that would now be refused or belong to another user. If a file can not be used, nothing
-changes. Expired certificates do not end a session by themselves.
+`ConnectionListener::reloadCredentials` reads all files again and applies them to new connections. It also decides
+again on the clients that are connected, and ends the sessions of those that would now be refused or belong to another
+user. If a file can not be used, nothing changes. Expired certificates do not end a session by themselves.
+
+A session does not keep the certificate for this, but a `TlsIdentity` of about 120 bytes: the user, the digest of the
+key, the serial number, the end of validity, and a reference to the authority, which all of its clients share. The
+signature was verified when the client connected, and does not change. So each authority is verified once, with OpenSSL
+and the new files, and for each client there is only a serial number to look up. Whatever can not be decided ends the
+session, and the client connects again: for example, when a key is not listed any more, but its certificate is good too.
 
 There are no session tickets and no resumption: each connection verifies the certificate. It also lets the kernel's 9P
 client take over a connection after the handshake, as it understands no TLS message but data.
 
+### Handshake and records
+
+OpenSSL only does the handshake, in memory, without the socket: `TlsHandshake`. It is created when the first bytes of a
+client arrive, takes about 70 KiB, and is gone when it is done. It tells the secrets of the connection to the callback
+that is meant for a log of keys, which is the only public way to get them. They are never written anywhere.
+
+From then on, `TlsConnection` has the keys, and works with whole records: `TlsRecordReader` and `TlsRecordWriter`. These
+know TLS 1.3 after a handshake and nothing else, and refuse whatever does not belong in a connection of 9P. OpenSSL only
+provides the ciphers. All connections of a listener share its contexts and one buffer of 256 KiB, `TlsWorkspace`:
+nothing stays in there when a function returns. What a connection has to keep is
+
+- **a record that has arrived in part.** It is only allocated while there is one, but always counted: a healthy client must
+  not be closed because the network has cut a record, and there is no memory;
+- **a record that the socket did not take whole.** Its number is used up, so it has to be sent as it is.
+
+A client can ask for new keys. The answer is sent before the next data, whoever sends that.
+
+**Nobody but its author has reviewed this code yet. That has to be done before a release.**
+
 ### Encryption by the kernel
 
-On Linux, OpenSSL gives the keys to the kernel after the handshake if `TlsConfig::usesKernel` is set, as by default.
-It needs all of these, and otherwise OpenSSL goes on to encrypt, which the log says for each connection:
+On Linux, the kernel gets the keys for sending if `TlsConfig::usesKernel` is set, as by default, and the module `tls` is
+loaded. A process without privileges can not do that: `modprobe tls`, or let systemd do it. Otherwise the library
+encrypts, which the log says for each connection. It does not matter how OpenSSL was built.
 
-- **The kernel module `tls`.** A process without privileges can not load it: `modprobe tls`, or let systemd do it.
-- **An OpenSSL built for it.** The recipe of ConanCenter has no option for that yet, so `ci/export-openssl.sh` exports
-  one that has. Conan ignores the option with other recipes.
+The gain is in reads without copies, and in threads that can send. For small messages, the kernel takes a little more time
+than the library. Before Linux 6.14 the kernel can not take new keys: a client that asks for them is disconnected then.
 
-From `crowdSize` sessions on, 4,096 by default, OpenSSL decrypts for new clients, and the kernel only encrypts. The
-kernel keeps each record until it is whole. With some network cards, a packet that waits keeps 32 KiB in use, and nobody
-counts that: 100,000 clients that wrote at once took all memory of a computer with 15 GiB. OpenSSL takes what there is
-out of the socket. With small receive windows, so that clients can not send ahead, it was no better. OpenSSL has a trap
-here: with `SSL_OP_ENABLE_KTLS`, it tries the kernel again when a client changes keys, and when that fails, it loses what
-it had read ahead. So `TlsStream` clears that option after the handshake.
-
-The gain is in reads without copies. For small messages it makes no difference. From Linux 7.2 on, the kernel also
-decrypts large writes straight into the buffer of the request, which saves a copy. Older kernels could be told to, with
-`TLS_RX_EXPECT_NO_PAD`, but a client that pads its messages then gets wrong data into the buffer. So they are not.
-
-`asio::ssl::stream` can not be used for this, as it encrypts in memory. So `TlsStream` lets OpenSSL use the socket
-itself, and waits with Asio until that is ready.
+The kernel never decrypts. It would keep each record until it is whole. With some network cards, a packet that waits
+keeps 32 KiB in use, and nobody counts that: 100,000 clients that wrote at once took all memory of a computer with
+15 GiB. It is also slower: see [the measurements](proposals/reactor-session-tls.md#steps).
 
 ### Forwarding
 
@@ -218,13 +233,14 @@ A server can only use the files of a disk as the user it runs as. With `Config::
 many users: the listener does the handshake, and then a `ForwardedSession` connects to the Unix socket that has the name
 of the certificate's user, in the given directory. The server of that user listens there. There are two ways to go on:
 
-- **Handing over.** If the kernel encrypts and decrypts, and that server has `gatewayUid`, it gets the TCP connection
-  itself, over the Unix socket. Then the forwarding process has nothing to do until the end. The Unix socket stays
-  open: either side ends the connection by closing it. If the client wants new keys, the connection ends, as only the
-  OpenSSL of the forwarding process could make them.
+- **Handing over.** If that server has `gatewayUid`, it gets the TCP connection itself over the Unix socket, together
+  with its keys and what has arrived already. Then the forwarding process has nothing to do until the end, and zeroes
+  its own copy of the keys when it ends. The Unix socket stays open: either side ends the connection by closing it. No
+  support of the kernel is needed. The server of the user could see all of this data anyway, so it learns nothing new.
 - **Copying.** Otherwise it copies bytes, and does not read the 9P, and the server of the user does everything else as
   if the client was local. This always works: a server that does not know the offer closes the socket, and is
-  connected to once more.
+  connected to once more. The offer has a version, `TLS2`. The first one needed the kernel to have the keys, so a
+  gateway and a server of different versions copy.
 
 In both cases:
 
@@ -412,9 +428,11 @@ Handlers of cancelled operations still run later. They see that the session has 
   30 s, healthy clients were closed when the network was full, as TCP waited longer after each lost packet. Only clients
   that have attached can borrow. If nobody has any and it still does not fit, the session ends. An eighth of the memory
   is not lent, for new sessions.
-- **A session counts its own size** too, and what OpenSSL has for it. A TLS client is about 60 KiB when it has connected,
-  and 76 KiB once a request was worked on by another thread, as the session has room to receive the next one meanwhile.
-  Others are 27 and 43 KiB. The manager does not allocate all of that, so `BufferPool::reserve` only keeps account.
+- **A session counts its own size** too. A TLS client is about 27 KiB when it has connected, as one without TLS, and
+  43 KiB once a request was worked on by another thread, as the session has room to receive the next one meanwhile. A TLS
+  record of which only a part has arrived, or could be sent, takes up to 16.6 KiB more, and is counted for that time. If
+  there is no memory for it, the session ends. OpenSSL has another 70 KiB during the handshake, which is not counted. The
+  manager does not allocate all of that, so `BufferPool::reserve` only keeps account.
   `TestTlsFiles.memoryOfSessionsIsCounted` compares it with what is really allocated. Sessions can take up to seven
   eighths of the limit. Then new ones are refused, and those that exist work on fewer requests at once, so that there is
   something left for large messages. Open files, and the data that waits in sockets, are not counted.

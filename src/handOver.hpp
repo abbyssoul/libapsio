@@ -80,8 +80,6 @@ struct GatewaySocket {
 #else
 	/// Nothing can be handed over without TLS.
 	struct Connection {
-		static constexpr size_t OwnMemory = 0;
-
 		asio::generic::stream_protocol::socket& next_layer() noexcept { return socket; }
 
 		asio::generic::stream_protocol::socket socket;
@@ -109,9 +107,6 @@ struct GatewaySocket {
 
 	/// Whether this is a connection of the network, that the gateway has handed over.
 	bool isHandedOver() const noexcept { return _control.is_open(); }
-
-	/// Memory besides this object.
-	static constexpr size_t OwnMemory = Connection::OwnMemory;
 
 	/// Whether something may be sent past this object.
 	bool sendsInKernel() const noexcept {

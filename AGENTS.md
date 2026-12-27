@@ -30,14 +30,19 @@ Apply them to library code, examples and tests. Keep changes local and require C
   handlers of a session in `completion`, or `guarded`, see `src/handlerStorage.hpp`. `noexcept` functions must not
   allocate, not even for the text of a log message. `test_serverAllocation` checks it: extend it with new operations.
 - Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `spawnSession` reserves
-  (`OwnMemory`). Only messages were counted once, and 100,000 clients got the server killed far below its limit.
+  through `BufferPool::reserve`. Only messages were counted once, and 100,000 clients got the server killed far below its
+  limit. Memory for a rare case is taken when it is needed: counting it for each client refuses clients for nothing.
 - Nothing done for one session may take longer the more sessions there are. A search through all of them when one
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
-- For a crowd, OpenSSL decrypts and the kernel only encrypts, see `crowdSize`. Do not add small receive windows for it: they
-  were built and measured, and made no difference. `SSL_OP_ENABLE_KTLS` has to be cleared once OpenSSL receives: with new
-  keys it tried the kernel again and lost the request that it had read ahead, so clients waited for ever.
+- OpenSSL only does the TLS handshake, in memory. `TlsConnection` then decrypts, and the kernel only ever encrypts. Never
+  let it decrypt: it keeps parts of records that nobody counts, and it was slower. Do not add small receive windows: they
+  were built and measured, and made no difference.
+- The number of a TLS record must never be used twice with a key. So there is one owner of `TlsTrafficKeys`, a sealed
+  record that was not sent whole is kept, and a gateway only goes on itself if the other server has not taken the keys.
+- `TlsWorkspace` is shared by all connections of a listener. Nothing may stay in it when a function returns, and only
+  the thread of the server may use it.
 - A time limit for receiving is one for the longest pause, and long: on a full network, TCP doubles its wait after each
   lost packet, so nothing arrives from a healthy client for more than 30 s. With 30 s, 1,281 of 10,000 writers were
   closed. Starting the 30 s again with each part did not help. See `stallTimeout`.

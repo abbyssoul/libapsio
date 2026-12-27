@@ -76,8 +76,8 @@ struct TlsConfig {
 
 	/**
 	 * Let the kernel encrypt connections if it can, so that the content of files on a disk is sent without copying it.
-	 * This needs Linux with the module "tls", which a process without privileges can not load, and an OpenSSL that was
-	 * built with support for it. Otherwise OpenSSL encrypts, as it does without this: the log tells for each connection.
+	 * This needs Linux with the module "tls", which a process without privileges can not load. Otherwise the library
+	 * encrypts, as it does without this: the log tells for each connection. The library always decrypts.
 	 */
 	bool usesKernel{true};
 };
@@ -110,7 +110,7 @@ struct Workers {
 	/**
 	 * Send large responses, and encrypt them if the kernel does the TLS of the connection. They never wait for a client,
 	 * so there is no use for more of them than processors. Without these, the thread of the server sends everything,
-	 * and small requests of others wait meanwhile. Only used on Linux. If OpenSSL encrypts, the server's thread does it.
+	 * and small requests of others wait meanwhile. Only used on Linux. If the library encrypts, the server's thread does it.
 	 */
 	asio::any_io_executor	sends{};
 };

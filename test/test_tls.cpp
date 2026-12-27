@@ -1043,8 +1043,7 @@ TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
 	auto const used = static_cast<double>(inUseBefore - inUse()) / ClientCount;
 	auto const known = static_cast<double>(countedBefore - counted()) / ClientCount;
 	EXPECT_LE(used * 0.97, known);
-	// A client can send the first part of a record at any time, and then that is kept. There is always room for one
-	EXPECT_LE(known, used * 1.1 + impl::TlsRecord::MaxSize);
+	EXPECT_LE(known, used * 1.1);
 	RecordProperty("used", std::to_string(used));
 	RecordProperty("known", std::to_string(known));
 }

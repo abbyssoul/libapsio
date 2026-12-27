@@ -96,7 +96,7 @@ ForwardedSession::make(TlsSocket&& client,
 	if (!responses) {
 		return responses.moveError();
 	}
-	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + TlsSocket::OwnMemory);
+	auto ownMemory = memory.reserve(sizeof(ForwardedSession));
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}

@@ -90,13 +90,13 @@ struct TlsSecrets {
  * is decrypted here. What is sent is encrypted by the kernel, if it is asked to and can do that. Then files can be sent
  * without copying them, by any thread. Otherwise that is done here too.
  *
+ * Besides this object, it only has memory for a record that has arrived or could be sent in part. That is taken from the
+ * buffers of the server, which count it, and without memory the connection ends. For the time of a handshake OpenSSL
+ * takes about 70 KiB, which is not counted.
+ *
  * It has to stay where it is, and open or closed but not destroyed, until the handlers of its operations were called.
  */
 struct TlsConnection {
-	/// Memory besides this object, in bytes: a record that has arrived in part. For the time of a handshake OpenSSL takes
-	/// about 70 KiB, which is not counted.
-	static constexpr size_t OwnMemory = TlsRecord::MaxSize;
-
 	using next_layer_type	= asio::generic::stream_protocol::socket;
 	using lowest_layer_type = next_layer_type::lowest_layer_type;
 	using executor_type		= next_layer_type::executor_type;
@@ -196,10 +196,10 @@ private:
 
 	/// Bytes that have to wait until the client sends or takes more.
 	struct Kept {
-		std::unique_ptr<Solace::byte[]>	memory{};
-		Solace::uint32					begin{0};
-		Solace::uint32					textEnd{0};  //!< Up to here it is decrypted already
-		Solace::uint32					end{0};
+		Solace::MemoryResource	memory{};
+		Solace::uint32			begin{0};
+		Solace::uint32			textEnd{0};  //!< Up to here it is decrypted already
+		Solace::uint32			end{0};
 
 		bool empty() const noexcept { return begin == end; }
 	};
