@@ -1,9 +1,9 @@
 # Plan: Reactor, session and TLS anew
 
-**Status:** proposed on 27 December 2026. [Step 1](#steps) is built.
+**Status:** proposed on 27 December 2026. [Steps 1 and 2](#steps) are built.
 
 This is the detailed plan for step 1 of apsiod's proposal for
-[a million clients](https://github.com/abbyssoul/apsiod/blob/master/docs/proposals/million-clients.md), which has the
+[a million clients](https://github.com/abbyssoul/apsiod/blob/main/docs/proposals/million-clients.md), which has the
 reasons and the measurements of the trial. This document says what the code will look like, which behaviour has to stay,
 and in which order to build it so that each step can be merged, measured and, if it disappoints, stopped.
 
@@ -464,9 +464,30 @@ client the same memory. Reads and writes of 4 and 256 KiB differed by 1.5% at mo
 
 After step 2 the memory that is left is mostly the 24 KiB of the session itself. Step 3 removes that.
 
-**Step 2 has begun with the records** (27 December 2026): `src/tlsRecords.cpp`, tested against RFC 8448 and OpenSSL. No
-session uses them yet. Our own decryption on large writes was the largest unknown of this plan, so it was measured first,
-with the records put under today's session for a trial. The server had one core, and a file system in memory:
+**Step 2 is done** (28 December 2026): `tlsRecords`, `tlsHandshake`, `tlsConnection` and `tlsSocket`. Before a release,
+somebody else still has to review them. What it had to reach:
+
+| | Before | After | |
+| --- | --- | --- | --- |
+| Memory of a TLS client, idle with an open file, all included | 60.7 KiB | **26.7 KiB** | 240,000 clients on an i7-14700. On a Raspberry Pi 5 about the same |
+| Memory in the process, for one that has worked | 76 KiB | 41 KiB | 42 KiB are used. The rest is not counted |
+| Cycles for a `getattr`, 1,024 clients | 36,600 | 31,600 | 14% less |
+| Reading and writing 4 KiB, 1,024 clients | 80,800 and 81,700 | 74,100 and 73,900 | 8 and 10% less |
+| Writing 64 KiB, 64 clients | 203,000 | 175,000 | 14% less |
+| Writing 256 KiB, 16 clients | 642,000 | 521,000 | 19% less |
+| Reading 256 KiB, 16 clients and one | 629,000 and 631,000 | 625,000 and 628,000 | 1% less, so no change |
+
+The cycles are those of the whole process on one small core of an i7-1370P, with the kernel encrypting, over loopback:
+medians of three rounds, which differed by 4% at most. No kind of request became slower. The
+[load tests](https://github.com/abbyssoul/apsiod/blob/main/docs/proposals/million-clients.md#after-step-2) are of
+apsiod.
+
+Not tested: systems other than Linux, new keys while a kernel before 6.14 encrypts, and a gateway of an older version
+together with a new server on real computers.
+
+**How the records were chosen.** Our own decryption on large writes was the largest unknown of this plan, so it was
+measured first, on 27 December, with the records put under the old session for a trial. The server had one core, and a
+file system in memory:
 
 | Processor time for a write, against the kernel decrypting | Loopback, i7-1370P | 1 Gb/s, i7-14700 |
 | --- | --- | --- |
@@ -488,14 +509,19 @@ OpenSSL's allocation for each record was removed. Time alone fell by 14% for 256
   36% of ours, of a smaller total, and the other work of the kernel fell from 38% to 25%.
 
 So the way back that was planned, to let the kernel decrypt for clients that send much, is not needed on these computers.
-**Not measured:** a processor of ARM such as the Raspberry Pi, more than 1 Gb/s between two computers, and slow disks. The
-trial did not answer requests for new keys, and it still had OpenSSL's memory, so the 30 KiB are not confirmed either.
+**Not measured:** large writes on a processor of ARM such as the Raspberry Pi, more than 1 Gb/s between two computers, and
+slow disks.
 
 **Step 3 is the large one,** and can not be divided without building something twice. Old and new session are in the
 branch together until all tests pass with the new one, but only one of them is ever merged.
 
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.
+
+**For step 3, from the load tests of step 2:** file descriptors are the next limit after memory. A client that has a file
+open takes two, and one that works on a file of its own four, so 524,288 for a process are 131,000 clients that work.
+Clients that read the same file can share its descriptor, as NGINX does with its cache of open files, as long as they
+hold no locks. Without any left, creating a file is answered with `EIO` instead of `EMFILE`.
 
 **Found on the way, and not part of this:** each change to a file calls every session that asked for news, on the thread
 of the server (`Vfs::changed`), and to end such a session searches the list of all. With many such clients, that is what
