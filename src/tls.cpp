@@ -16,7 +16,7 @@
 #include "tls.hpp"
 
 #include "socketPeer.hpp"
-
+#include "tlsHandshake.hpp"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -43,7 +43,13 @@ struct Deleter {
 };
 
 using GeneralNamesPtr = std::unique_ptr<GENERAL_NAMES, Deleter<GENERAL_NAMES_free>>;
+using CertificatePtr = std::unique_ptr<X509, Deleter<X509_free>>;
 using StoreContextPtr = std::unique_ptr<X509_STORE_CTX, Deleter<X509_STORE_CTX_free>>;
+
+struct CertificatesDeleter {
+	void operator() (STACK_OF(X509)* certificates) const noexcept { sk_X509_pop_free(certificates, X509_free); }
+};
+using CertificatesPtr = std::unique_ptr<STACK_OF(X509), CertificatesDeleter>;
 
 void
 freeVerifiedUser(void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) noexcept {  // NOLINT(runtime/int)
@@ -242,6 +248,7 @@ TlsContext::make(TlsConfig const& config, Log log) {
 	SSL_CTX_set_num_tickets(ssl, 0);
 	SSL_CTX_set_session_cache_mode(ssl, SSL_SESS_CACHE_OFF);
 
+	context->_usesKernel = config.usesKernel;
 #if defined(SSL_OP_ENABLE_KTLS)
 	if (config.usesKernel) {  // Without support for it, OpenSSL encrypts
 		SSL_CTX_set_options(ssl, SSL_OP_ENABLE_KTLS);
@@ -280,6 +287,7 @@ TlsContext::make(TlsConfig const& config, Log log) {
 		context->_pinnedKeys = maybeKeys.moveResult();
 	}
 
+	SSL_CTX_set_keylog_callback(ssl, &TlsHandshake::onSecret);
 	SSL_CTX_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
 	SSL_CTX_set_cert_verify_callback(ssl, &TlsContext::verifyPeer, context.get());
 
@@ -321,12 +329,17 @@ TlsContext::verifyPeer(X509_STORE_CTX* verification, void* self) {
 		auto* const certificate = X509_STORE_CTX_get0_cert(verification);
 		auto* const ssl = static_cast<SSL*>(
 				X509_STORE_CTX_get_ex_data(verification, SSL_get_ex_data_X509_STORE_CTX_idx()));
-		// Only on Linux does OpenSSL use the socket itself. Elsewhere there is no name
-		auto const peer = ssl ? PeerName{static_cast<asio::detail::socket_type>(SSL_get_rfd(ssl))} : PeerName{};
+		auto* const handshake = TlsHandshake::of(ssl);
+		// For a gateway OpenSSL uses the socket itself, on Linux. Elsewhere there is no name
+		auto const peer = handshake ? handshake->client()
+						: ssl		? PeerName{static_cast<asio::detail::socket_type>(SSL_get_rfd(ssl))}
+									: PeerName{};
 		auto const& context = *static_cast<TlsContext const*>(self);
 		auto user = context.verify(certificate, verification, context._log.of(peer.view()));
 		if (!user.empty()) {
-			if (ssl) {
+			if (handshake) {
+				handshake->user(mv(user));
+			} else if (ssl) {
 				auto const idx = verifiedUserIndex();
 				if (idx >= 0) {
 					auto cached = std::make_unique<std::string>(mv(user));
@@ -362,8 +375,34 @@ TlsContext::userOf(X509* certificate, STACK_OF(X509)* chain, Log log) const {
 }
 
 
+std::string
+TlsContext::userOf(std::string_view certificates, Log log) const {
+	auto const others = CertificatesPtr{sk_X509_new_null()};
+	auto first = CertificatePtr{};
+	auto const* position = reinterpret_cast<unsigned char const*>(certificates.data());
+	auto const* const end = position + certificates.size();
+	while (position != end) {
+		auto const size = static_cast<long>(end - position);  // NOLINT(runtime/int): as OpenSSL has it
+		auto certificate = CertificatePtr{d2i_X509(nullptr, &position, size)};
+		if (!others || !certificate) {
+			ERR_clear_error();
+			return {};
+		}
+		if (!first) {
+			first = mv(certificate);
+		} else if (sk_X509_push(others.get(), certificate.get()) > 0) {
+			static_cast<void>(certificate.release());  // The others have it
+		} else {
+			return {};
+		}
+	}
+
+	return first ? userOf(first.get(), others.get(), log) : std::string{};
+}
+
+
 void
-TlsSocket::identifyPeer() {
+ForwardedTlsSocket::identifyPeer() {
 	auto* const ssl = native_handle();
 	auto const idx = verifiedUserIndex();
 	if (idx >= 0) {
@@ -383,11 +422,11 @@ TlsSocket::identifyPeer() {
 
 
 std::string
-TlsSocket::userIn(TlsContext const& context) const {
-	auto* const ssl = const_cast<TlsSocket*>(this)->native_handle();
+ForwardedTlsSocket::userIn(TlsContext const& context) const {
+	auto* const ssl = const_cast<ForwardedTlsSocket*>(this)->native_handle();
 	auto* const certificate = SSL_get0_peer_certificate(ssl);
 
-	auto const peer = PeerName{const_cast<TlsSocket*>(this)->next_layer().native_handle()};
+	auto const peer = PeerName{const_cast<ForwardedTlsSocket*>(this)->next_layer().native_handle()};
 
 	return certificate
 			? context.userOf(certificate, SSL_get_peer_cert_chain(ssl), context.log().of(peer.view()))

@@ -21,7 +21,7 @@ set(SOURCE_FILES
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsRecords.cpp tlsStream.cpp)
+  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsHandshake.cpp tlsRecords.cpp tlsSocket.cpp tlsStream.cpp)
 endif()
 
 add_library(${PROJECT_NAME} ${SOURCE_FILES})

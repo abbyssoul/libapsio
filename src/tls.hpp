@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 
 namespace apsio {
@@ -56,6 +57,9 @@ struct TlsContext {
 
 	asio::ssl::context& sslContext() noexcept { return _context; }
 
+	/// Whether the kernel is to encrypt, if it can.
+	bool usesKernel() const noexcept { return _usesKernel; }
+
 	Log const& log() const noexcept { return _log; }
 
 	/**
@@ -68,6 +72,10 @@ struct TlsContext {
 	 */
 	std::string
 	userOf(X509* certificate, STACK_OF(X509)* chain, Log log) const;
+
+	/// As above. @param certificates That of the client and then the others, as TlsEstablished has them.
+	std::string
+	userOf(std::string_view certificates, Log log) const;
 
 private:
 	TlsContext(std::string domain, Log const& log);
@@ -83,17 +91,17 @@ private:
 	std::string							_domain;  //!< Of the email addresses of users
 	std::map<std::string, std::string>	_pinnedKeys;  //!< SHA-256 of a public key -> user
 	bool								_hasAuthorities{false};
+	bool								_usesKernel{false};
 	Log									_log;
 };
 
 
-/// A connection protected by TLS, with the part of the interface of a socket that sessions use.
-struct TlsSocket final : public TlsStream {
+/// A connection of a gateway. The kernel gets the keys of both directions, so that another process can have it.
+struct ForwardedTlsSocket final : public TlsStream {
 	using Base = TlsStream;
 
-	TlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context,
-			  Decrypts who = Decrypts::KernelIfItCan)
-		: Base{Solace::mv(connection), context->sslContext(), who}
+	ForwardedTlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context)
+		: Base{Solace::mv(connection), context->sslContext()}
 		, _tls{Solace::mv(context)}
 	{}
 
@@ -129,12 +137,6 @@ private:
 	std::string					_user;
 };
 
-
-/// Stands for TLS over TCP where a protocol of Asio is expected.
-struct TlsProtocol {
-	using acceptor = asio::ip::tcp::acceptor;
-	using socket = TlsSocket;
-};
 
 }  // namespace impl
 }  // namespace apsio

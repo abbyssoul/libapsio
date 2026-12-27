@@ -229,15 +229,6 @@ struct Server {
 		Solace::uint16		backlog{4096};
 
 		/**
-		 * From this many sessions of the server on, OpenSSL decrypts what new TLS clients send, not the kernel. That
-		 * takes more time of the server's thread, and what is sent to them can not use Workers::sends. But the
-		 * kernel keeps each record until it is whole, and several times its size with some network cards, which no
-		 * limit of this library covers: when 100,000 clients wrote at once, that was most of a computer's memory.
-		 * With a fast network and enough memory, a larger number can be better.
-		 */
-		Solace::uint32		crowdSize{4096};
-
-		/**
 		 * Max size in bytes of a message, its header included. Clients may negotiate a smaller one. Large messages matter
 		 * for speed: a client that waits for each response gets at most this much per round trip. A session has two
 		 * buffers of up to InitialMessageSize for each request it works on, @see maxRequests. For a larger message, it

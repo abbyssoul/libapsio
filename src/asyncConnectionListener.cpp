@@ -18,6 +18,7 @@
 #if defined(APSIO_WITH_TLS)
 #include "forwardedSession.hpp"
 #include "tls.hpp"
+#include "tlsSocket.hpp"
 #endif
 
 #include "handOver.hpp"
@@ -389,7 +390,7 @@ struct Transport<GatewayProtocol> {
 namespace apsio::impl {
 
 void
-logConnection(Log log, TlsSocket const& channel) {
+logConnection(Log const& log, TlsSocket const& channel) {
 	apsio::logConnection(log, channel.next_layer());
 }
 
@@ -410,10 +411,8 @@ struct Transport<TlsProtocol> {
 	apsio::Result<std::shared_ptr<SessionType>>
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		// The kernel keeps a part of a record until the rest is there, which takes much memory if many clients do that
-		auto const isCrowded = server.levels()->sessions >= config.crowdSize;
-		auto channel = TlsSocket{mv(connection), context, isCrowded ? Decrypts::Library : Decrypts::KernelIfItCan};
-		return spawnSession<TlsProtocol>(mv(channel), server, mv(authPolicy), observer, config, mv(connectionToken));
+		return spawnSession<TlsProtocol>(TlsSocket{mv(connection), context, workspace}, server, mv(authPolicy),
+										 observer, config, mv(connectionToken));
 	}
 
 	template <typename Sessions>
@@ -435,6 +434,7 @@ struct Transport<TlsProtocol> {
 	TlsConfig						tls{};
 	std::shared_ptr<TlsContext>		context{};
 	Log								log{};
+	std::shared_ptr<TlsWorkspace>	workspace{};
 };
 
 
@@ -457,8 +457,8 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
 		apsio::logConnection(Log{server.log()}, connection);
-		return ForwardedSession::make(TlsSocket{mv(connection), context}, directory, server, mv(authPolicy), observer,
-									  config, mv(connectionToken));
+		return ForwardedSession::make(ForwardedTlsSocket{mv(connection), context}, directory, server,
+									  mv(authPolicy), observer, config, mv(connectionToken));
 	}
 
 	std::string	directory;
@@ -488,13 +488,18 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 	}
 
 	auto policy = std::make_shared<apsio::Auth::Policy>(mv(config.authPolicy));
-	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log};
+	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log, {}};
 	if (!config.forwardTo.empty()) {
 		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
 		return apsio::makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,
 																	  mv(forwarding));
 	}
 
+	auto maybeWorkspace = apsio::impl::TlsWorkspace::make(server.buffers());
+	if (!maybeWorkspace) {
+		return maybeWorkspace.moveError();
+	}
+	transport.workspace = maybeWorkspace.moveResult();
 	return apsio::makeListener<apsio::impl::TlsProtocol>(server, mv(policy), observer, config, mv(transport));
 #else
 	return makeError(SystemErrors::OPNOTSUPP, "listen: built without tls");

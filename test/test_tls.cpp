@@ -31,6 +31,7 @@
 #include "sendGate.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
+#include "tlsRecords.hpp"
 
 #if defined(__linux__)
 #include <kasofs/extras/hostDriver.hpp>
@@ -926,7 +927,7 @@ TEST_F(TestTls, largeMessagesAreServed) {
 #if defined(__linux__)
 
 //----------------------------------------------------------------------------------------------------------------------
-// Encryption by the kernel, or by OpenSSL
+// Encryption by the kernel, or by the library
 //----------------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -946,7 +947,6 @@ hasKernelTls() {
 struct Sender {
 	bool	isKernel;
 	bool	isThread;
-	bool	isCrowd{false};  //!< Whether clients come when there are many already
 };
 
 /// Serves files of a disk.
@@ -960,9 +960,6 @@ struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<Sende
 
 		TestTls::SetUp();
 		_tls.usesKernel = GetParam().isKernel;
-		if (GetParam().isCrowd) {
-			_config.crowdSize = 0;
-		}
 		_strategy = std::make_unique<AnyoneIsMe>();
 		std::filesystem::create_directory(file("disk"));
 		auto maybeDriver = kasofs::HostFS::make(asView(file("disk")));
@@ -1018,12 +1015,8 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 			expectRead(*client, offset, count);
 		}
 	}
-#if !defined(OPENSSL_NO_KTLS)
 	// What is not encrypted by the kernel must not be spliced
 	EXPECT_EQ(GetParam().isKernel, _apsio.pipes().idleCount() > 0);
-#else
-	EXPECT_EQ(0U, _apsio.pipes().idleCount());
-#endif
 }
 
 #if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
@@ -1050,7 +1043,8 @@ TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
 	auto const used = static_cast<double>(inUseBefore - inUse()) / ClientCount;
 	auto const known = static_cast<double>(countedBefore - counted()) / ClientCount;
 	EXPECT_LE(used * 0.97, known);
-	EXPECT_LE(known, used * 1.1);
+	// A client can send the first part of a record at any time, and then that is kept. There is always room for one
+	EXPECT_LE(known, used * 1.1 + impl::TlsRecord::MaxSize);
 	RecordProperty("used", std::to_string(used));
 	RecordProperty("known", std::to_string(known));
 }
@@ -1136,10 +1130,171 @@ TEST_P(TestTlsFiles, clientCanLeaveWhenItHasReadAll) {
 	expectRead(*openFile(), 0, LargeMessage);
 }
 
-TEST_P(TestTlsFiles, kernelDoesNotDecryptForACrowd) {
+TEST_P(TestTlsFiles, kernelEncryptsIfItIsAskedTo) {
 	auto const client = openFile();
-	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, "the kernel encrypts"));
-	EXPECT_EQ(!GetParam().isKernel || GetParam().isCrowd, _log.has(LogLevel::Info, "the library decrypts"));
+	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, "the kernel encrypts, and the library decrypts"));
+	EXPECT_EQ(!GetParam().isKernel, _log.has(LogLevel::Info, "the library encrypts, and the library decrypts"));
+}
+
+/// A client that decides which bytes of its records go together.
+struct PiecewiseClient {
+	PiecewiseClient(asio::io_context& iocontext, uint16 port, std::string const& authorities,
+					pki::Identity const& identity)
+		: _iocontext{iocontext}
+		, _socket{iocontext}
+	{
+		SSL_CTX_load_verify_file(_context.get(), authorities.c_str());
+		SSL_CTX_use_certificate(_context.get(), identity.certificate.get());
+		SSL_CTX_use_PrivateKey(_context.get(), identity.key.get());
+		_ssl.reset(SSL_new(_context.get()));
+		_arrived = BIO_new(BIO_s_mem());
+		_sent = BIO_new(BIO_s_mem());
+		SSL_set_bio(_ssl.get(), _arrived, _sent);
+		_socket.connect({asio::ip::address_v4::loopback(), port});
+		_socket.set_option(asio::ip::tcp::no_delay{true});
+	}
+
+	/// Do the handshake. What ends it is not sent, so that a request can go with it.
+	bool shakeHands() {
+		while (SSL_connect(_ssl.get()) != 1) {
+			if (!sendInPieces(_socket.is_open() ? 100000 : 0) || !receive()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/// Add a request to what is not sent yet, in records of a size.
+	template <typename Request>
+	void add(Request const& request, size_t recordSize = 16384, styxe::Tag tag = 1) {
+		auto buffer = std::vector<byte>(LargeMessage);
+		auto writer = ByteWriter{wrapMemory(buffer.data(), buffer.size())};
+		auto messageWriter = styxe::RequestWriter{writer, tag};
+		messageWriter << request;
+		auto const size = writer.viewWritten().size();
+		for (size_t offset = 0; offset < size; offset += recordSize) {
+			SSL_write(_ssl.get(), buffer.data() + offset, static_cast<int>(std::min(recordSize, size - offset)));
+		}
+	}
+
+	std::string takeUnsent() {
+		auto unsent = std::string(BIO_ctrl_pending(_sent), '\0');
+		BIO_read(_sent, unsent.data(), static_cast<int>(unsent.size()));
+		return unsent;
+	}
+
+	/// Send bytes a few at a time. The server has read each before the next one comes.
+	bool sendInPieces(size_t pieceSize) { return sendInPieces(takeUnsent(), pieceSize); }
+
+	bool sendInPieces(std::string const& bytes, size_t pieceSize) {
+		asio::error_code ec;
+		for (size_t offset = 0; offset < bytes.size() && !ec; offset += pieceSize) {
+			asio::write(_socket, asio::buffer(bytes.data() + offset, std::min(pieceSize, bytes.size() - offset)), ec);
+			_iocontext.restart();
+			_iocontext.poll();
+		}
+		return !ec;
+	}
+
+	/// Type of the next response, or 0 if there is none.
+	byte receiveResponse() {
+		byte header[7];
+		if (!receiveText(header, sizeof(header))) {
+			return 0;
+		}
+		uint32 size = 0;
+		memcpy(&size, header, sizeof(size));
+		payload.resize(size - sizeof(header));
+		return receiveText(payload.data(), payload.size()) ? header[4] : byte{0};
+	}
+
+	std::vector<byte> payload{};
+
+private:
+	bool receive() {
+		char buffer[16384];
+		size_t size = 0;
+		auto const isOk = succeeds(_iocontext, [&](auto handler) {
+			_socket.async_read_some(asio::buffer(buffer), [&size, handler](asio::error_code const& ec, size_t count) {
+				size = count;
+				handler(ec);
+			});
+		});
+		return isOk && BIO_write(_arrived, buffer, static_cast<int>(size)) > 0;
+	}
+
+	bool receiveText(byte* dest, size_t size) {
+		while (size > 0) {
+			auto const count = SSL_read(_ssl.get(), dest, static_cast<int>(size));
+			if (count > 0) {
+				dest += count;
+				size -= static_cast<size_t>(count);
+			} else if (SSL_get_error(_ssl.get(), count) != SSL_ERROR_WANT_READ || !receive()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	asio::io_context&											_iocontext;
+	asio::ip::tcp::socket										_socket;
+	std::unique_ptr<SSL_CTX, pki::Deleter<SSL_CTX_free>>		_context{SSL_CTX_new(TLS_client_method())};
+	std::unique_ptr<SSL, pki::Deleter<SSL_free>>				_ssl;
+	BIO*														_arrived{nullptr};
+	BIO*														_sent{nullptr};
+};
+
+/// Whatever arrives together or apart, the requests are the same
+TEST_P(TestTlsFiles, recordsCanBeCutAnywhere) {
+	auto const mine = issueFor(_me);
+	for (size_t const recordSize : {1, 11, 5000, 16384}) {
+		for (size_t const pieceSize : {1, 4, 23, 4096, 100000}) {
+			auto const dataSize = std::min({recordSize * 300, pieceSize * 3000, size_t{100000}});
+			SCOPED_TRACE(std::to_string(recordSize) + " in pieces of " + std::to_string(pieceSize));
+			auto client = PiecewiseClient{_iocontext, _port, file("ca.crt"), mine};
+			ASSERT_TRUE(client.shakeHands());
+			client.add(styxe::Request::Version{LargeMessage, styxe::kProtocolVersion}, recordSize);
+			ASSERT_TRUE(client.sendInPieces(pieceSize));  // Together with the end of the handshake
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), client.receiveResponse());
+
+			client.add(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(_me), "/disk"}, recordSize, 1);
+			byte pathBuffer[64];
+			auto pathWriter = ByteWriter{wrapMemory(pathBuffer)};
+			auto encoder = styxe::Encoder{pathWriter};
+			encoder << StringView{"large"};
+			client.add(styxe::Request::Walk{{RootFid, 2}, styxe::WalkPath{1, pathWriter.viewWritten()}}, recordSize, 2);
+			client.add(styxe::Request::Open{2, styxe::OpenMode::RDWR}, recordSize, 3);
+			std::reverse(_content.begin(), _content.end());
+			client.add(styxe::Request::Write{{2, 0}, wrapMemory(_content.data(), dataSize)}, recordSize, 4);
+			ASSERT_TRUE(client.sendInPieces(pieceSize));
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Attach>(), client.receiveResponse());
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Walk>(), client.receiveResponse());
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Open>(), client.receiveResponse());
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Write>(), client.receiveResponse());
+			client.add(styxe::Request::Read{2, 0, static_cast<uint32>(dataSize)}, recordSize, 5);
+			ASSERT_TRUE(client.sendInPieces(pieceSize));
+			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client.receiveResponse());
+			ASSERT_EQ(dataSize + sizeof(uint32), client.payload.size());
+			ASSERT_EQ(0, memcmp(_content.data(), client.payload.data() + sizeof(uint32), dataSize));
+		}
+	}
+}
+
+TEST_P(TestTlsFiles, damagedRecordEndsTheConnection) {
+	auto const mine = issueFor(_me);
+	auto client = PiecewiseClient{_iocontext, _port, file("ca.crt"), mine};
+	ASSERT_TRUE(client.shakeHands());
+	client.add(styxe::Request::Version{LargeMessage, styxe::kProtocolVersion});
+	ASSERT_TRUE(client.sendInPieces(100000));
+	ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Version>(), client.receiveResponse());
+
+	client.add(styxe::Request::Attach{RootFid, styxe::kNoFID, asView(_me), "/disk"});
+	auto record = client.takeUnsent();
+	record[10] = static_cast<char>(record[10] ^ 1);
+	ASSERT_TRUE(client.sendInPieces(record, record.size()));
+	EXPECT_EQ(0, client.receiveResponse());
+	EXPECT_TRUE(_log.has(LogLevel::Warning, "TLS: connection refused"));
+	expectRead(*openFile(), 0, 100);
 }
 
 TEST_P(TestTlsFiles, keysCanBeChanged) {
@@ -1194,8 +1349,6 @@ TEST_P(TestTlsFiles, keysCanBeChangedWhileDataIsSent) {
 
 INSTANTIATE_TEST_SUITE_P(Kernel, TestTlsFiles, ::testing::Values(Sender{true, false}));
 INSTANTIATE_TEST_SUITE_P(KernelOnThreads, TestTlsFiles, ::testing::Values(Sender{true, true}));
-INSTANTIATE_TEST_SUITE_P(KernelInACrowd, TestTlsFiles, ::testing::Values(Sender{true, false, true}));
-INSTANTIATE_TEST_SUITE_P(LibraryInACrowd, TestTlsFiles, ::testing::Values(Sender{false, false, true}));
 INSTANTIATE_TEST_SUITE_P(Library, TestTlsFiles, ::testing::Values(Sender{false, false}));
 INSTANTIATE_TEST_SUITE_P(LibraryOnThreads, TestTlsFiles, ::testing::Values(Sender{false, true}));
 

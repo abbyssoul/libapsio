@@ -74,8 +74,7 @@ constexpr uint64 WatchAttribute = uint64{1} << 63;
 enum class Route {
 	Unix,
 	Tls,  ///< Encrypted by the kernel, if it can
-	TlsInProcess,  ///< Encrypted by OpenSSL
-	TlsInACrowd,  ///< Encrypted by the kernel, but decrypted by OpenSSL, as if there were many clients
+	TlsInProcess,  ///< Encrypted by the library
 	Copied,  ///< TLS to a gateway, that copies messages to the Unix socket
 	HandedOver  ///< TLS to a gateway, that hands the connection over, if the kernel can encrypt it
 };
@@ -86,7 +85,6 @@ nameOf(Route route) noexcept {
 	case Route::Unix: return "unix";
 	case Route::Tls: return "tls";
 	case Route::TlsInProcess: return "tls in the process";
-	case Route::TlsInACrowd: return "tls in a crowd";
 	case Route::Copied: return "gateway that copies";
 	case Route::HandedOver: return "gateway that hands over";
 	}
@@ -362,7 +360,6 @@ private:
 			auto tls			  = _environment.certificates.config;
 			tls.usesKernel		  = (_route != Route::TlsInProcess);
 			config.tls			  = mv(tls);
-			config.crowdSize	  = (_route == Route::TlsInACrowd) ? 0 : config.crowdSize;
 			auto const isGateway  = (_route == Route::Copied || _route == Route::HandedOver);
 			config.forwardTo	  = isGateway ? _environment.directory.file("sockets") : std::string{};
 			auto maybeListener	  = listenAt("tls:127.0.0.1:" + std::to_string(uint32{port}), mv(config));
@@ -627,7 +624,7 @@ main() {
 	for (auto const fromThereOn : {false, true}) {
 		problems += checkAll(environment, Route::Unix, "serving", checkServing, fromThereOn);
 #if defined(APSIO_WITH_TLS)
-		for (auto const route : {Route::Tls, Route::TlsInProcess, Route::TlsInACrowd, Route::Copied, Route::HandedOver}) {
+		for (auto const route : {Route::Tls, Route::TlsInProcess, Route::Copied, Route::HandedOver}) {
 			problems += checkAll(environment, route, "serving", checkServing, fromThereOn);
 		}
 		for (auto const route : {Route::Tls, Route::Copied}) {

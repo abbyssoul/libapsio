@@ -56,7 +56,7 @@ public:
 	static constexpr Solace::uint32 BufferSize = 64 * 1024;
 
 	static Result<std::shared_ptr<ForwardedSession>>
-	make(TlsSocket&& client,
+	make(ForwardedTlsSocket&& client,
 		 std::string directory,
 		 Server& server,
 		 std::shared_ptr<Auth::Policy> authPolicy,
@@ -64,7 +64,7 @@ public:
 		 Server::BaseConfig const& config,
 		 std::shared_ptr<void> connectionToken);
 
-	ForwardedSession(TlsSocket&& client,
+	ForwardedSession(ForwardedTlsSocket&& client,
 					 std::string directory,
 					 Server& server,
 					 std::shared_ptr<Auth::Policy> authPolicy,
@@ -133,7 +133,7 @@ private:
 	}
 
 	MetricsSink*							_metrics;  //!< Or nullptr
-	TlsSocket								_client;
+	ForwardedTlsSocket								_client;
 	PeerName								_peerName;
 	asio::local::stream_protocol::socket	_backend;
 	asio::steady_timer						_deadline;

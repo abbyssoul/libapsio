@@ -15,7 +15,7 @@ set(TEST_SOURCE_FILES
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND TEST_SOURCE_FILES test_tls.cpp test_tlsRecords.cpp)
+  list(APPEND TEST_SOURCE_FILES test_tls.cpp test_tlsHandshake.cpp test_tlsRecords.cpp)
 endif()
 
 find_package(GTest REQUIRED)

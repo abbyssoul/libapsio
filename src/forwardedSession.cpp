@@ -51,7 +51,7 @@ impl::isSocketName(std::string const& user) noexcept {
 }
 
 
-ForwardedSession::ForwardedSession(TlsSocket&& client,
+ForwardedSession::ForwardedSession(ForwardedTlsSocket&& client,
 								   std::string directory,
 								   Server& server,
 								   std::shared_ptr<Auth::Policy> authPolicy,
@@ -80,7 +80,7 @@ ForwardedSession::~ForwardedSession() { closeHandedOver(); }
 
 
 apsio::Result<std::shared_ptr<ForwardedSession>>
-ForwardedSession::make(TlsSocket&& client,
+ForwardedSession::make(ForwardedTlsSocket&& client,
 					   std::string directory,
 					   Server& server,
 					   std::shared_ptr<Auth::Policy> authPolicy,
@@ -96,7 +96,7 @@ ForwardedSession::make(TlsSocket&& client,
 	if (!responses) {
 		return responses.moveError();
 	}
-	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + TlsSocket::OwnMemory);
+	auto ownMemory = memory.reserve(sizeof(ForwardedSession) + ForwardedTlsSocket::OwnMemory);
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
@@ -228,7 +228,7 @@ void
 ForwardedSession::closeHandedOver() noexcept {
 #if defined(__linux__)
 	if (_handedOver >= 0) {
-		auto const guard = NoSigPipe{};  // As with TlsSocket::close
+		auto const guard = NoSigPipe{};  // As with ForwardedTlsSocket::close
 		::shutdown(_handedOver, SHUT_RDWR);  // The other server may still have it
 		::close(exchange(_handedOver, -1));
 	}
@@ -326,7 +326,7 @@ ForwardedSession::recheckPeer(TlsContext const& credentials) {
 
 bool
 ForwardedSession::logEnd(char const* activity, asio::error_code const& ec) const {
-	if (ec == asio::error::eof || ec == asio::error::operation_aborted || TlsSocket::isEndOfStream(ec)) {
+	if (ec == asio::error::eof || ec == asio::error::operation_aborted || ForwardedTlsSocket::isEndOfStream(ec)) {
 		return false;
 	}
 

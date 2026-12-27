@@ -18,7 +18,6 @@
 #if defined(__linux__)
 #include "pipes.hpp"  // NoSigPipe
 
-#include <openssl/bio.h>
 #include <openssl/err.h>
 
 #include <linux/tls.h>  // TLS_RX_EXPECT_NO_PAD
@@ -26,7 +25,6 @@
 #include <sys/utsname.h>
 
 #include <cerrno>
-#include <cstdint>  // std::intptr_t
 #include <cstdio>  // std::sscanf
 #include <new>  // std::bad_alloc
 
@@ -66,72 +64,10 @@ expectNoPadding([[maybe_unused]] int socket) noexcept {
 #endif
 }
 
-/**
- * Receives from a socket like the BIO of OpenSSL for that, but the kernel can not be told to decrypt: OpenSSL asks the
- * BIO for it, and this one knows nothing of the kind.
- */
-struct PlainReceiver {
-	static int read(BIO* bio, char* dest, int size) {
-		int socket = -1;
-		BIO_get_fd(bio, &socket);
-		BIO_clear_retry_flags(bio);
-		errno = 0;
-		auto const received = ::recv(socket, dest, static_cast<size_t>(size), MSG_DONTWAIT);
-		if (received < 0 && (errno == EAGAIN || errno == EINTR)) {
-			BIO_set_retry_read(bio);
-		} else if (received == 0) {
-			BIO_set_flags(bio, BIO_FLAGS_IN_EOF);
-		}
-		return static_cast<int>(received);
-	}
-
-	static long control(BIO* bio, int command, long number, void* pointer) {  // NOLINT(runtime/int): as OpenSSL has it
-		switch (command) {
-		case BIO_C_SET_FD:
-			BIO_set_data(bio, reinterpret_cast<void*>(static_cast<std::intptr_t>(*static_cast<int*>(pointer))));
-			BIO_set_init(bio, 1);
-			return 1;
-		case BIO_C_GET_FD: {
-			auto const socket = static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(bio)));
-			if (pointer) {
-				*static_cast<int*>(pointer) = socket;
-			}
-			return socket;
-		}
-		case BIO_CTRL_EOF:
-			return BIO_test_flags(bio, BIO_FLAGS_IN_EOF) != 0;
-		case BIO_CTRL_GET_CLOSE:
-			return BIO_get_shutdown(bio);
-		case BIO_CTRL_SET_CLOSE:
-			BIO_set_shutdown(bio, static_cast<int>(number));
-			return 1;
-		default:
-			return 0;
-		}
-	}
-
-	/// @return nullptr if there is no memory for it.
-	static BIO* make(int socket) noexcept {
-		static BIO_METHOD const* const method = []() {
-			auto* const made = BIO_meth_new(BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR | BIO_get_new_index(), "socket");
-			if (made) {
-				BIO_meth_set_read(made, read);
-				BIO_meth_set_ctrl(made, control);
-			}
-			return made;
-		}();
-		auto* const bio = method ? BIO_new(method) : nullptr;
-		if (bio) {
-			BIO_set_fd(bio, socket, BIO_NOCLOSE);
-		}
-		return bio;
-	}
-};
-
 }  // anonymous namespace
 
 
-TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context, Decrypts who)
+TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context)
 	: _socket{mv(connection)}
 	, _ssl{SSL_new(context.native_handle())}
 {
@@ -141,19 +77,10 @@ TlsStream::TlsStream(next_layer_type&& connection, asio::ssl::context& context, 
 	}
 
 	SSL_set_mode(_ssl.get(), SSL_MODE_RELEASE_BUFFERS);
-
-	if (who == Decrypts::Library) {
-		auto* const receiver = PlainReceiver::make(_socket.native_handle());
-		if (!receiver) {
-			ERR_clear_error();
-			throw std::bad_alloc{};
-		}
-		SSL_set0_rbio(_ssl.get(), receiver);
-	}
 }
 
 
-TlsStream::Next
+Next
 TlsStream::resultOf(int result, asio::error_code& ec) noexcept {
 	auto const error = errno;
 	switch (SSL_get_error(_ssl.get(), result)) {
@@ -184,7 +111,7 @@ TlsStream::resultOf(int result, asio::error_code& ec) noexcept {
 }
 
 
-TlsStream::Next
+Next
 TlsStream::handshake(asio::ssl::stream_base::handshake_type type, asio::error_code& ec) noexcept {
 	if (!_socket.native_non_blocking()) {
 		_socket.native_non_blocking(true, ec);
@@ -214,7 +141,7 @@ TlsStream::handshake(asio::ssl::stream_base::handshake_type type, asio::error_co
 }
 
 
-TlsStream::Next
+Next
 TlsStream::read(asio::mutable_buffer buffer, size_t& size, asio::error_code& ec) noexcept {
 	if (buffer.size() == 0) {
 		return Next::Done;
@@ -245,23 +172,14 @@ TlsStream::read(asio::mutable_buffer buffer, size_t& size, asio::error_code& ec)
 		}
 	}
 
-	// The client can ask for new keys. Nothing may be sent with the old ones after it was told of the new ones
-	auto const lock = canSendFromThread() ? std::unique_lock{*_sending} : std::unique_lock<std::mutex>{};
-	auto const guard = NoSigPipe{};  // It can have to answer
+	auto const guard = NoSigPipe{};  // The client can ask for new keys: that needs an answer
 	ERR_clear_error();
 	errno = 0;
 	return resultOf(SSL_read_ex(_ssl.get(), buffer.data(), buffer.size(), &size), ec);
 }
 
 
-asio::error_code
-TlsStream::sendFromThread(PipedMessage& message, int socket) noexcept {
-	auto const lock = std::lock_guard{*_sending};
-	return message.sendTo(socket);
-}
-
-
-TlsStream::Next
+Next
 TlsStream::write(asio::const_buffer buffer, size_t& size, asio::error_code& ec) noexcept {
 	if (buffer.size() == 0) {
 		return Next::Done;

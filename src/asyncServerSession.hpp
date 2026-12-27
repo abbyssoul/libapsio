@@ -1087,8 +1087,6 @@ protected:
 	bool needsWholeRecords() const noexcept {
 		if constexpr (requires { _channel.isHandedOver(); }) {
 			return _channel.isHandedOver();
-		} else if constexpr (requires { _channel.receivesInKernel(); }) {
-			return _channel.receivesInKernel();
 		} else {
 			return false;
 		}
