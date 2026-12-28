@@ -246,7 +246,8 @@ struct Server {
 
 		/**
 		 * Maximum number of fids a session may have in use, and so of files it may have open. Each fid of a file on a
-		 * disk takes a file descriptor of the process, and another one while it is open.
+		 * disk takes a file descriptor of the process, and another one while it is open. Those who only read the same
+		 * file share both.
 		 */
 		Solace::uint32		maxFids{4096};
 

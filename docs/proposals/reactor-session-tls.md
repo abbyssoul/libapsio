@@ -518,10 +518,11 @@ branch together until all tests pass with the new one, but only one of them is e
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.
 
-**For step 3, from the load tests of step 2:** file descriptors are the next limit after memory. A client that has a file
-open takes two, and one that works on a file of its own four, so 524,288 for a process are 131,000 clients that work.
-Clients that read the same file can share its descriptor, as NGINX does with its cache of open files, as long as they
-hold no locks. Without any left, creating a file is answered with `EIO` instead of `EMFILE`.
+**From the load tests of step 2:** file descriptors were the next limit after memory. A client that had a file open took
+two, and one that worked on a file of its own four. Since then, libkasofs shares the descriptors of files that are only
+read, so an idle client takes one, and a client that works about three. Locks are no obstacle, as they are in our own table
+and not on descriptors. The `EIO` that we saw without any left was not the answer to creating a file, but to a clunk of a fid
+that a walk had not made. It is `EBADF` now.
 
 **Found on the way, and not part of this:** each change to a file calls every session that asked for news, on the thread
 of the server (`Vfs::changed`), and to end such a session searches the list of all. With many such clients, that is what
