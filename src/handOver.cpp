@@ -88,7 +88,10 @@ impl::sendConnection(int socket, int connection, TlsSecrets const& secrets, Memo
 
 
 asio::error_code
-impl::takeConnection(NativeSocket socket, Socket& connection, TlsSecrets& secrets, MutableMemoryView& arrived) noexcept {
+impl::takeConnection(NativeSocket		socket,
+					 Socket&			connection,
+					 TlsSecrets&		secrets,
+					 MutableMemoryView& arrived) noexcept {
 	auto text = HandOverMessage;
 	auto const peeked = ::recv(socket, text.data(), text.size(), MSG_PEEK | MSG_DONTWAIT);
 	if (peeked != static_cast<ssize_t>(text.size()) || text != HandOverMessage) {

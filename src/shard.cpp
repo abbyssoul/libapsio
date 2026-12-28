@@ -304,7 +304,7 @@ void
 Shard::takeFinishedJobs() {
 	for (auto* job = _inbox->takeAll(); job != nullptr;) {
 		auto done = std::unique_ptr<Job>{job};
-		job = std::exchange(done->next, nullptr);
+		job = std::exchange(done->nextDone, nullptr);
 		_jobCount -= 1;
 		onJobDone(mv(done));
 	}

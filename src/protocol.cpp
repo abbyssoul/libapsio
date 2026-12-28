@@ -786,7 +786,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		return SessionStateTransition{
-			.work = FileWork{.reply = FileWork::Reply::Names,
+			.work = FileWork{.reply	  = FileWork::Reply::Names,
+							 .content = {},
 							 .names = std::make_unique<NamesWorkOf<T, Then, Ended>>(mv(operation), mv(then), mv(ended))}};
 	}
 

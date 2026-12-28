@@ -77,7 +77,9 @@ public:
 
 #if defined(APSIO_WITH_TLS)
 	/// A connection that begins with a handshake.
-	Connection(Socket&& socket, std::unique_ptr<TlsAcceptance> acceptance, std::shared_ptr<TlsWorkspace> workspace) noexcept
+	Connection(Socket&&						  socket,
+			   std::unique_ptr<TlsAcceptance> acceptance,
+			   std::shared_ptr<TlsWorkspace>  workspace) noexcept
 		: _socket{Solace::mv(socket)}
 		, _isRemote{true}
 		, _acceptance{Solace::mv(acceptance)}

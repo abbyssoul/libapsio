@@ -1467,7 +1467,9 @@ TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {
 	serve(_me);
 	listen();
 	auto const mine = issueFor(_me);
-	auto const areAllEnded = [&] { return _apsio.takeStats().sessions == 0 && _backend->server().takeStats().sessions == 0; };
+	auto const areAllEnded = [&] {
+		return _apsio.takeStats().sessions == 0 && _backend->server().takeStats().sessions == 0;
+	};
 	{
 		auto client = connect(&mine);
 		ASSERT_EQ(Outcome::Attached, client.attach(_me));

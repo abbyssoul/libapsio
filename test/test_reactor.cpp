@@ -18,7 +18,7 @@
  *	@file test/test_reactor.cpp
  *	@brief		Test suit for apsio::impl::EpollReactor and AsioReactor, which have to do the same
  ******************************************************************************/
-#include "reactor.hpp"	// Being tested.
+#include "reactor.hpp"  // Being tested.
 
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
@@ -257,7 +257,7 @@ TYPED_TEST(TestReactor, watchesManySockets) {
 			isFound[event.handle.slot] = true;
 			this->_reactor->change(pairs[event.handle.slot]->served.native(), event.handle, {});
 		}
-		if (this->_last) {	// The listener was called
+		if (this->_last) {  // The listener was called
 			isFound[this->_last->handle.slot] = true;
 		}
 	}

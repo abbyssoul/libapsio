@@ -50,7 +50,11 @@ static_assert(Connection::SendSize >= ClientSession::SmallMessageSize);
 constexpr size_t MostForSmallRequest = sizeof(Job) + 2 * ClientSession::SmallMessageSize;
 
 /// What a session takes besides its own size: its state with a few fids, its places in lists, and what the heap adds.
-constexpr size_t TypicalStateSize = 400;
+#if defined(__linux__) && !defined(APSIO_ASIO_REACTOR)
+constexpr size_t TypicalStateSize = 450;
+#else
+constexpr size_t TypicalStateSize = 550;  // Asio has memory of its own for each socket
+#endif
 
 
 /// Whether a write would undo a part of the request, such as the time of modification, if it was done later.
@@ -440,7 +444,7 @@ ClientSession::advance(Event const& event) {
 void
 ClientSession::onJobDone(Job& job) noexcept {
 	job.state = Job::State::Done;
-	(_lastDone ? _lastDone->next : _firstDone) = &job;
+	(_lastDone ? _lastDone->nextDone : _firstDone) = &job;
 	_lastDone = &job;
 	markReady();
 }
@@ -1006,7 +1010,10 @@ ClientSession::hasUnfinished(FileWork::Reply kind) noexcept {
 
 
 void
-ClientSession::startWork(std::unique_ptr<Job>&& newJob, FileWork&& work, MemoryView output, RequestTiming const& timing) {
+ClientSession::startWork(std::unique_ptr<Job>&& newJob,
+						 FileWork&&				work,
+						 MemoryView				output,
+						 RequestTiming const&	timing) {
 	// Nothing that the other thread uses may be in memory of the shard, which the next request needs
 	auto const isCopied = !newJob->request.empty();
 	newJob->timing = timing;
@@ -1071,7 +1078,7 @@ void
 ClientSession::finishJobs() {
 	while (_firstDone && !_isTerminated) {
 		auto& job = *_firstDone;
-		_firstDone = std::exchange(job.next, nullptr);
+		_firstDone = std::exchange(job.nextDone, nullptr);
 		if (!_firstDone) {
 			_lastDone = nullptr;
 		}

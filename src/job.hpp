@@ -68,7 +68,7 @@ struct Job : public ListHook<ClientSession> {
 
 	ClientSession*					session{nullptr};  //!< Nobody waits for it any more if there is none. Not for threads
 	std::shared_ptr<ClientSession>	sender{};  //!< Kept alive while a thread sends, as that uses its connection
-	Job*							next{nullptr};  //!< In the Inbox, and then of those that are done
+	Job*							nextDone{nullptr};  //!< In the Inbox, and then of those that are done
 	Job*							nextToSend{nullptr};
 
 	Solace::MemoryResource			request{};  //!< What the work refers to

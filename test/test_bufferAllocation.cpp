@@ -15,7 +15,6 @@
  */
 #include "buffers.hpp"
 #include "job.hpp"
-#include "buffers.hpp"
 #include "failAllocation.hpp"
 #include "sendGate.hpp"
 

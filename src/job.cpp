@@ -29,8 +29,8 @@ Inbox::~Inbox() { destroyAll(); }
 
 void
 Inbox::push(Job& job) noexcept {
-	job.next = _last.load(std::memory_order_relaxed);
-	while (!_last.compare_exchange_weak(job.next, &job)) {}
+	job.nextDone = _last.load(std::memory_order_relaxed);
+	while (!_last.compare_exchange_weak(job.nextDone, &job)) {}
 
 	// Sequentially consistent with onPosted: either that finds the job, or this posts again
 	if (!_isPosted.exchange(true)) {
@@ -43,7 +43,7 @@ Job*
 Inbox::takeAll() noexcept {
 	Job* first = nullptr;
 	for (auto* job = _last.exchange(nullptr); job != nullptr;) {
-		auto* const earlier = std::exchange(job->next, first);
+		auto* const earlier = std::exchange(job->nextDone, first);
 		first = job;
 		job = earlier;
 	}
@@ -66,6 +66,6 @@ void
 Inbox::destroyAll() noexcept {
 	for (auto* job = takeAll(); job != nullptr;) {
 		auto const done = std::unique_ptr<Job>{job};
-		job = done->next;
+		job = done->nextDone;
 	}
 }

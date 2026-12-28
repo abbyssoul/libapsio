@@ -85,7 +85,7 @@ TEST_F(TestClock, whatIsFarAwayIsFoundTooEarly) {
 	auto& entry = add('a', 1h);
 	auto now = Clock::Source::duration{0};
 	int found = 0;
-	while (now < 1h) {	// Whoever it belongs to sets it again
+	while (now < 1h) {  // Whoever it belongs to sets it again
 		now += 1s;
 		if (!foundAt(now).empty() && now < 1h) {
 			++found;

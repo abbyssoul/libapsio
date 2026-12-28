@@ -253,7 +253,7 @@ TEST_F(TestBuffers, whoLeavesIsNotServed) {
 	take(Step, 'c');
 	EXPECT_EQ(2U, _pool->takeWaiting().now);
 	_pool->leave(requests[1]);
-	_pool->leave(requests[1]);	// This does nothing
+	_pool->leave(requests[1]);  // This does nothing
 	EXPECT_EQ(1U, _pool->takeWaiting().now);
 
 	buffers.clear();

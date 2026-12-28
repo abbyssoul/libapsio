@@ -21,8 +21,6 @@
 #include "socketPeer.hpp"  // Being tested
 
 #include <asio/io_context.hpp>
-
-#include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 
 #include <gtest/gtest.h>

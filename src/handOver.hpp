@@ -66,7 +66,10 @@ sendConnection(int socket, int connection, TlsSecrets const& secrets, Solace::Me
  * @param arrived Room for TlsRecord::MaxSize bytes. Set to those that have arrived, still encrypted.
  */
 asio::error_code
-takeConnection(NativeSocket socket, Socket& connection, TlsSecrets& secrets, Solace::MutableMemoryView& arrived) noexcept;
+takeConnection(NativeSocket				  socket,
+			   Socket&					  connection,
+			   TlsSecrets&				  secrets,
+			   Solace::MutableMemoryView& arrived) noexcept;
 
 /// Tell the gateway that it must not use the keys any more. Nothing may be sent to the client before that.
 asio::error_code

@@ -44,7 +44,7 @@ using Size = int;
 constexpr int Flags = 0;
 
 int lastError() noexcept { return ::WSAGetLastError(); }
-bool isInterrupted(int) noexcept { return false; }
+bool isInterrupted([[maybe_unused]] int error) noexcept { return false; }
 
 #else
 

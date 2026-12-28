@@ -160,7 +160,9 @@ Connection::open(MutableMemoryView records, MutableMemoryView dest, Log const& l
 
 
 Received
-Connection::receive([[maybe_unused]] MemoryView records, MutableMemoryView dest, [[maybe_unused]] Log const& log) noexcept {
+Connection::receive([[maybe_unused]] MemoryView records,
+					MutableMemoryView			dest,
+					[[maybe_unused]] Log const& log) noexcept {
 #if defined(APSIO_WITH_TLS)
 	if (_link) {
 		auto scratch = _workspace->memory.view();
