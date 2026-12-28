@@ -27,8 +27,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   before attach) closes the connection without a reply. This is the maintainer's security decision: do not turn
   it into `Rerror` replies.
 - Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Run
-  what is done for a session in `Shard::guarded`, and handlers of Asio in `completion`, see `src/handlerStorage.hpp`. `noexcept` functions must not
-  allocate, not even for the text of a log message. `test_serverAllocation` checks it: extend it with new operations.
+  what is done for a session in `Shard::guarded`, and handlers of Asio in `completion`, see `src/handlerStorage.hpp`.
+  `noexcept` functions must not allocate, not even for the text of a log message. `test_serverAllocation` checks it:
+  extend it with new operations.
 - Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `ClientSession` reserves
   through `BufferPool::reserve`. Only messages were counted once, and 100,000 clients got the server killed far below its
   limit. Memory for a rare case is taken when it is needed: counting it for each client refuses clients for nothing.
