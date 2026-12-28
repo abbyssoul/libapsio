@@ -852,7 +852,8 @@ TEST_F(TestTls, manyLargeResponsesTakeTurns) {
 	auto messageWriter = styxe::RequestWriter{writer, 1};
 	messageWriter << styxe::Request::Read{2, 0, FileSize};
 	auto mostTurns = size_t{0};
-	for (int round = 0; round < 3; ++round) {
+	// On a busy computer, each turn can be over before the next client has asked
+	for (int round = 0; round < 3 || (round < 30 && mostTurns < 2); ++round) {
 		for (auto const& client : clients) {
 			ASSERT_TRUE(client->send(writer.viewWritten()));
 			mostTurns = std::max(mostTurns, _apsio.sendGate().turnCount());

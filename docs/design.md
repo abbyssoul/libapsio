@@ -372,7 +372,17 @@ can not reach any other file.
 
 ## Processing a request
 
-The session (`src/asyncServerSession.hpp`) receives requests, keeps their order and sends the answers. What a request
+A server has one `Shard` (`src/shard.hpp`), which runs on the thread of the application's `io_context`. It has everything
+that sessions only need while they work: the `Reactor` that waits for sockets, a buffer for what is received and one for
+answers, jobs for file threads, the clock and the large buffers. In each round, the shard takes finished jobs, asks the
+Reactor for events, and lets each session that has something to do go on as far as it can (`ClientSession::advance`).
+Whatever else happens only marks a session as ready. So an idle session has no buffer and no handler, and takes about 2 KiB.
+
+On Linux the Reactor uses `epoll`, and Asio only waits for that one descriptor. Elsewhere it uses Asio
+(`APSIO_ASIO_REACTOR` does so on Linux too, for tests). Small answers to requests that arrived together go out together,
+at the end of the session's turn. Threads never touch a session: they get a `Job`, and give it back through the `Inbox`.
+
+The session (`src/session.hpp`) receives requests, keeps their order and sends the answers. What a request
 means is in `src/protocol.cpp`: its handlers change the state of the session (fids, files, locks, the user) and write the
 answer. They know nothing of the connection, and use only the few functions of `RequestContext` of the session. Keep it
 that way: see the [plan](proposals/reactor-session-tls.md) for what it is needed for.
@@ -398,9 +408,8 @@ packets, which costs up to 8% of the smallest requests.
 A handler either completes the response, enters a new session state, or fails in a way that has no response. The last
 closes the connection.
 
-So does running out of memory, whatever the session was doing. Other sessions and the listener go on. Operations on a
-socket have their storage in advance, as Asio drops a handler if a later step can not allocate, and the handlers have a
-guard that ends the session. To end it needs no memory. [Allocations](investigation.md#the-servers-own-thread) has the
+So does running out of memory, whatever the session was doing. Other sessions and the listener go on: `Shard::guarded`
+ends the session whose turn it is. To end it needs no memory, and what wakes the shard has its storage in advance. [Allocations](investigation.md#the-servers-own-thread) has the
 reasons, and what it costs.
 
 ## Terminating a session
@@ -409,7 +418,8 @@ A session ends when the client disconnects, sends an ill-formed request or excee
 called. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
 with `ORCLOSE`, unless there is no memory to look up its name. Then `Observer::onSessionTerminated` is called and the socket is closed.
 
-Handlers of cancelled operations still run later. They see that the session has ended and touch nothing else.
+A thread may still work for it. Its job is then given back to the shard, which finds that nobody waits for it. While a
+thread sends, it keeps the session's connection, and the socket is closed after that.
 
 ## Resource management
 
@@ -417,8 +427,9 @@ Handlers of cancelled operations still run later. They see that the session has 
   any of those is destroyed: `SimpleServer::terminate` does it, and so does its destructor. Declare the VFS first.
   Threads of the application come after the `io_context` and the memory manager, see
   [Threads of the application](#threads-of-the-application).
-- **Message buffers** come from the server's `MemoryManager`. A session has two of up to 8 KiB for each request that it
-  works on at once, which it keeps. For a larger message it borrows one from the server: for a write until the data is
+- **Message buffers** come from the server's `MemoryManager`. A session has some only while it works: a
+  copy of the request and room for the answer if a file thread works on it, what the socket did not take, and what has
+  arrived of an incomplete message or TLS record. For a larger message it borrows one from the server: for a write until the data is
   written, and for a read or a listing until the response is sent. So the memory depends on the work in progress, not on
   the number of clients. The server keeps up to 32 MiB of large buffers for the next messages, unless the memory is
   needed. Like pipes, they are shared by all sessions: a response only contains what was written for it.
@@ -429,10 +440,11 @@ Handlers of cancelled operations still run later. They see that the session has 
   30 s, healthy clients were closed when the network was full, as TCP waited longer after each lost packet. Only clients
   that have attached can borrow. If nobody has any and it still does not fit, the session ends. An eighth of the memory
   is not lent, for new sessions.
-- **A session counts its own size** too. A TLS client is about 27 KiB when it has connected, as one without TLS, and
-  43 KiB once a request was worked on by another thread, as the session has room to receive the next one meanwhile. A TLS
-  record of which only a part has arrived, or could be sent, takes up to 16.6 KiB more, and is counted for that time. If
-  there is no memory for it, the session ends. OpenSSL has another 70 KiB during the handshake, which is not counted. The
+- **Small requests wait in the kernel** when less than a sixteenth of the memory is free: a session that holds nothing yet
+  then does not receive, and has no deadline meanwhile. One that has received a part of a message goes on, as nobody else
+  could free the memory of that part. Only if even that sixteenth is used up, a session ends.
+- **A session counts its own size** too, about 1.9 KiB with a file open. OpenSSL has another 70 KiB during the handshake,
+  which is not counted. At most 8 clients do their handshake in one round, so others wait little for them. The
   manager does not allocate all of that, so `BufferPool::reserve` only keeps account.
   `TestTlsFiles.memoryOfSessionsIsCounted` compares it with what is really allocated. Sessions can take up to seven
   eighths of the limit. Then new ones are refused, and those that exist work on fewer requests at once, so that there is

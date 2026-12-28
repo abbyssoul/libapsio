@@ -232,8 +232,8 @@ struct Server {
 
 		/**
 		 * Max size in bytes of a message, its header included. Clients may negotiate a smaller one. Large messages matter
-		 * for speed: a client that waits for each response gets at most this much per round trip. A session has two
-		 * buffers of up to InitialMessageSize for each request it works on, @see maxRequests. For a larger message, it
+		 * for speed: a client that waits for each response gets at most this much per round trip. A session has
+		 * buffers of up to InitialMessageSize only while it works on a request. For a larger message, it
 		 * borrows one from the server until that is dealt with. The server's memory manager limits them all together:
 		 * a session waits until there is one, and ends if there can not be.
 		 * Solace::getSystemHeapMemoryManager allows 16 MiB, which is enough for about 13 large messages at once.

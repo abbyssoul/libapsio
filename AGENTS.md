@@ -26,12 +26,16 @@ Apply them to library code, examples and tests. Keep changes local and require C
   An ill-formed request (another dialect's message, or one the session state does not accept, such as a walk
   before attach) closes the connection without a reply. This is the maintainer's security decision: do not turn
   it into `Rerror` replies.
-- Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Wrap
-  handlers of a session in `completion`, or `guarded`, see `src/handlerStorage.hpp`. `noexcept` functions must not
+- Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Run
+  what is done for a session in `Shard::guarded`, and handlers of Asio in `completion`, see `src/handlerStorage.hpp`. `noexcept` functions must not
   allocate, not even for the text of a log message. `test_serverAllocation` checks it: extend it with new operations.
-- Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `spawnSession` reserves
+- Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `ClientSession` reserves
   through `BufferPool::reserve`. Only messages were counted once, and 100,000 clients got the server killed far below its
   limit. Memory for a rare case is taken when it is needed: counting it for each client refuses clients for nothing.
+- A session keeps nothing that it only needs while it works: that belongs to the `Shard`. What happens only marks it as
+  ready, and `ClientSession::advance` does the rest. Before it receives, there must be memory to keep what may come, or it
+  waits: `hasRoomFor`. A test with too little memory found sessions that were closed instead.
+- Test changes of the session with both Reactors: `-DAPSIO_ASIO_REACTOR=ON` is what macOS and Windows use.
 - Nothing done for one session may take longer the more sessions there are. A search through all of them when one
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap

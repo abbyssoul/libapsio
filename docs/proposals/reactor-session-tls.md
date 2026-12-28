@@ -1,6 +1,6 @@
 # Plan: Reactor, session and TLS anew
 
-**Status:** proposed on 27 December 2026. [Steps 1 and 2](#steps) are built.
+**Status:** proposed on 27 December 2026. [Steps 1 to 3](#steps) are built.
 
 This is the detailed plan for step 1 of apsiod's proposal for
 [a million clients](https://github.com/abbyssoul/apsiod/blob/main/docs/proposals/million-clients.md), which has the
@@ -512,8 +512,37 @@ So the way back that was planned, to let the kernel decrypt for clients that sen
 **Not measured:** large writes on a processor of ARM such as the Raspberry Pi, more than 1 Gb/s between two computers, and
 slow disks.
 
-**Step 3 is the large one,** and can not be divided without building something twice. Old and new session are in the
-branch together until all tests pass with the new one, but only one of them is ever merged.
+**Step 3 is done** (28 December 2026): `reactor`, `shard`, `session`, `job`, `clock`, `connection`, `tlsLink` and
+`tlsAcceptance`. The old session is gone. What it had to reach:
+
+| | Before | After | |
+| --- | --- | --- | --- |
+| Memory of a TLS client, idle with an open file, all included | 28.7 KiB | **6.5 KiB** | 8,000 clients on an i7-1370P, by control group. The goal was 10. With 500,000 on a Raspberry Pi 5, 5.3 KiB |
+| Cycles for a `getattr`, 1,024 clients | 32,500 | 31,700 | 2% less, so no real change. The goal was at most 36,000 |
+| Reading and writing 4 KiB, 1,024 clients | 74,100 and 75,700 | 69,000 and 64,100 | 7 and 15% less |
+
+Medians of three rounds on one small core. On a large core, with two rounds each, a `getattr` took 10% less, and reading and
+writing 256 KiB 5 and 8% less. A `getattr` takes one `recv`, one `fstat` and one `send`, so little is left to save outside
+the kernel. The trial needed 29,800 cycles, but it could not do much of what a session has to.
+
+What was built differently from what is written above:
+
+- **A session is an object of its own on the heap,** with a `shared_ptr` in the shard's table, not a record in it.
+  Observers hold on to sessions in the public interface, so this waits for step 6.
+- **Threads wake the shard through Asio,** with storage that is there in advance, and not with an `eventfd`.
+- **Rule 1 for memory** asks for a sixteenth of all memory to be free, instead of room for two records. A session that holds
+  a part of a message goes on without asking, so nobody waits in a circle. **Rule 2** is not kept: only what has come is
+  counted. If all the memory is used up all the same, the session that needs some ends.
+- **The work of a session** beyond its first request is only begun while sessions use less than three quarters of the memory.
+- **The memory of fids** is counted as 450 bytes for each client, however many it has.
+
+The first version did not have rule 1. A test with 16 MiB for 900 busy clients showed why it is there: 150 of 600 clients
+that had done nothing wrong were closed. Now none is. The old session had refused or closed 347 of them.
+
+All tests pass with `epoll` and with Asio as the Reactor, with GCC and Clang, without TLS, and with the sanitizers for
+addresses and threads, also under load with clients that vanish. **Not tested:** macOS and Windows on real computers, and a
+gateway of an older version with a new server. The review by somebody else that step 2 needs is needed for `tlsLink` and
+`tlsAcceptance` too.
 
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.
