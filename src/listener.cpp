@@ -231,7 +231,7 @@ apsio::impl::listenOnPort(DialString const& ds, int backlog) {
 #ifdef _WIN32
 
 Solace::Result<apsio::impl::ListeningSocket, asio::error_code>
-apsio::impl::adoptSocket(int) noexcept {
+apsio::impl::adoptSocket([[maybe_unused]] int descriptor) noexcept {
 	return asio::error_code{asio::error::operation_not_supported};
 }
 
@@ -337,11 +337,10 @@ struct Transport<GatewayProtocol> {
 		auto const peer = localPeerOf(connection.native());
 		auto const isGateway = peer.user && (*peer.user).uid == *config->gatewayUid;
 		Log{server.log()}.info("Local connection from {}", isGateway ? "the gateway" : "a user");
-		auto channel = Connection{mv(connection), false};
 #if defined(APSIO_WITH_TLS)
-		if (isGateway) {
-			channel = Connection{mv(channel.socket()), workspace};
-		}
+		auto channel = isGateway ? Connection{mv(connection), workspace} : Connection{mv(connection), false};
+#else
+		auto channel = Connection{mv(connection), false};
 #endif
 		return ClientSession::make(mv(channel), peer, server, mv(authPolicy), observer, mv(config), mv(connectionToken));
 	}
@@ -441,7 +440,7 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 									mv(authPolicy), observer, *config, mv(connectionToken));
 	}
 
-	std::shared_ptr<std::string const>	directory;	//!< Shared with the sessions
+	std::shared_ptr<std::string const>	directory;  //!< Shared with the sessions
 };
 
 }  // namespace apsio::impl

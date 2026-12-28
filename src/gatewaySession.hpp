@@ -117,7 +117,7 @@ private:
 		Connecting,	 //!< To the other server
 		Offered,	 //!< It was asked to take the connection over
 		Copying,
-		HandedOver	//!< This only waits for the other server to close its socket
+		HandedOver  //!< This only waits for the other server to close its socket
 	};
 
 	/// Bytes that one side has sent and the other one did not take yet.
@@ -169,7 +169,8 @@ private:
 	/// Tell the Reactor what to wait for next.
 	/// @param ofClient,ofBackend The last event. What is not wanted any more is only taken back when it is in the way.
 	void updateInterest(Event const& ofClient, Event const& ofBackend);
-	asio::error_code watch(Watch& watch, NativeSocket socket, Handle::Kind kind, Interest wanted, Event const& event) noexcept;
+	asio::error_code watch(Watch& watch, NativeSocket socket, Handle::Kind kind, Interest wanted,
+						   Event const& event) noexcept;
 	void stopWatching(Watch& watch, NativeSocket socket) noexcept;
 
 	/// End the session, and log why, unless that is usual.
@@ -208,8 +209,8 @@ private:
 
 	State								_state{State::Handshake};
 	bool								_handshakeWants{false};	 //!< To write
-	bool								_isRefused{false};	//!< The other server did not take the connection
-	bool								_isBackendDeaf{false};	//!< It takes no more requests. It can still have answers
+	bool								_isRefused{false};  //!< The other server did not take the connection
+	bool								_isBackendDeaf{false};  //!< It takes no more requests. It can still have answers
 	bool								_waitsForRoom{false};
 	bool								_isStarted{false};
 	bool								_isTerminated{false};

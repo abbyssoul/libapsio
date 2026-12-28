@@ -484,7 +484,7 @@ private:
 	Transport<ProtocolType>						_transport;
 	ListeningSocket								_listening{};
 	bool										_isMember{false};
-	bool										_isWaiting{false};	//!< The Reactor knows the socket
+	bool										_isWaiting{false};  //!< The Reactor knows the socket
 	Delay										_retryDelay{MinRetryDelay};
 	std::shared_ptr<SessionList<SessionType>>	_sessions;
 

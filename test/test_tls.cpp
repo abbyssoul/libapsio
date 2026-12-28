@@ -1434,7 +1434,7 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
 #if defined(__linux__)
 	EXPECT_EQ(GetParam().takesConnections, _log.has(LogLevel::Info, "was handed over"));
-	if (GetParam().takesConnections) {	// The gateway decides who encrypts, as the other server does not have its settings
+	if (GetParam().takesConnections) {  // The gateway decides who encrypts, as the other server does not have its settings
 		auto const isKernel = GetParam().usesKernel && hasKernelTls();
 		EXPECT_EQ(isKernel, _log.has(LogLevel::Info, "handed a connection over: the kernel encrypts"));
 		EXPECT_EQ(!isKernel, _log.has(LogLevel::Info, "handed a connection over: the library encrypts"));

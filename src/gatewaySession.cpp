@@ -26,9 +26,9 @@
 #include <asio/local/stream_protocol.hpp>
 
 #include <algorithm>
-#include <cstring>	// std::memcpy
-#include <new>	// std::bad_alloc
-#include <utility>	// std::exchange
+#include <cstring>  // std::memcpy
+#include <new>  // std::bad_alloc
+#include <utility>  // std::exchange
 
 
 using namespace Solace;
@@ -100,7 +100,7 @@ apsio::Result<std::shared_ptr<GatewaySession>>
 GatewaySession::make(Connection&& client, std::shared_ptr<std::string const> directory, Server& server,
 					 std::shared_ptr<Auth::Policy> authPolicy, Observer& observer, Server::BaseConfig const& config,
 					 std::shared_ptr<void> connectionToken) {
-	auto ownMemory = server.buffers().reserve(sizeof(GatewaySession) + client.extraSize());
+	auto ownMemory = server.buffers().reserve(sizeof(GatewaySession));
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
@@ -157,7 +157,7 @@ GatewaySession::terminate() {
 	runsOutOfMemory([&]() { observer().onSessionTerminated(keeper); });
 
 	_backend.close();
-	if (_state == State::HandedOver) {	// The other server may still have it
+	if (_state == State::HandedOver) {  // The other server may still have it
 		_connection.socket().shutdown();
 	}
 	_connection.socket().close();
@@ -348,7 +348,7 @@ asio::error_code
 GatewaySession::watch(Watch& watch, NativeSocket socket, Handle::Kind kind, Interest wanted,
 					  Event const& event) noexcept {
 	auto const isWanted = wanted.read || wanted.write;
-	if (!isWanted && event.isHungUp) {	// That would be reported again and again
+	if (!isWanted && event.isHungUp) {  // That would be reported again and again
 		stopWatching(watch, socket);
 		return {};
 	}
@@ -585,7 +585,7 @@ GatewaySession::takeRequests(Received received, size_t wantedSize) {
 		asio::error_code ec;
 		auto const sent = _backend.send(text, ec);
 		if (ec && !isBusy(ec)) {
-			_isBackendDeaf = true;	// If it has closed the connection, its last answers still have to reach the client
+			_isBackendDeaf = true;  // If it has closed the connection, its last answers still have to reach the client
 			return;
 		}
 		if (sent < size) {

@@ -55,10 +55,10 @@ Connection::refuse(Log const& log, Error const& reason) const noexcept {
 
 std::string const&
 Connection::user() const noexcept {
-	static std::string const nobody{};
 #if defined(APSIO_WITH_TLS)
-	return _identity ? _identity->user : nobody;
+	return _identity.user;
 #else
+	static std::string const nobody{};
 	return nobody;
 #endif
 }
@@ -77,7 +77,7 @@ Connection::open(MutableMemoryView, MutableMemoryView, Log const&) noexcept { re
 
 bool
 Connection::isAcceptedBy(TlsContext& context) {
-	return _identity && context.accepts(*_identity, PeerName{_socket.native()});
+	return !_identity.user.empty() && context.accepts(_identity, PeerName{_socket.native()});
 }
 
 
@@ -99,7 +99,7 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 			ec = refuse(log, maybeLink.getError());
 			return Next::Done;
 		}
-		_link = std::make_unique<TlsLink>(maybeLink.moveResult());
+		_link.emplace(maybeLink.moveResult());
 		if (secrets.usesKernel != 0) {
 			_link->useKernel(connection.native());
 		}
@@ -139,8 +139,8 @@ Connection::shakeHands(Log const& log, MutableMemoryView& records, asio::error_c
 	}
 
 	auto established = maybeEstablished.moveResult();
-	_link = std::make_unique<TlsLink>(mv(established.received), mv(established.sent));
-	_identity = std::make_unique<TlsIdentity>(mv(established.identity));
+	_link.emplace(mv(established.received), mv(established.sent));
+	_identity = mv(established.identity);
 	_wantsKernel = _acceptance->usesKernel();
 	_acceptance.reset();
 	records = left;

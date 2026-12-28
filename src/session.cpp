@@ -145,7 +145,7 @@ apsio::Result<std::shared_ptr<ClientSession>>
 ClientSession::make(Connection&& connection, Auth::Peer peer, Server& server, std::shared_ptr<Auth::Policy> authPolicy,
 					Observer& observer, std::shared_ptr<Server::BaseConfig const> config,
 					std::shared_ptr<void> connectionToken) {
-	auto ownMemory = server.buffers().reserve(sizeof(ClientSession) + connection.extraSize() + TypicalStateSize);
+	auto ownMemory = server.buffers().reserve(sizeof(ClientSession) + TypicalStateSize);
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}

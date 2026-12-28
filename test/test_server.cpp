@@ -246,7 +246,7 @@ TEST_F(TestServer, inheritedSocketThatEndsIsNotTriedAllTheTime) {
 	_iocontext.restart();
 	_iocontext.run_for(std::chrono::milliseconds{300});
 	EXPECT_LE(1, observer.errors);
-	EXPECT_GE(6, observer.errors);	// After 10 ms, then 20 ms, and so on
+	EXPECT_GE(6, observer.errors);  // After 10 ms, then 20 ms, and so on
 	EXPECT_TRUE((*maybeListener)->terminate().isOk());
 }
 

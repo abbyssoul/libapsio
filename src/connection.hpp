@@ -36,6 +36,7 @@
 #include <asio/error_code.hpp>
 
 #include <memory>
+#include <optional>
 
 
 namespace apsio::impl {
@@ -109,15 +110,6 @@ public:
 		return _acceptance || _isOfGateway;
 #else
 		return false;
-#endif
-	}
-
-	/// Memory that it needs besides its own, once it has begun.
-	size_t extraSize() const noexcept {
-#if defined(APSIO_WITH_TLS)
-		return isBeginning() ? sizeof(TlsLink) + sizeof(TlsIdentity) : 0;
-#else
-		return 0;
 #endif
 	}
 
@@ -221,9 +213,11 @@ private:
 	bool								_isOfGateway{false};
 	bool								_wantsKernel{false};  //!< To encrypt, if it can
 	std::unique_ptr<TlsAcceptance>		_acceptance{};  //!< Until the handshake is done
-	std::unique_ptr<TlsLink>			_link{};  //!< After that
+	/// After that. What stays is part of this object: on the heap, it would lie between what OpenSSL gives back, and keep
+	/// whole pages of that in use.
+	std::optional<TlsLink>				_link{};
 	std::shared_ptr<TlsWorkspace>		_workspace{};
-	std::unique_ptr<TlsIdentity>		_identity{};
+	TlsIdentity							_identity{};
 #endif
 };
 
