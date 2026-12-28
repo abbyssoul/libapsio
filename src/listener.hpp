@@ -264,9 +264,6 @@ class SocketListener final
 public:
 	using SessionType = typename Transport<ProtocolType>::SessionType;
 
-	/// Connections that are accepted in one turn. Clients who are here already wait meanwhile.
-	static constexpr size_t MaxAccepts = 16;
-
 	SocketListener(Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
 				   Server::BaseConfig config, Transport<ProtocolType>&& transport)
 		: ListenerBase{server, Solace::mv(authPolicy), observer}
@@ -337,28 +334,31 @@ public:
 
 	void
 	advance(Event const& event) override {
-		for (size_t i = 0; i < MaxAccepts && isListening(); ++i) {
-			asio::error_code ec;
-			auto peer = acceptConnection(_listening.socket.native(), ec);
-			if (isBusy(ec)) {  // Nobody else is there. Or somebody has left already
-				if (!event.isHungUp) {
-					return;
-				}
-				ec = asio::error::shut_down;  // By another holder of the socket. It would be reported all the time
-			}
-			if (!ec) {
-				_retryDelay = MinRetryDelay;
-				if (!runsOutOfMemory([&]() { startSession(Solace::mv(peer)); })) {
-					continue;
-				}
-				ec = asio::error::no_memory;
-			}
-
-			count(ec == asio::error::no_memory ? ClientEvent::NoMemory : ClientEvent::AcceptFailed);
-			report(fromAsioError(ec));
-			acceptLater();
+		if (!isListening()) {
 			return;
 		}
+
+		// One in each turn. With 16, many more handshakes were begun at once, and OpenSSL needs 70 KiB for each. Most of
+		// that is not given back to the system: 4,000 clients took twice as much memory, even when all were idle
+		asio::error_code ec;
+		auto peer = acceptConnection(_listening.socket.native(), ec);
+		if (isBusy(ec)) {  // Somebody has left already
+			if (!event.isHungUp) {
+				return;
+			}
+			ec = asio::error::shut_down;  // By another holder of the socket. It would be reported all the time
+		}
+		if (!ec) {
+			_retryDelay = MinRetryDelay;
+			if (!runsOutOfMemory([&]() { startSession(Solace::mv(peer)); })) {
+				return;
+			}
+			ec = asio::error::no_memory;
+		}
+
+		count(ec == asio::error::no_memory ? ClientEvent::NoMemory : ClientEvent::AcceptFailed);
+		report(fromAsioError(ec));
+		acceptLater();
 	}
 
 	void
