@@ -26,8 +26,6 @@
 
 #include <solace/mutableMemoryView.hpp>
 
-#include <asio/io_context.hpp>
-
 #include <deque>
 #include <map>
 #include <memory>
@@ -42,6 +40,7 @@ namespace apsio {
 namespace impl {
 
 struct ChangeFeed;
+class Shard;
 
 /// Makes the VFS report what others change in a mounted tree, as long as somebody holds it.
 struct TreeNews;
@@ -49,8 +48,9 @@ struct TreeNews;
 
 /// What the sessions of a server share to learn of changes. It is used by the server's thread only.
 struct ChangeHub {
-	ChangeHub(asio::io_context& iocontext, kasofs::Vfs& vfs) noexcept
-		: _iocontext{iocontext}
+	/// @param shard Waits for changes in trees that others change too.
+	ChangeHub(Shard& shard, kasofs::Vfs& vfs) noexcept
+		: _shard{shard}
 		, _vfs{vfs}
 	{}
 
@@ -61,21 +61,6 @@ struct ChangeHub {
 	std::shared_ptr<TreeNews>
 	newsOf(int descriptor);
 
-	/**
-	 * Tell clients that a file was written by a session that has ended since. This does not use the VFS, which may be gone
-	 * together with all sessions.
-	 */
-	void
-	writtenByEnded(kasofs::INode::Id id) const;
-
-	/// Each session keeps one of these while it is attached, @see hasSessions.
-	using Attachment = std::shared_ptr<void>;
-
-	Attachment attach() const noexcept { return _attachments; }
-
-	/// Whether any session is attached. The VFS exists as long as there is one, @see Server.
-	bool hasSessions() const noexcept { return _attachments.use_count() > 1; }
-
 	/// Tell clients to forget what they know of all files, as some changes were lost.
 	void
 	forgetEverything() const noexcept;
@@ -83,11 +68,10 @@ struct ChangeHub {
 private:
 	friend struct ChangeFeed;
 
-	asio::io_context&						_iocontext;
+	Shard&									_shard;
 	kasofs::Vfs&							_vfs;
 	std::map<int, std::weak_ptr<TreeNews>>	_trees;
 	std::vector<ChangeFeed*>				_feeds;
-	Attachment								_attachments{std::make_shared<char>()};
 };
 
 
@@ -102,7 +86,7 @@ struct ChangeFeed {
 	/// Size of a change without a name: kind[1] qid[13] name[s]. A name that does not fit is left out.
 	static constexpr size_t MinRecordSize = 1 + 13 + 2;
 
-	ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs::User user);
+	ChangeFeed(ChangeHub& hub, kasofs::Vfs& vfs, kasofs::User user);
 	~ChangeFeed();
 
 	ChangeFeed(ChangeFeed const&) = delete;
@@ -182,8 +166,8 @@ private:
 	void forgetAll() noexcept;
 	bool canList(Solace::uint64 key) const;
 
-	std::shared_ptr<ChangeHub>		_hub;
-	size_t							_hubIndex{0};  //!< Slot in _hub->_feeds for O(1) removal on disconnect
+	ChangeHub&						_hub;
+	size_t							_hubIndex{0};  //!< Slot in _hub._feeds for O(1) removal on disconnect
 	kasofs::Vfs&					_vfs;
 	kasofs::User					_user;
 	kasofs::Vfs::ObserverId			_observer;

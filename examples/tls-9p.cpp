@@ -18,8 +18,10 @@
  * certificates.
  */
 #include "consoleLog.hpp"
+#include "signals.hpp"
+#include "threadPool.hpp"
 
-#include <apsio/simpleServer.hpp>
+#include <apsio/server.hpp>
 #if defined(__linux__)
 #include <kasofs/extras/hostDriver.hpp>
 #endif
@@ -28,13 +30,10 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
-#include <asio/signal_set.hpp>
-#include <asio/thread_pool.hpp>
-
-#include <csignal>
-#include <functional>
+#include <atomic>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include <sys/resource.h>  // setrlimit
 #include <unistd.h>  // getuid
@@ -78,6 +77,21 @@ mountDirectory([[maybe_unused]] kasofs::Vfs& vfs, [[maybe_unused]] char const* p
 }
 
 
+/// Reads the certificates again. The thread of the server has to do that.
+struct Reload final : public apsio::Task {
+	explicit Reload(apsio::Server& toReload) noexcept
+		: server{toReload} {}
+
+	void run() noexcept override {
+		std::cout << (server.reloadCredentials() ? "Certificates reloaded" : "Certificates NOT reloaded") << std::endl;
+		isPosted = false;
+	}
+
+	apsio::Server&		server;
+	std::atomic<bool>	isPosted{false};
+};
+
+
 apsio::Result<void>
 serve(char const* address, std::string const& directory, char const* domain, char const* served) {
 	auto endpoint = Solace::tryParseDialString(address);
@@ -114,36 +128,29 @@ serve(char const* address, std::string const& directory, char const* domain, cha
 
 	auto log = ConsoleLog{};
 	auto memory = Solace::MemoryManager{MaxBufferMemory};
-	asio::io_context iocontext;
-	asio::thread_pool fileThreads{MaxWaitingForDisk};  // After what they work for, so that they end before it does
-	asio::thread_pool sendThreads{MaxSending};
-	auto server = apsio::SimpleServer{iocontext, vfs, memory,
-			apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}, &log};
-	auto maybeListener = server.listen(*endpoint, Solace::mv(config));
-	if (!maybeListener)
-		return maybeListener.moveError();
-	auto const listener = maybeListener.moveResult();
+	auto const signals = Signals{SIGINT, SIGTERM, SIGHUP};
+	auto fileThreads = ThreadPool{MaxWaitingForDisk};
+	auto sendThreads = ThreadPool{MaxSending};
+	auto maybeServer = apsio::Server::make(vfs, memory, {.files = &fileThreads, .sends = &sendThreads}, &log);
+	if (!maybeServer)
+		return maybeServer.moveError();
+	auto const server = maybeServer.moveResult();
+	if (auto listening = server->listen(*endpoint, Solace::mv(config)); !listening)
+		return listening;
 
-	asio::signal_set stopSignals{iocontext, SIGINT, SIGTERM};
-	asio::signal_set reloadSignals{iocontext, SIGHUP};
-	stopSignals.async_wait([&](asio::error_code const&, int) {
-		reloadSignals.cancel();
-		server.terminate();
-	});
-
-	// After certificates were renewed or revoked: kill -HUP
-	std::function<void()> const waitForReload = [&]() {
-		reloadSignals.async_wait([&](asio::error_code const& ec, int) {
-			if (ec)
-				return;
-			std::cout << (listener->reloadCredentials() ? "Certificates reloaded" : "Certificates NOT reloaded") << std::endl;
-			waitForReload();
-		});
-	};
-	waitForReload();
+	auto reload = Reload{*server};
+	auto waiter = std::thread{[&]() {
+		while (signals.wait() == SIGHUP) {	// After certificates were renewed or revoked
+			if (!reload.isPosted.exchange(true)) {
+				server->post(reload);
+			}
+		}
+		server->stop();
+	}};
 
 	std::cout << "Serving " << address << std::endl;
-	iocontext.run();  // Returns when the server is terminated
+	server->run();  // Returns when the server was stopped
+	waiter.join();
 
 	return Solace::Ok();
 }

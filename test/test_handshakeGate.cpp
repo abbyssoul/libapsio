@@ -20,6 +20,7 @@
 #include "handshakeGate.hpp"  // Class being tested
 
 #include "shardMember.hpp"
+#include "testServer.hpp"
 
 #include <gtest/gtest.h>
 
@@ -45,7 +46,6 @@ struct TestHandshakeGate : public ::testing::Test {
 		void advance(Event const&) override {}
 		void onClock(TimePoint) override {}
 		void endWithoutMemory() noexcept override {}
-		void abandon() noexcept override {}
 
 		std::unique_ptr<HandshakePlace> place{std::make_unique<HandshakePlace>()};
 	};
@@ -79,8 +79,8 @@ struct TestHandshakeGate : public ::testing::Test {
 
 	MemoryManager						memory{HandshakeGate::ShareOfMemory * Places * HandshakeGate::MemoryOfOne};
 	asio::io_context					iocontext;
-	TurnHost							host{iocontext};
-	std::shared_ptr<BufferPool>			buffers{std::make_shared<BufferPool>(host, memory)};
+	RecordedWakeups						owner;
+	std::shared_ptr<BufferPool>			buffers{std::make_shared<BufferPool>(owner, memory)};
 	std::unique_ptr<HandshakeGate>		gate{std::make_unique<HandshakeGate>(*buffers)};
 	asio::ip::tcp::socket				peer{iocontext};
 	asio::ip::tcp::socket				socket{iocontext};  //!< Nothing has arrived there

@@ -29,15 +29,16 @@
 
 #include <solace/types.hpp>
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/generic/seq_packet_protocol.hpp>
 #include <asio/io_context.hpp>
 #if defined(__linux__)
-#include <asio/posix/stream_descriptor.hpp>
-
 #include <sys/epoll.h>
 #endif
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -49,7 +50,8 @@ namespace apsio::impl {
 struct Handle {
 	enum class Kind : Solace::byte {
 		Member,  //!< The socket of a member of the shard
-		Gateway  //!< The Unix socket between a gateway and the server of a user, at either end
+		Gateway,  //!< The Unix socket between a gateway and the server of a user, at either end
+		Wakeup	  //!< Of the Reactor itself. It is never reported
 	};
 
 	static constexpr Solace::uint32 GenerationMask = 0xFFFFFF;
@@ -94,24 +96,15 @@ struct Event {
 
 /**
  * Waits with epoll. An event is repeated as long as there is something to do, so nothing is lost if it is left for later.
- * Until a server has a loop of its own, Asio waits for this one, @see arm.
+ * One thread uses it, but for wake.
  */
 class EpollReactor {
 public:
 	/// Most events that are reported at once.
 	static constexpr size_t MaxEvents = 128;
 
-	/// What to do when there are events. It is not called by any function of the reactor.
-	struct Listener {
-		virtual void onEvents() = 0;
-
-	protected:
-		~Listener() = default;
-	};
-
-	/// @param listener Has to live as long as the reactor.
 	[[nodiscard]]
-	static Result<std::unique_ptr<EpollReactor>> make(asio::io_context& iocontext, Listener& listener);
+	static Result<std::unique_ptr<EpollReactor>> make() noexcept;
 
 	~EpollReactor();
 
@@ -126,31 +119,26 @@ public:
 	/// Has to be called before the socket is closed or given away: epoll goes on watching the connection, not the number.
 	void remove(NativeSocket socket) noexcept;
 
-	/// Events that are there now. The view is valid until the next call.
-	std::span<Event const> poll() noexcept;
+	/**
+	 * Wait until there are events, and return them. It can also return none.
+	 * @param limit Longest time to wait. Zero stands for not at all, and less for no limit.
+	 * @return A view that is valid until the next call.
+	 */
+	std::span<Event const> wait(std::chrono::milliseconds limit) noexcept;
 
-	/// Call the listener once, as soon as there are events. @return False if that is not possible: then poll.
-	bool arm() noexcept;
-
-	/// Do not wait any more: otherwise the IO context would not come to an end.
-	void disarm() noexcept;
+	/// Have wait return, or the next call of it if nobody waits now. Any thread can do that.
+	void wake() noexcept;
 
 private:
-	/// Can outlive the reactor, as handlers do that were cancelled.
-	struct Waiting {
-		OperationStorage	storage;
-		EpollReactor*		reactor;
-	};
-
-	EpollReactor(asio::io_context& iocontext, int descriptor, Listener& listener);
+	EpollReactor(int descriptor, int wakeup) noexcept
+		: _descriptor{descriptor}
+		, _wakeup{wakeup}
+	{}
 
 	asio::error_code control(int operation, NativeSocket socket, Handle handle, Interest interest) noexcept;
 
-	asio::posix::stream_descriptor		_descriptor;
-	Listener&							_listener;
-	std::shared_ptr<Waiting>			_waiting;
-	bool								_isArmed{false};  //!< Asio has the handler, maybe a cancelled one
-	bool								_isWanted{false};
+	int const							_descriptor;
+	int const							_wakeup;  //!< Can be read when somebody has called wake
 	std::array<epoll_event, MaxEvents>	_found;
 	std::array<Event, MaxEvents>		_events{};
 };
@@ -166,15 +154,8 @@ class AsioReactor {
 public:
 	static constexpr size_t MaxEvents = 128;
 
-	struct Listener {
-		virtual void onEvents() = 0;
-
-	protected:
-		~Listener() = default;
-	};
-
 	[[nodiscard]]
-	static Result<std::unique_ptr<AsioReactor>> make(asio::io_context& iocontext, Listener& listener);
+	static Result<std::unique_ptr<AsioReactor>> make() noexcept;
 
 	~AsioReactor();
 
@@ -184,9 +165,8 @@ public:
 	asio::error_code add(NativeSocket socket, Handle handle, Interest interest) noexcept;
 	asio::error_code change(NativeSocket socket, Handle handle, Interest interest) noexcept;
 	void remove(NativeSocket socket) noexcept;
-	std::span<Event const> poll() noexcept;
-	bool arm() noexcept;
-	void disarm() noexcept { _isArmed = false; }
+	std::span<Event const> wait(std::chrono::milliseconds limit) noexcept;
+	void wake() noexcept;
 
 private:
 	struct Idle;   //!< Tag of the list of those that nothing waits for
@@ -215,18 +195,25 @@ private:
 		OperationStorage						writeStorage;
 	};
 
-	AsioReactor(asio::io_context& iocontext, Listener& listener) noexcept
-		: _iocontext{iocontext}
-		, _listener{listener}
-	{}
+	/// How long to do something else if there is no memory to wait for a socket.
+	static constexpr std::chrono::milliseconds RetryDelay{10};
 
-	asio::io_context&											_iocontext;
-	Listener&													_listener;
+	AsioReactor() = default;
+
+	/// Begin to wait for all sockets. @return False if there is no memory for that.
+	bool arm() noexcept;
+
+	std::span<Event const> takeReady() noexcept;
+
+	HandlerStorage												_wakeupStorage;
+	std::atomic<bool>											_isWoken{false};  //!< And the storage is used
+	asio::io_context											_iocontext{};
+	/// It has to wait even if there are no sockets.
+	asio::executor_work_guard<asio::io_context::executor_type>	_work{_iocontext.get_executor()};
 	std::unordered_map<NativeSocket, std::shared_ptr<Watched>>	_watched;
 	IntrusiveList<Watched, Idle>								_idle;
 	IntrusiveList<Watched, Ready>								_ready;
 	std::array<Event, MaxEvents>								_events{};
-	bool														_isArmed{false};
 };
 
 

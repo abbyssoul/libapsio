@@ -18,7 +18,7 @@
  *	@file test/test_session.cpp
  *	@brief		9P sessions: create, wstat and remove, end to end over a Unix socket
  ******************************************************************************/
-#include <apsio/simpleServer.hpp>    // Class being tested.
+#include "apsio/server.hpp"    // Class being tested.
 
 #include "asio_utils.hpp"
 #include "session.hpp"
@@ -28,6 +28,8 @@
 #include "recordedLog.hpp"
 #include "recordedMetrics.hpp"
 #include "tempDirectory.hpp"
+#include "testServer.hpp"
+#include "threadPool.hpp"
 
 #if defined(__linux__)
 #include <kasofs/extras/hostDriver.hpp>
@@ -37,9 +39,7 @@
 
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
-#include <asio/post.hpp>
 #include <asio/read.hpp>
-#include <asio/thread_pool.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
@@ -178,7 +178,7 @@ StringView dialectOf(StringView version) {
 
 /// A 9P client that speaks to the test server over a Unix socket, one request at a time.
 struct Client {
-	Client(asio::io_context& iocontext, std::string const& socketPath, StringView version = styxe::kProtocolVersion,
+	Client(TestLoop& iocontext, std::string const& socketPath, StringView version = styxe::kProtocolVersion,
 		   styxe::size_type maxMessageSize = MaxMessageSize)
 		: _iocontext{iocontext}
 		, _socket{iocontext}
@@ -416,7 +416,7 @@ private:
 		return styxe::Request::Walk{{fid, newFid}, styxe::WalkPath{nSegments, pathWriter.viewWritten()}};
 	}
 
-	asio::io_context&					_iocontext;
+	TestLoop&					_iocontext;
 	asio::local::stream_protocol::socket	_socket;
 	StringView							_version;
 	styxe::ResponseParser				_parser;
@@ -636,9 +636,9 @@ struct TestSession : public ::testing::Test {
 		if (sendsOnThread) {
 			_sendThread.emplace(1);
 			_server.emplace(_iocontext, _vfs, getSystemHeapMemoryManager(),
-							Workers{_fileThreads.get_executor(), (*_sendThread).get_executor()});
+							Workers{&_fileThreads, &*_sendThread});
 		} else {
-			_server.emplace(_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{_fileThreads.get_executor(), {}});
+			_server.emplace(_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{&_fileThreads, nullptr});
 		}
 	}
 
@@ -650,9 +650,9 @@ struct TestSession : public ::testing::Test {
 	/// Start listening. With 'createsFiles', a 9P create of a regular file makes a RamFS node.
 	void listen(bool createsFiles = true) { listen(server(), createsFiles); }
 
-	SimpleServer& server() noexcept { return *_server; }
+	TestServer& server() noexcept { return *_server; }
 
-	void listen(SimpleServer& server, bool createsFiles) {
+	void listen(TestServer& server, bool createsFiles) {
 		auto maybeRamFs = _vfs.registerFilesystem<kasofs::RamFS>(RamFsCapacity);
 		ASSERT_TRUE(maybeRamFs.isOk());
 
@@ -669,9 +669,7 @@ struct TestSession : public ::testing::Test {
 			config.newFileKind = Server::NodeKind{*maybeRamFs, kasofs::RamFS::kNodeType};
 		}
 
-		auto maybeListener = server.listen(*maybeEndpoint, mv(config));
-		ASSERT_TRUE(maybeListener.isOk());
-		_listener = maybeListener.moveResult();
+		ASSERT_TRUE(server.listen(*maybeEndpoint, mv(config)).isOk());
 	}
 
 	/// Add a directory to the root.
@@ -765,12 +763,11 @@ struct TestSession : public ::testing::Test {
 	}
 
 protected:
-	asio::io_context	_iocontext;
+	TestLoop			_iocontext;
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0755}};
-	asio::thread_pool	_fileThreads{FileThreads};
-	std::optional<asio::thread_pool>	_sendThread;
-	std::optional<SimpleServer>			_server;
-	std::shared_ptr<Server::ConnectionListener>	_listener;
+	ThreadPool			_fileThreads{FileThreads};
+	std::optional<ThreadPool>			_sendThread;
+	std::optional<TestServer>			_server;
 
 	TempDirectory		_directory;
 	std::string			_socketPath{_directory.file("socket")};
@@ -785,7 +782,7 @@ protected:
 
 TEST_F(TestSession, logTellsWhoComesAndGoes) {
 	auto log = RecordedLog{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
 	testing::internal::CaptureStderr();
 	listen(server, true);
 	{
@@ -798,7 +795,7 @@ TEST_F(TestSession, logTellsWhoComesAndGoes) {
 #endif
 	}
 	runServer();
-	EXPECT_TRUE(log.has(LogLevel::Info, "Session closed. Sessions now: 0"));
+	EXPECT_TRUE(log.has(LogLevel::Info, "Client disconnected. Clients now: 0"));
 	EXPECT_FALSE(log.has(LogLevel::Debug, ""));
 
 	server.terminate();
@@ -808,7 +805,7 @@ TEST_F(TestSession, logTellsWhoComesAndGoes) {
 
 TEST_F(TestSession, logTellsWhoWasRefused) {
 	auto log = RecordedLog{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
 	listen(server, true);
 	auto client = connectUnattached();
 
@@ -828,7 +825,7 @@ TEST_F(TestSession, logTellsWhoWasRefused) {
 
 TEST_F(TestSession, messagesAreLoggedIfWanted) {
 	auto log = RecordedLog{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
 	_config.logsMessages = true;
 	listen(server, true);
 	auto client = connect();
@@ -842,7 +839,7 @@ TEST_F(TestSession, messagesAreLoggedIfWanted) {
 
 TEST_F(TestSession, requestsAreReported) {
 	auto metrics = RecordedMetrics{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
 	listen(server, true);
 	{
 		auto client = connect();
@@ -886,7 +883,7 @@ TEST_F(TestSession, requestsAreReported) {
 
 TEST_F(TestSession, troubleWithClientsIsReported) {
 	auto metrics = RecordedMetrics{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
 	_config.maxConnections = 1;
 	_config.requestTimeout = std::chrono::milliseconds{50};
 	listen(server, true);
@@ -2507,7 +2504,7 @@ TEST_F(TestSession, slowRequestsAreCompleted) {
 	constexpr int  Pieces = 12;
 
 	auto metrics = RecordedMetrics{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
 	_config.stallTimeout = Limit;
 	listen(server, true);
 	auto client = connectForLarge();
@@ -2537,7 +2534,7 @@ TEST_F(TestSession, slowRequestsAreCompleted) {
 
 TEST_F(TestSession, requestsMustNotStopArriving) {
 	auto metrics = RecordedMetrics{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
 	_config.stallTimeout = std::chrono::milliseconds{200};
 	listen(server, true);
 	auto const content = std::string(30000, 'x');
@@ -2587,18 +2584,6 @@ TEST_F(TestSession, eachRequestMovesTheIdleLimit) {
 	EXPECT_LE(IdleLimit * 9 / 10, std::chrono::steady_clock::now() - lastRequest);
 }
 
-TEST_F(TestSession, timersDoNotOutliveTheServer) {
-	listen();
-	auto client = connect();
-	EXPECT_TRUE(is<styxe::Response::Stat>(client.call(styxe::Request::Stat{RootFid})));
-
-	server().terminate();
-	auto const begin = std::chrono::steady_clock::now();
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::seconds{10});  // Returns when nothing is left to wait for
-	EXPECT_GT(std::chrono::seconds{5}, std::chrono::steady_clock::now() - begin);
-}
-
 #ifndef _WIN32  // There is no limit to reach there
 
 TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
@@ -2607,7 +2592,7 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	}
 
 	/// Takes all file descriptors away, until the server reports that it has none to accept a connection with.
-	struct Exhauster final : public Observer {
+	struct Exhauster final : public LogSink {
 		void exhaust() {
 			ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &original));
 			auto const nextDescriptor = dup(0);
@@ -2618,57 +2603,46 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 			ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &exhausted));
 		}
 
-		void onError(DialString, Error) override {
-			setrlimit(RLIMIT_NOFILE, &original);
-			errors += 1;
+		void write(LogLevel level, StringView) noexcept override {
+			if (level == LogLevel::Failure) {
+				setrlimit(RLIMIT_NOFILE, &original);
+				errors += 1;
+			}
 		}
-		void onSessionAccepted(DialString, std::shared_ptr<Session> newSession) override {
-			sessions.emplace_back(mv(newSession));
-		}
-		void onSessionTerminated(std::shared_ptr<Session>) override {}
 
-		rlimit									original{};
-		int										errors{0};
-		std::vector<std::shared_ptr<Session>>	sessions;
+		rlimit	original{};
+		int		errors{0};
 	};
 
-	Exhauster observer;
-	Server server{_iocontext, _vfs, getSystemHeapMemoryManager()};
-	auto maybeListener = server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}},
-									   Server::Config{}, observer);
-	ASSERT_TRUE(maybeListener.isOk());
+	auto log = Exhauster{};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, &log};
+	ASSERT_TRUE(server.listen(DialString{kProtocolUnix, StringView{_socketPath.c_str()}, {}}, Server::Config{}).isOk());
 	auto client = std::make_unique<Client>(_iocontext, _socketPath);
-	observer.exhaust();
+	log.exhaust();
 	auto const giveUpAt = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-	while (observer.errors == 0 && std::chrono::steady_clock::now() < giveUpAt) {
+	while (log.errors == 0 && std::chrono::steady_clock::now() < giveUpAt) {
 		_iocontext.run_one_for(std::chrono::seconds{1});
 	}
-	EXPECT_EQ(1, observer.errors);
+	EXPECT_EQ(1, log.errors);
 
 	// macOS and Valgrind can drop a connection on descriptor exhaustion. Linux normally leaves it queued.
 	if (client->wasDropped()) {
 		client = std::make_unique<Client>(_iocontext, _socketPath);
 	}
 	EXPECT_TRUE(is<styxe::Response::Version>(client->negotiate(styxe::kProtocolVersion)));
-	EXPECT_EQ(1U, observer.sessions.size());
-	for (auto const& session : observer.sessions) {
-		session->terminate();
-	}
-	(*maybeListener)->terminate();
-	_iocontext.poll();
+	EXPECT_EQ(1U, server.takeStats().sessions);
 }
 
 #endif  // _WIN32
 
-TEST_F(TestSession, terminatedServerLetsGoOfVfsAndObserver) {
-	// Cancelled operations are handled after the server and its VFS are gone: they must not use them
+TEST_F(TestSession, serverClosesFilesWhenItEnds) {
 	auto const path = _directory.file("other");
 	std::unique_ptr<Client> client;
 	{
 		kasofs::Vfs vfs{Owner, kasofs::FilePermissions{0755}};
 		auto const maybeRamFs = vfs.registerFilesystem<kasofs::RamFS>(4096);
 		ASSERT_TRUE(maybeRamFs.isOk());
-		SimpleServer server{_iocontext, vfs};
+		TestServer server{_iocontext, vfs};
 
 		Auth::Policy::ACL acl{{"*", "*"}, std::make_unique<TestUsers>()};
 		Server::Config config;
@@ -2683,11 +2657,6 @@ TEST_F(TestSession, terminatedServerLetsGoOfVfsAndObserver) {
 						client->call(styxe::Request::Create{2, "open", 0644, styxe::OpenMode::RDWR})));
 	}
 	EXPECT_TRUE(client->isClosed());
-
-	// Once the cancelled operations are handled, nothing is left to wait for
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::seconds{5});
-	EXPECT_TRUE(_iocontext.stopped());
 }
 
 
@@ -2917,10 +2886,10 @@ TEST_F(TestSlowDisk, sessionCanEndWhileAttributesWait) {
 	client.post(setTime(1234));
 	runServer();
 	_disk->waitFor(1);
-	server().terminate();
+	auto ending = server().terminateMeanwhile();
+	EXPECT_TRUE(client.isClosed());	 // The client does not have to wait for the thread
 	_disk->release({1});
-	runServer();
-	EXPECT_TRUE(client.isClosed());
+	ending.join();
 }
 
 TEST_F(TestSlowDisk, newSessionDropsASyncThatWaits) {
@@ -2962,8 +2931,8 @@ TEST_F(TestSlowDisk, flushIsAnsweredAfterItsRequest) {
 TEST_F(TestSlowDisk, timesOnThreadsAreReported) {
 	constexpr auto Delay = std::chrono::milliseconds{20};
 	auto metrics = RecordedMetrics{};
-	auto thread = asio::thread_pool{1};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{thread.get_executor(), {}},
+	auto thread = ThreadPool{1};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{&thread, nullptr},
 							   nullptr, &metrics};
 	listen(server, true);
 	auto client = open();
@@ -2999,13 +2968,14 @@ TEST_F(TestSlowDisk, timesOnThreadsAreReported) {
 
 	// Work of a client that has left still counts, until it is done
 	beginRead(client, 3);
-	server.terminate();
+	client.disconnect();
+	runServer();
 	EXPECT_EQ(1U, server.takeStats().fileWork.now);
 	EXPECT_EQ(0U, server.takeStats().sessions);
 	_disk->release({3});
-	thread.join();
-	_iocontext.restart();
-	runServer();
+	for (int i = 0; i < 1000 && server.takeStats().fileWork.now > 0; ++i) {
+		_iocontext.run_one_for(std::chrono::milliseconds{5});
+	}
 	EXPECT_EQ(0U, server.takeStats().fileWork.now);
 	EXPECT_EQ(2U, metrics.of("TRead").size());  // Nobody got an answer
 }
@@ -3014,7 +2984,7 @@ TEST_F(TestSlowDisk, waitingForMemoryIsReported) {
 	constexpr auto Delay = std::chrono::milliseconds{20};
 	static auto memory = MemoryManager{LargeMessageSize};
 	auto metrics = RecordedMetrics{};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}, nullptr, &metrics};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}, nullptr, &metrics};
 	listen(server, true);
 	auto first = openLarge();
 	auto second = openLarge();
@@ -3057,7 +3027,7 @@ TEST_F(TestSlowDisk, writeThatWaitedForMemoryArrivedEarlier) {
 	constexpr auto Delay = std::chrono::milliseconds{20};
 	static auto memory = MemoryManager{LargeMessageSize};
 	auto metrics = RecordedMetrics{};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}, nullptr, &metrics};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}, nullptr, &metrics};
 	listen(server, true);
 	auto first = openLarge();
 	auto second = open();
@@ -3132,7 +3102,7 @@ TEST_F(TestSlowDisk, numberOfRequestsAtOnceIsLimited) {
 TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 	// For a session and one request, but not for another one. An eighth is left to large messages
 	static auto memory = MemoryManager{(sizeof(impl::ClientSession) + sizeof(impl::Job) * 2) * 8 / 7};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 	listen(server, true);
 	auto client = open();
 	beginRead(client, 1);
@@ -3151,7 +3121,7 @@ TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 /// Without that, sessions that need a large buffer would end when the others have many requests in progress
 TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
 	static auto memory = MemoryManager{LargeMessageSize};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 	_config.maxRequests = 200;  // More than there is memory for
 	listen(server, true);
 	auto large = openLarge();
@@ -3184,7 +3154,7 @@ TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
 
 TEST_F(TestSlowDisk, requestsWaitForMemoryInTheKernel) {
 	static auto memory = MemoryManager{LargeMessageSize};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 	_config.maxConnections = 300;
 	listen(server, true);
 	auto const data = std::string(4000, 'x');
@@ -3213,7 +3183,7 @@ TEST_F(TestSlowDisk, requestsWaitForMemoryInTheKernel) {
 TEST_F(TestSlowDisk, sessionsWaitForLargeBuffersInLine) {
 	static auto memory = MemoryManager{LargeMessageSize};
 	{
-		SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+		TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 		listen(server, true);
 		auto first = openLarge();
 		auto second = openLarge();
@@ -3253,7 +3223,7 @@ TEST_F(TestSlowDisk, sessionsWaitForLargeBuffersInLine) {
 
 TEST_F(TestSlowDisk, clientsThatLeaveDoNotKeepOthersWaiting) {
 	static auto memory = MemoryManager{LargeMessageSize};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 	listen(server, true);
 	auto last = openLarge();
 	{
@@ -3280,7 +3250,7 @@ TEST_F(TestSlowDisk, clientsThatLeaveDoNotKeepOthersWaiting) {
 TEST_F(TestSlowDisk, serverCanEndWhileSessionsWaitForBuffers) {
 	static auto memory = MemoryManager{LargeMessageSize};
 	{
-		SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+		TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 		listen(server, true);
 		auto first = openLarge();
 		auto second = openLarge();
@@ -3291,14 +3261,10 @@ TEST_F(TestSlowDisk, serverCanEndWhileSessionsWaitForBuffers) {
 		runServer();
 		EXPECT_EQ(1U, server.buffers().lentCount());
 
-		server.terminate();
-		EXPECT_TRUE(second.isClosed());
-	}
-	_disk->release({1});
-	for (int i = 0; i < 1000 && memory.size() > 0; ++i) {  // The thread needs a moment to notice
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-		_iocontext.restart();
-		_iocontext.poll();
+		auto ending = server.terminateMeanwhile();
+		EXPECT_TRUE(second.isClosed());	 // The clients do not have to wait for the thread
+		_disk->release({1});
+		ending.join();
 	}
 	EXPECT_EQ(0U, memory.size());
 	EXPECT_FALSE(_disk->hasBegun(2));
@@ -3306,7 +3272,7 @@ TEST_F(TestSlowDisk, serverCanEndWhileSessionsWaitForBuffers) {
 
 TEST_F(TestSlowDisk, withoutMemoryForALargeMessageSessionEnds) {
 	static auto memory = MemoryManager{LargeCount};
-	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	TestServer server{_iocontext, _vfs, memory, Workers{&_fileThreads, nullptr}};
 	listen(server, true);
 	auto client = openLarge();
 	auto other = openLarge();
@@ -3372,7 +3338,7 @@ TEST_F(TestSlowDisk, serverCanEndDuringWork) {
 	auto client = std::unique_ptr<Client>{};
 	auto release = std::thread{};
 	{
-		SimpleServer server{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{_fileThreads.get_executor(), {}}};
+		TestServer server{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{&_fileThreads, nullptr}};
 		listen(server, true);
 		client = std::make_unique<Client>(open());
 		beginRead(*client, 1);
@@ -3380,28 +3346,9 @@ TEST_F(TestSlowDisk, serverCanEndDuringWork) {
 			std::this_thread::sleep_for(std::chrono::milliseconds{50});
 			_disk->release({1});
 		}};
-		_listener.reset();
 	}
 	release.join();
 	EXPECT_TRUE(client->isClosed());
-
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::seconds{5});
-	EXPECT_TRUE(_iocontext.stopped());
-}
-
-TEST_F(TestSlowDisk, contextRunsAsLongAsThereIsWork) {
-	_config.maxRequests = 1;  // So the session does not wait for another request
-	listen();
-	auto client = open();
-	beginRead(client, 1);
-	_listener->terminate();
-	_iocontext.restart();
-	_iocontext.poll();
-	EXPECT_FALSE(_iocontext.stopped());
-
-	_disk->release({1});
-	EXPECT_EQ("1111", receiveData(client));
 }
 
 TEST_F(TestSlowDisk, failuresAreReported) {
@@ -3430,7 +3377,7 @@ TEST_F(TestSlowDisk, waitingClientIsNotIdle) {
 }
 
 TEST_F(TestSlowDisk, withoutThreadsTheServerDoesTheWork) {
-	SimpleServer server{_iocontext, _vfs};
+	TestServer server{_iocontext, _vfs};
 	listen(server, true);
 	auto client = open();
 	EXPECT_EQ("SSSS", readAll(client, 2, 4));
@@ -3585,7 +3532,7 @@ TEST_F(TestNews, tellsWhatOthersChange) {
 
 TEST_F(TestNews, readsOfNewsAreNotReported) {
 	auto metrics = RecordedMetrics{};
-	auto server = SimpleServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), {}, nullptr, &metrics};
 	listen(server, true);
 	auto client = connectForNews();
 	askToWatch(client, RootFid);
@@ -4531,7 +4478,7 @@ INSTANTIATE_TEST_SUITE_P(ByThread, TestLargeReads, ::testing::Values(true));
 struct TestSendThread : public TestLargeReads {
 	void SetUp() override {
 		TestLargeReads::SetUp();
-		asio::post(*_sendThread, [told = _mayGoOn.get_future().share()]() { told.wait(); });
+		_sendThread->execute(_blocker);
 	}
 
 	void TearDown() override {
@@ -4542,7 +4489,7 @@ struct TestSendThread : public TestLargeReads {
 	void goOn() {
 		if (!_goesOn) {
 			_goesOn = true;
-			_mayGoOn.set_value();
+			_blocker.mayGoOn.set_value();
 		}
 	}
 
@@ -4552,8 +4499,14 @@ struct TestSendThread : public TestLargeReads {
 		_iocontext.run_for(std::chrono::milliseconds{50});
 	}
 
-	std::promise<void>	_mayGoOn;
-	bool				_goesOn{false};
+	struct Blocker final : public Task {
+		void run() noexcept override { mayGoOn.get_future().wait(); }
+
+		std::promise<void> mayGoOn;
+	};
+
+	Blocker	_blocker;
+	bool	_goesOn{false};
 };
 
 TEST_P(TestSendThread, onlyDelaysLargeResponses) {
@@ -4589,7 +4542,7 @@ TEST_P(TestSendThread, descriptorIsNotUsedAgainWhileItMaySend) {
 	put("secret", std::string(1024 * 1024, 'S'));
 	auto client = openFile("secret");
 	requestLarge(*client);
-	server().terminate();
+	auto ending = server().terminateMeanwhile();
 	EXPECT_TRUE(client->isClosed());  // The client does not have to wait for the thread
 
 	// If the socket was closed now, one of these would have its number, and get the data
@@ -4597,13 +4550,8 @@ TEST_P(TestSendThread, descriptorIsNotUsedAgainWhileItMaySend) {
 	for (auto& pair : pairs) {
 		ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
 	}
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::milliseconds{20});
-	EXPECT_FALSE(_iocontext.stopped());
-
 	goOn();
-	_iocontext.run_for(std::chrono::seconds{5});
-	EXPECT_TRUE(_iocontext.stopped());  // The socket is closed, and nothing is left to do
+	ending.join();
 	for (auto const& pair : pairs) {
 		char probe;
 		EXPECT_EQ(-1, ::read(pair[0], &probe, 1));
@@ -4955,10 +4903,11 @@ TEST_F(TestDiskSession, nothingWaitsForChangesAfterTheSession) {
 		runServer();
 	}
 	runServer();
-	server().terminate();
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::seconds{5});
-	EXPECT_TRUE(_iocontext.stopped());
+
+	put("notes", "changed");
+	auto const begin = std::chrono::steady_clock::now();
+	server().turn(std::chrono::milliseconds{50});  // Nothing ends it early
+	EXPECT_LE(std::chrono::milliseconds{50}, std::chrono::steady_clock::now() - begin);
 }
 
 
@@ -5286,16 +5235,11 @@ TEST_F(TestSlowNames, serverCanEndMeanwhile) {
 	auto client = connectToDisk();
 	client.post(styxe::_9P2000L::Request::MkDir{RootFid, "dir", 0755, 0});
 	waitFor(Kind::CreateDirectory);
-	server().terminate();
+	auto ending = server().terminateMeanwhile();
 	EXPECT_TRUE(client.isClosed());
 
 	release(Kind::CreateDirectory);
-	_iocontext.restart();
-	_iocontext.run_for(std::chrono::seconds{5});
-	EXPECT_TRUE(_iocontext.stopped());
-	for (int i = 0; i < 1000 && !fs::exists(_disk / "dir"); ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-	}
+	ending.join();
 	EXPECT_TRUE(fs::exists(_disk / "dir"));
 }
 

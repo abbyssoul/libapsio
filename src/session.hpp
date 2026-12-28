@@ -30,7 +30,7 @@
 #include "log.hpp"
 #include "protocol.hpp"
 #include "sendGate.hpp"
-#include "shardMember.hpp"
+#include "sessionBase.hpp"
 
 #include <styxe/styxe.hpp>
 
@@ -43,8 +43,6 @@
 
 namespace apsio::impl {
 
-class Shard;
-
 /**
  * A client. All that happens to it only takes note of that, and marks it as ready. Then its shard calls advance, which is
  * the only function that handles requests.
@@ -54,12 +52,11 @@ class Shard;
  * not take.
  */
 class ClientSession final
-	: public Session
+	: public SessionBase
 	, public ChangeFeed::Listener
 	, public BufferPool::Receiver
 	, public SendGate::Sender
-	, public RequestContext
-	, public ShardMember {
+	, public RequestContext {
 public:
 	/// Messages up to this size use memory of the shard. For others, a session borrows a buffer.
 	static constexpr styxe::size_type SmallMessageSize = Server::BaseConfig::InitialMessageSize;
@@ -70,39 +67,24 @@ public:
 	/// Largest answer to a read of news.
 	static constexpr styxe::size_type MaxNewsSize = SmallMessageSize;
 
-	/**
-	 * @param connectionToken Kept until the session ends: it counts it as a connection of its listener.
-	 * @return An error if there is no memory for more sessions.
-	 */
+	/// @return An error if there is no memory for more sessions.
 	[[nodiscard]]
 	static Result<std::shared_ptr<ClientSession>>
-	make(Connection&& connection, Auth::Peer peer, Server& server, std::shared_ptr<Auth::Policy> authPolicy,
-		 Observer& observer, std::shared_ptr<Server::BaseConfig const> config, std::shared_ptr<void> connectionToken);
+	make(Connection&& connection, Auth::Peer peer, Shard& shard, std::shared_ptr<Endpoint> endpoint);
 
-	ClientSession(Connection&& connection, Auth::Peer peer, Server& server, std::shared_ptr<Auth::Policy> authPolicy,
-				  Observer& observer, std::shared_ptr<Server::BaseConfig const> config,
-				  std::shared_ptr<void> connectionToken, ReservedMemory&& ownMemory) noexcept;
-
-	~ClientSession() override;
+	ClientSession(Connection&& connection, Auth::Peer peer, Shard& shard, std::shared_ptr<Endpoint> endpoint,
+				  ReservedMemory&& ownMemory) noexcept;
 
 	ClientSession(ClientSession const&) = delete;
 	ClientSession& operator= (ClientSession const&) = delete;
 
-	/// Begin to serve the client.
-	void start();
-
-	/// End the session. Nothing of it uses the server, its VFS or the observer after that: they may be gone soon.
-	Result<void> terminate() override;
-
-	/// End the session, and have the system free at once what it keeps for the connection.
-	void shed() noexcept;
+	void start() override;
 
 	/// End the session, as there was no memory to go on.
 	void endWithoutMemory() noexcept override;
 
 #if defined(APSIO_WITH_TLS)
-	/// End the session unless its client is accepted with new settings of the listener.
-	void recheckPeer(TlsContext& credentials);
+	void recheckPeer(TlsContext& credentials) override;
 #endif
 
 	// For the shard:
@@ -128,16 +110,11 @@ public:
 	/// The clock has found this session.
 	void onClock(TimePoint now) override;
 
-	bool isTerminated() const noexcept { return _isTerminated; }
-
 	/// Whether to advance it can take as long as a handshake.
 	bool isInHandshake() const noexcept override { return _connection.isInHandshake(); }
 
 	/// News for the client, or nullptr if it did not ask for any.
 	ChangeFeed* changeFeed() const noexcept;
-
-	/// The server is gone. Whoever still has this can do nothing with it.
-	void abandon() noexcept override;
 
 	// Of what this waits for:
 
@@ -153,10 +130,13 @@ public:
 	Result<void> prepareNews() override;
 	bool awaitNews(styxe::Tag tag, Solace::uint32 count) noexcept override;
 	std::optional<NewsWait>& newsWait() noexcept override { return _newsWait; }
-	OwnerNames& ownerNames() noexcept override { return _server.ownerNames(); }
+	OwnerNames& ownerNames() noexcept override;
 	std::optional<PipedData> takePipe(size_t size) noexcept override;
 
 private:
+	void release() noexcept override;
+	void close() noexcept override;
+
 	using Timeout = std::chrono::milliseconds;
 
 	std::shared_ptr<ClientSession> self() { return std::static_pointer_cast<ClientSession>(shared_from_this()); }
@@ -336,7 +316,9 @@ private:
 	styxe::size_type maxMessageSize() const noexcept;
 	size_t largestRequest() const noexcept;
 	size_t responseSizeOf(styxe::MessageHeader header, Solace::MemoryView payload) const noexcept;
-	RequestEnvironment environment() noexcept { return {_server, *_authPolicy, *_config, _client, *this}; }
+	RequestEnvironment environment() noexcept {
+		return {_shard, _endpoint->authPolicy, _endpoint->config, _client, *this};
+	}
 
 	// What to wait for
 
@@ -350,17 +332,12 @@ private:
 	void end(Error const& reason);
 	void end(asio::error_code const& ec);
 
-	void leaveShard() noexcept;
-	void count(ClientEvent event) const noexcept;
 	void countEnd(Error const& reason) const noexcept;
 	void logHeader(styxe::MessageHeader const& header, char const* direction) const noexcept;
-	Log log() const noexcept { return Log{_log}.of(_client.name.view()); }
+	Server::BaseConfig const& config() const noexcept { return _endpoint->config; }
+	MetricsSink* metrics() const noexcept;
+	Log log() const noexcept;
 
-	Shard*										_shard;  //!< Or nullptr when the session has left it
-	std::shared_ptr<Server::BaseConfig const>	_config;  //!< Of the listener that accepted this session
-	LogSink*									_log;
-	MetricsSink*								_metrics;  //!< Or nullptr
-	Connection									_connection;
 	Kept										_kept{};
 	LargeRequest								_large{};
 
@@ -391,8 +368,6 @@ private:
 	size_t										_restSize{0};  //!< What has arrived of it since then
 	asio::error_code							_endReason{};  //!< Why there is nothing to receive any more
 
-	std::shared_ptr<void>						_connectionToken;
-	ReservedMemory								_ownMemory;
 	ClientRecord								_client{};
 	SessionHandler								_protocolHandler;
 
@@ -400,8 +375,6 @@ private:
 	Waits										_waits{Waits::Nothing};
 	Expects										_expects{Expects::Handshake};
 	bool										_isRegistered{false};
-	bool										_isStarted{false};
-	bool										_isTerminated{false};
 	bool										_hasProgress{false};  //!< Something has arrived since the limits were set
 	bool										_isDisconnected{false};  //!< There is nothing to receive any more
 	bool										_isAdvancing{false};

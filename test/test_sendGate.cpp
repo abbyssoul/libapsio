@@ -20,11 +20,15 @@
  ******************************************************************************/
 #include "sendGate.hpp"    // Class being tested.
 
+#include "wakeable.hpp"
+
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <thread>
+#include <utility>  // std::exchange
 #include <vector>
 
 
@@ -49,19 +53,8 @@ struct FakeSender final : public SendGate::Sender {
 };
 
 
-struct TestSendGate : public ::testing::Test, public TurnHost::Runner {
-	TestSendGate() { _host.setRunner(this); }
-
-	void onTurn() override {
-		if (!_gate) {
-			return;
-		}
-
-		_gate->deliver();
-		if (auto const look = _gate->nextLook()) {
-			_host.wakeAt(*look);
-		}
-	}
+struct TestSendGate : public ::testing::Test, public Wakeable {
+	void wake() noexcept override { _isWoken = true; }
 
 	/// Senders that have asked for a turn. The first MaxTurns get one.
 	std::vector<std::shared_ptr<FakeSender>> enter(size_t count) {
@@ -73,14 +66,24 @@ struct TestSendGate : public ::testing::Test, public TurnHost::Runner {
 		return senders;
 	}
 
+	/// Do what a server does: call the gate when it asks for that.
 	void runFor(std::chrono::milliseconds time) {
-		_iocontext.restart();
-		_iocontext.run_for(time);
+		using Clock = std::chrono::steady_clock;
+
+		auto const end = Clock::now() + time;
+		auto look = _gate ? _gate->nextLook() : std::nullopt;
+		while (Clock::now() < end) {
+			if (_gate && (std::exchange(_isWoken, false) || (look && *look <= Clock::now()))) {
+				_gate->deliver();
+				look = _gate->nextLook();
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds{1});
+			}
+		}
 	}
 
-	asio::io_context			_iocontext;
-	TurnHost					_host{_iocontext};
-	std::optional<SendGate>		_gate{std::in_place, _host};
+	bool						_isWoken{false};
+	std::optional<SendGate>		_gate{std::in_place, *this};
 };
 
 constexpr auto AWhile = std::chrono::milliseconds{20};
@@ -185,13 +188,14 @@ TEST_F(TestSendGate, whoLeavesWhileWaitingGetsNoTurn) {
 	EXPECT_EQ(1, senders[SendGate::MaxTurns + 1]->turns);
 }
 
-TEST_F(TestSendGate, nothingKeepsTheContextBusy) {
+TEST_F(TestSendGate, nobodyIsLookedForWhenAllHaveLeft) {
 	auto const senders = enter(SendGate::MaxTurns + 1);
 	for (auto const& sender : senders) {
 		_gate->leave(*sender);
 	}
 	runFor(AWhile);
-	EXPECT_TRUE(_iocontext.stopped());
+	EXPECT_FALSE(_gate->nextLook());
+	EXPECT_FALSE(_isWoken);
 }
 
 TEST_F(TestSendGate, canGoWhileSendersWait) {

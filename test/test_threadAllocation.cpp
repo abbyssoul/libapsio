@@ -16,10 +16,9 @@
 // The threads of the application have no memory left. What they were given to do still has to be answered.
 #include "failAllocation.hpp"
 #include "smallServer.hpp"
+#include "threadPool.hpp"
 
-#include <asio/post.hpp>
-#include <asio/thread_pool.hpp>
-
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -42,6 +41,12 @@ constexpr uint32	  SmallRead = 100;
 constexpr int		  Rounds	= 20;
 constexpr char const* FileName	= "file";
 kasofs::User const	  Owner{1, 1};
+
+
+/// From then on, nothing can be allocated on the thread that does it.
+struct FailAllocation final : public apsio::Task {
+	void run() noexcept override { failAllocation = true; }
+};
 
 
 void
@@ -74,22 +79,25 @@ serve(std::string const& path) {
 		return false;
 	}
 
-	asio::io_context	  iocontext;
-	asio::thread_pool	  files{1};
-	asio::thread_pool	  sends{1};
-	auto				  server   = apsio::SimpleServer{iocontext, vfs, getSystemHeapMemoryManager(),
-														 apsio::Workers{files.get_executor(), sends.get_executor()}};
+	auto files	  = ThreadPool{1};
+	auto sends	  = ThreadPool{1};
+	auto failures = std::array<FailAllocation, 2>{};
+	auto maybeServer =
+		apsio::Server::make(vfs, getSystemHeapMemoryManager(), apsio::Workers{.files = &files, .sends = &sends});
+	if (!maybeServer) {
+		return false;
+	}
+	auto const			  server   = maybeServer.moveResult();
 	auto const			  address  = "unix:" + path;
 	auto const			  endpoint = tryParseDialString(StringView{address.c_str()});
 	apsio::Server::Config config{};
 	config.authPolicy = apsio::Auth::Policy{rules.moveResult()};
-	if (!endpoint || !server.listen(*endpoint, mv(config))) {
+	if (!endpoint || !server->listen(*endpoint, mv(config))) {
 		return false;
 	}
 
-	for (auto* const pool : {&files, &sends}) {
-		asio::post(*pool, []() { failAllocation = true; });
-	}
+	files.execute(failures[0]);
+	sends.execute(failures[1]);
 
 	std::atomic<bool> isDone{false};
 	std::atomic<bool> isServed{false};
@@ -103,14 +111,11 @@ serve(std::string const& path) {
 
 	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 	while (!isDone && std::chrono::steady_clock::now() < deadline) {
-		iocontext.run_for(std::chrono::milliseconds{5});
-		iocontext.restart();
+		server->turn(std::chrono::milliseconds{5});
 	}
-	server.terminate();	 // Closes the connection, so that the client does not wait for ever
-	iocontext.run_for(std::chrono::milliseconds{100});
+	server->stop();
+	server->run();	// Closes the connection, so that the client does not wait for ever
 	client.join();
-	files.join();
-	sends.join();
 
 	return isServed;
 }

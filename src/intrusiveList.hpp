@@ -67,6 +67,8 @@ struct IntrusiveList {
 
 	T* front() noexcept { return itemAt(_head.next); }
 
+	T* back() noexcept { return itemAt(_head.previous); }
+
 	/// The one after an item of this list, or nullptr.
 	T* after(T& item) noexcept { return itemAt(hookOf(item).next); }
 

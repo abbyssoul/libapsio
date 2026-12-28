@@ -14,16 +14,15 @@
 *  limitations under the License.
 */
 #include "consoleLog.hpp"
+#include "signals.hpp"
 
-#include <apsio/simpleServer.hpp>
+#include <apsio/server.hpp>
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <solace/output_utils.hpp>
 
-#include <asio/signal_set.hpp>
-
-#include <csignal>
 #include <iostream>
 #include <memory>
+#include <thread>
 
 #include <unistd.h>  // getuid
 
@@ -60,18 +59,23 @@ serve(Solace::StringView address) {
 	config.newFileKind = apsio::Server::NodeKind{*ramFs, kasofs::RamFS::kNodeType};  // Clients can create files
 
 	// The server is declared after the VFS, so it is destroyed, and closes the files in use, before the VFS is
-	asio::io_context iocontext;
 	auto log = ConsoleLog{};
-	auto server = apsio::SimpleServer{iocontext, vfs, Solace::getSystemHeapMemoryManager(), {}, &log};
-	auto listener = server.listen(*endpoint, Solace::mv(config));
-	if (!listener)
-		return listener.moveError();
+	auto maybeServer = apsio::Server::make(vfs, Solace::getSystemHeapMemoryManager(), {}, &log);
+	if (!maybeServer)
+		return maybeServer.moveError();
+	auto const server = maybeServer.moveResult();
+	if (auto listening = server->listen(*endpoint, Solace::mv(config)); !listening)
+		return listening;
 
-	asio::signal_set stopSignals{iocontext, SIGINT, SIGTERM};
-	stopSignals.async_wait([&server](asio::error_code const&, int) { server.terminate(); });
+	auto const signals = Signals{SIGINT, SIGTERM};
+	auto stopper = std::thread{[&]() {
+		signals.wait();
+		server->stop();
+	}};
 
 	std::cout << "Serving " << address << std::endl;
-	iocontext.run();  // Returns when the server is terminated
+	server->run();  // Returns when the server was stopped
+	stopper.join();
 
 	return Solace::Ok();
 }

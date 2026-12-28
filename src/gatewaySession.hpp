@@ -26,7 +26,7 @@
 #include "buffers.hpp"
 #include "connection.hpp"
 #include "log.hpp"
-#include "shardMember.hpp"
+#include "sessionBase.hpp"
 #include "socket.hpp"
 #include "socketPeer.hpp"
 
@@ -38,8 +38,6 @@
 
 
 namespace apsio::impl {
-
-class Shard;
 
 /// Whether the name of a user can be that of a socket: a file in a directory, and nothing else.
 bool isSocketName(std::string const& user) noexcept;
@@ -54,8 +52,7 @@ bool isSocketName(std::string const& user) noexcept;
  * gone, nothing more is received from the other side.
  */
 class GatewaySession final
-	: public Session
-	, public ShardMember
+	: public SessionBase
 	, public BufferPool::Receiver {
 public:
 	/// Text that is copied at once, in each direction.
@@ -63,35 +60,23 @@ public:
 
 	/**
 	 * @param directory Of the sockets of all users.
-	 * @param connectionToken Kept until the session ends: it counts it as a connection of its listener.
 	 * @return An error if there is no memory for more sessions.
 	 */
 	[[nodiscard]]
 	static Result<std::shared_ptr<GatewaySession>>
-	make(Connection&& client, std::shared_ptr<std::string const> directory, Server& server,
-		 std::shared_ptr<Auth::Policy> authPolicy, Observer& observer, Server::BaseConfig const& config,
-		 std::shared_ptr<void> connectionToken);
+	make(Connection&& client, std::shared_ptr<std::string const> directory, Shard& shard,
+		 std::shared_ptr<Endpoint> endpoint);
 
-	GatewaySession(Connection&& client, std::shared_ptr<std::string const> directory, Server& server,
-				   std::shared_ptr<Auth::Policy> authPolicy, Observer& observer, std::chrono::milliseconds timeout,
-				   std::shared_ptr<void> connectionToken, ReservedMemory&& ownMemory) noexcept;
-
-	~GatewaySession() override;
+	GatewaySession(Connection&& client, std::shared_ptr<std::string const> directory, Shard& shard,
+				   std::shared_ptr<Endpoint> endpoint, ReservedMemory&& ownMemory) noexcept;
 
 	GatewaySession(GatewaySession const&) = delete;
 	GatewaySession& operator= (GatewaySession const&) = delete;
 
 	/// Begin with the handshake.
-	void start();
+	void start() override;
 
-	/// End the session. Nothing of it uses the server or the observer after that: they may be gone soon.
-	Result<void> terminate() override;
-
-	/// End the session, and have the system free at once what it keeps for the connection.
-	void shed() noexcept;
-
-	/// End the session unless its client is accepted with new settings of the listener.
-	void recheckPeer(TlsContext& credentials);
+	void recheckPeer(TlsContext& credentials) override;
 
 	// For the shard:
 
@@ -103,7 +88,6 @@ public:
 
 	void onClock(TimePoint now) override;
 	void endWithoutMemory() noexcept override;
-	void abandon() noexcept override;
 	bool isInHandshake() const noexcept override { return _state == State::Handshake; }
 
 	// Of what this waits for:
@@ -112,6 +96,9 @@ public:
 	void onRoom() noexcept override;
 
 private:
+	void release() noexcept override;
+	void close() noexcept override;
+
 	enum class State : Solace::byte {
 		Handshake,
 		Connecting,	 //!< To the other server
@@ -176,25 +163,14 @@ private:
 	/// End the session, and log why, unless that is usual.
 	void end(char const* activity, asio::error_code const& ec);
 
-	Log log() const noexcept { return Log{_server.log()}.of(_peerName.view()); }
+	Log log() const noexcept;
 
-	/// Tell the application what happened to the client, if it wants to know.
-	void
-	count(ClientEvent event) const noexcept {
-		if (_metrics) {
-			_metrics->onClient(event);
-		}
-	}
+	/// That the client or the other server has to do something. Zero means no limit.
+	std::chrono::milliseconds timeout() const noexcept { return _endpoint->config.requestTimeout; }
 
-	Shard*								_shard;	 //!< Or nullptr when the session has left it
-	MetricsSink*						_metrics;  //!< Or nullptr
-	Connection							_connection;  //!< To the client
 	Socket								_backend{};
 	PeerName							_peerName;
-	std::chrono::milliseconds			_timeout;  //!< Zero means no limit
 	std::shared_ptr<std::string const>	_directory;
-	std::shared_ptr<void>				_connectionToken;
-	ReservedMemory						_ownMemory;
 
 	Solace::MemoryResource				_records{};	 //!< What has arrived, and was not decrypted
 	Pending								_toBackend{};
@@ -212,8 +188,6 @@ private:
 	bool								_isRefused{false};  //!< The other server did not take the connection
 	bool								_isBackendDeaf{false};  //!< It takes no more requests. It can still have answers
 	bool								_waitsForRoom{false};
-	bool								_isStarted{false};
-	bool								_isTerminated{false};
 };
 
 }  // namespace apsio::impl

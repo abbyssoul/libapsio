@@ -24,36 +24,48 @@
 #include "apsio/server.hpp"
 
 #include "buffers.hpp"
+#include "changeFeed.hpp"
 #include "clock.hpp"
 #include "connection.hpp"
 #include "handshakeGate.hpp"
+#include "hostAccounts.hpp"
+#include "intrusiveList.hpp"
 #include "job.hpp"
+#include "levels.hpp"
+#include "lockTable.hpp"
+#include "outOfMemory.hpp"
+#include "pipes.hpp"
 #include "reactor.hpp"
 #include "sendGate.hpp"
 #include "shardMember.hpp"
-#include "turnHost.hpp"
+#include "taskList.hpp"
+#include "wakeable.hpp"
 
 #include <solace/inplaceVector.hpp>
 
-#include <asio/executor_work_guard.hpp>
-#include <asio/io_context.hpp>
-
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <memory>
-#include <optional>
+#include <span>
 #include <vector>
 
 
 namespace apsio::impl {
 
+class ListenerBase;
+class SessionBase;
+struct AllSessions;
+
+
 /**
  * Serves clients in turns. In each, it takes what threads have finished, receives once from each client that has sent
  * something, and lets each session go as far as it can. Nobody else calls sessions in the middle of anything. Listeners
  * and forwarded connections are members too, and have their turns in the same way.
+ *
+ * It is what a Server is made of. See there for functions that both have.
  */
-class Shard final
-	: public TurnHost::Runner
-	, public Reactor::Listener {
+class Shard final : public Wakeable {
 public:
 	using TimePoint = Clock::TimePoint;
 
@@ -63,8 +75,7 @@ public:
 	/// Handshakes that go on in one turn. A step of one can take a millisecond, and others wait meanwhile.
 	static constexpr size_t MaxHandshakes = 8;
 
-	/// Turns without looking at anything else of the IO context.
-	static constexpr size_t MaxRounds = 4;
+	static constexpr std::chrono::milliseconds NoLimit{-1};
 
 	/// Small answers to one client, which go out together.
 	struct Batch {
@@ -89,15 +100,55 @@ public:
 		Solace::byte									memory[Connection::SendSize];
 	};
 
-	Shard(asio::io_context& iocontext, TurnHost& host, BufferPool& buffers, SendGate& gate, Workers const& workers,
-		  std::shared_ptr<Levels> levels, std::shared_ptr<ChangeHub> const& changes);
+	[[nodiscard]]
+	static Result<std::unique_ptr<Shard>>
+	make(kasofs::Vfs& vfs, Solace::MemoryManager& memManager, Workers workers, LogSink* log, MetricsSink* metrics);
+
+	Shard(std::unique_ptr<Reactor>&& reactor, kasofs::Vfs& vfs, Solace::MemoryManager& memManager, Workers workers,
+		  LogSink* log, MetricsSink* metrics);
 	~Shard();
 
 	Shard(Shard const&) = delete;
 	Shard& operator= (Shard const&) = delete;
 
-	/// Prepare to wait for clients. @return An error if the system does not allow that.
-	Result<void> open() noexcept;
+	Result<void> listen(Solace::DialString endpoint, Server::Config&& config);
+	bool turn(std::chrono::milliseconds limit);
+	void stop() noexcept;
+	void post(Task& task) noexcept;
+	Result<void> reloadCredentials();
+	size_t shedClients(size_t count) noexcept;
+	void refuseClients(bool isRefusing) noexcept { _refusesClients = isRefusing; }
+	bool refusesClients() const noexcept { return _refusesClients; }
+	ServerStats takeStats() noexcept;
+
+	// What the server has, for its sessions:
+
+	kasofs::Vfs& vfs() noexcept { return _vfs; }
+
+	/// Byte-range locks that clients hold on the files served.
+	LockTable& locks() noexcept { return _locks; }
+
+	/// What sessions need to tell their clients of changes that others make.
+	ChangeHub& changes() noexcept { return _changes; }
+
+	/// Pipes that carry the content of files to clients without copying it.
+	PipePool& pipes() noexcept { return *_pipes; }
+
+	/// Cached names of users and groups.
+	OwnerNames& ownerNames() noexcept { return _ownerNames; }
+
+	/// The log of the application, or nullptr.
+	LogSink* log() const noexcept { return _log; }
+
+	/// Who wants numbers, or nullptr.
+	MetricsSink* metrics() const noexcept { return _metrics; }
+
+	/// All sessions, in the order in which they were made.
+	IntrusiveList<SessionBase, AllSessions>& sessions() noexcept { return _sessions; }
+
+	/// A session exists from now on, or has ended.
+	void onSessionMade(SessionBase& session) noexcept;
+	void onSessionEnded(SessionBase& session) noexcept;
 
 	/// Give a member its turns from now on. @throws std::bad_alloc
 	void add(std::shared_ptr<ShardMember> const& member);
@@ -107,14 +158,17 @@ public:
 
 	void markReady(ShardMember& member) noexcept;
 
-	/// Have another thread do a job. If there is none, the job is destroyed. @return False then.
-	bool runFileWork(std::unique_ptr<Job>&& job) noexcept;
-	bool runSend(std::unique_ptr<Job>&& job) noexcept;
+	/// Have another thread do a job. There have to be some for that.
+	void runFileWork(std::unique_ptr<Job>&& job) noexcept;
+	void runSend(std::unique_ptr<Job>&& job) noexcept;
+
+	/// The thread is done with it.
+	void onJobDone(std::unique_ptr<Job>&& job) noexcept;
 
 	/// Finish work of a session that has ended, or ends. Other clients may have to know of it.
 	void finishEnded(Job& job) noexcept;
 
-	bool hasThreadsForFiles() const noexcept { return static_cast<bool>(_workers.files); }
+	bool hasThreadsForFiles() const noexcept { return _workers.files != nullptr; }
 	bool hasThreadsToSend() const noexcept;
 
 #if defined(APSIO_WITH_TLS)
@@ -144,26 +198,18 @@ public:
 	/// When this turn has begun. The time is not looked at again for each session.
 	TimePoint now() const noexcept { return _now; }
 
-	/// Look at the time, outside of a turn.
-	void updateTime() noexcept {
-		if (!_isInTurn) {
-			_now = Clock::Source::now();
-		}
-	}
-
 	Solace::MutableMemoryView text() noexcept { return Solace::wrapMemory(_text); }
 	Batch& batch() noexcept { return _batch; }
 	Reactor& reactor() noexcept { return *_reactor; }
 	Clock& clock() noexcept { return _clock; }
-	BufferPool& buffers() noexcept { return _buffers; }
+	BufferPool& buffers() noexcept { return *_buffers; }
 	SendGate& gate() noexcept { return _gate; }
 	HandshakeGate& handshakes() noexcept { return _handshakes; }
 
 	/// For the next request that is not answered at once, or nullptr.
 	std::unique_ptr<Job>& spareJob() noexcept { return _spareJob; }
 
-	void onTurn() override;
-	void onEvents() override { onTurn(); }
+	void wake() noexcept override { _isWoken = true; }
 
 private:
 	struct Slot {
@@ -183,32 +229,44 @@ private:
 	/// The member that a handle is for, or nullptr if it has ended.
 	ShardMember* find(Handle handle) noexcept;
 
-	void round();
-	bool run(asio::any_io_executor const& threads, std::unique_ptr<Job>&& job, LevelCounter& level) noexcept;
-	void takeFinishedJobs();
-	void onJobDone(std::unique_ptr<Job>&& job);
+	/// Wait for events, but not if there is something else to do.
+	std::span<Event const> sleep(std::chrono::milliseconds limit) noexcept;
+
+	/// How long to wait at most, until something has to be done without an event.
+	std::chrono::milliseconds timeToSleep(std::chrono::milliseconds limit) noexcept;
+
+	void wakeThread() noexcept;
+	void runTasks() noexcept;
 	void onEvent(Event const& event);
 	void advanceReady();
 
-	/// Decide when the next turn is.
-	void settle() noexcept;
+	/// End all sessions, and wait for the threads that work for them.
+	void end() noexcept;
 
-	asio::io_context&					_iocontext;
-	TurnHost&							_host;
-	BufferPool&							_buffers;
-	SendGate&							_gate;
+	std::unique_ptr<Reactor>			_reactor;
+	kasofs::Vfs&						_vfs;
+	Solace::MemoryManager&				_memManager;
 	Workers								_workers;
-	std::shared_ptr<Levels>				_levels;
-	std::weak_ptr<ChangeHub>			_changes;
-	std::shared_ptr<Inbox>				_inbox;
-	std::unique_ptr<Reactor>			_reactor{};
+	LogSink*							_log;
+	MetricsSink*						_metrics;
+
+	/// Memory that they have lent knows them by weak pointers.
+	std::shared_ptr<PipePool>			_pipes{std::make_shared<PipePool>()};
+	std::shared_ptr<BufferPool>			_buffers;
+	LockTable							_locks{};
+	ChangeHub							_changes;
+	SendGate							_gate;
+	OwnerNames							_ownerNames{};
+	Levels								_levels{};
 	Clock								_clock;
 	HandshakeGate						_handshakes;
 	TimePoint							_now;
 
+	std::vector<std::shared_ptr<ListenerBase>>	_listeners{};
+	IntrusiveList<SessionBase, AllSessions>		_sessions{};
+
 	std::vector<std::unique_ptr<Chunk>>	_chunks{};
 	Solace::uint32						_firstFree{NoSlot};
-	size_t								_memberCount{0};
 	IntrusiveList<ShardMember, ReadyMembers>	_ready{};
 
 	size_t								_jobCount{0};  //!< Of those that threads have
@@ -219,10 +277,15 @@ private:
 	Solace::InplaceVector<std::unique_ptr<TlsSealer>, MaxIdleSealers>	_sealers{};
 #endif
 	size_t								_handshakeCount{0};  //!< In this turn
-	bool								_isInTurn{false};
+	bool								_isWoken{false};  //!< Somebody has something to do in the next turn
+	bool								_hasEnded{false};
 
-	/// Keeps the IO context running while threads have jobs, as there may be nothing else to wait for.
-	std::optional<asio::executor_work_guard<asio::io_context::executor_type>>	_workGuard{};
+	// Other threads use these:
+	TaskList							_tasks{};
+	std::atomic<bool>					_isAsleep{false};  //!< Or about to be: it has to be woken
+	std::atomic<bool>					_isStopping{false};
+	std::atomic<bool>					_refusesClients{false};
+	std::atomic<size_t>					_callerCount{0};  //!< Threads that use this now, and must not find it gone
 
 	Batch								_batch{};
 	Solace::byte						_text[TextSize];

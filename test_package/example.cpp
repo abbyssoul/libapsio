@@ -13,19 +13,18 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
-#include <apsio/simpleServer.hpp>
+#include <apsio/server.hpp>
+#include <kasofs/vfs.hpp>
 
 #include <cstdlib>  // EXIT_SUCCESS
 
 
 int main() {
-	asio::io_context iocontext;
 	auto const owner = kasofs::User{0, 0};
 	auto vfs = kasofs::Vfs{owner, kasofs::FilePermissions{0777}};
 
 	// Construct a server without listening: this checks that headers and libraries link together.
-	auto server = apsio::SimpleServer{iocontext, vfs};
-	(void)server;
+	auto const server = apsio::Server::make(vfs, Solace::getSystemHeapMemoryManager());
 
-	return EXIT_SUCCESS;
+	return server ? EXIT_SUCCESS : EXIT_FAILURE;
 }

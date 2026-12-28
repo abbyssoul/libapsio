@@ -15,15 +15,10 @@
 */
 #include "changeFeed.hpp"
 
-#include "handlerStorage.hpp"
+#include "shard.hpp"
 
 #include <solace/byteWriter.hpp>
 
-#include <asio/error.hpp>
-#include <asio/posix/descriptor_base.hpp>
-#include <asio/posix/stream_descriptor.hpp>
-
-#include <system_error>
 #include <utility>  // std::pair
 
 
@@ -32,42 +27,62 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
-#if defined(ASIO_HAS_POSIX_STREAM_DESCRIPTOR)
+#if !defined(_WIN32)
 
-struct apsio::impl::TreeNews : public std::enable_shared_from_this<TreeNews> {
-	TreeNews(asio::io_context& iocontext, ChangeHub const& hub, kasofs::Vfs& vfs, int descriptor)
-		: _descriptor{iocontext, descriptor}
-		, _hub{hub}
+namespace {
+
+/// Has its turn when a descriptor that reports changes can be read.
+class NewsReader final : public ShardMember {
+public:
+	NewsReader(ChangeHub const& hub, kasofs::Vfs& vfs) noexcept
+		: _hub{hub}
 		, _vfs{vfs}
 	{}
 
-	~TreeNews() { _descriptor.release(); }  // It belongs to the driver of the tree
+	void advance([[maybe_unused]] Event const& event) override { _vfs.takeChanges(); }
+	void onClock([[maybe_unused]] TimePoint now) override {}
+	void endWithoutMemory() noexcept override { _hub.forgetEverything(); }	// Nobody knows what was lost
+
+private:
+	ChangeHub const&	_hub;
+	kasofs::Vfs&		_vfs;
+};
+
+}  // anonymous namespace
+
+
+struct apsio::impl::TreeNews {
+	/// @param descriptor It belongs to the driver of the tree.
+	TreeNews(Shard& shard, std::shared_ptr<ShardMember> reader, int descriptor)
+		: _shard{shard}
+		, _reader{mv(reader)}
+		, _descriptor{descriptor}
+	{
+		_shard.add(_reader);
+	}
+
+	~TreeNews() {
+		if (_isWaiting) {
+			_shard.reactor().remove(_descriptor);
+		}
+		_shard.remove(*_reader);
+	}
 
 	TreeNews(TreeNews const&) = delete;
 	TreeNews& operator= (TreeNews const&) = delete;
 
-	void wait() {
-		// This may be gone before the handler is, so the handler shares the storage
-		auto& storage = *_storage;
-		_descriptor.async_wait(asio::posix::descriptor_base::wait_read,
-							   within(storage, [weakSelf = weak_from_this(), kept = _storage](asio::error_code const& ec) {
-			auto const self = weakSelf.lock();
-			if (!self || ec) {
-				return;
-			}
-
-			if (runsOutOfMemory([&self]() { self->_vfs.takeChanges(); })) {
-				self->_hub.forgetEverything();  // Nobody knows what was lost
-			}
-			self->wait();
-		}));
+	/// @return False if the system does not allow that.
+	bool
+	wait() noexcept {
+		_isWaiting = !_shard.reactor().add(_descriptor, _reader->handle, {.read = true});
+		return _isWaiting;
 	}
 
 private:
-	asio::posix::stream_descriptor	_descriptor;
-	ChangeHub const&				_hub;  //!< Shared by all who hold this
-	kasofs::Vfs&					_vfs;
-	std::shared_ptr<HandlerStorage>	_storage{std::make_shared<HandlerStorage>()};
+	Shard&							_shard;
+	std::shared_ptr<ShardMember>	_reader;
+	int								_descriptor;
+	bool							_isWaiting{false};
 };
 
 
@@ -78,14 +93,12 @@ ChangeHub::newsOf(int descriptor) {
 		return news;
 	}
 
-	try {
-		auto news = std::make_shared<TreeNews>(_iocontext, *this, _vfs, descriptor);
-		news->wait();
-		known = news;
-		return news;
-	} catch (std::system_error const&) {  // Asio can not wait for it
+	auto news = std::make_shared<TreeNews>(_shard, std::make_shared<NewsReader>(*this, _vfs), descriptor);
+	if (!news->wait()) {
 		return nullptr;
 	}
+	known = news;
+	return news;
 }
 
 #else
@@ -97,15 +110,7 @@ ChangeHub::newsOf(int) {
 	return nullptr;
 }
 
-#endif  // ASIO_HAS_POSIX_STREAM_DESCRIPTOR
-
-
-void
-ChangeHub::writtenByEnded(kasofs::INode::Id id) const {
-	for (auto* const feed : _feeds) {
-		feed->onChange({kasofs::ChangeKind::Content, id});
-	}
-}
+#endif	// _WIN32
 
 
 void
@@ -116,17 +121,17 @@ ChangeHub::forgetEverything() const noexcept {
 }
 
 
-ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs::User user)
-	: _hub{mv(hub)}
+ChangeFeed::ChangeFeed(ChangeHub& hub, kasofs::Vfs& vfs, kasofs::User user)
+	: _hub{hub}
 	, _vfs{vfs}
 	, _user{user}
 {
-	_hubIndex = _hub->_feeds.size();
-	_hub->_feeds.push_back(this);
+	_hubIndex = _hub._feeds.size();
+	_hub._feeds.push_back(this);
 	try {
 		_observer = _vfs.addObserver([this](kasofs::Change const& change) noexcept { onChange(change); });
 	} catch (...) {
-		_hub->_feeds.pop_back();  // There will be no destructor to do that
+		_hub._feeds.pop_back();  // There will be no destructor to do that
 		throw;
 	}
 }
@@ -134,7 +139,7 @@ ChangeFeed::ChangeFeed(std::shared_ptr<ChangeHub> hub, kasofs::Vfs& vfs, kasofs:
 
 ChangeFeed::~ChangeFeed() {
 	_vfs.removeObserver(_observer);
-	auto& feeds = _hub->_feeds;
+	auto& feeds = _hub._feeds;
 	auto* const last = feeds.back();
 	feeds[_hubIndex] = last;
 	last->_hubIndex = _hubIndex;
@@ -154,7 +159,7 @@ ChangeFeed::watch(styxe::Fid fid, kasofs::INode::Id id) {
 	}
 
 	auto const descriptor = (*maybeWatch).descriptor();
-	auto news = (descriptor < 0) ? nullptr : _hub->newsOf(descriptor);
+	auto news = (descriptor < 0) ? nullptr : _hub.newsOf(descriptor);
 	if (descriptor >= 0 && !news) {
 		return false;
 	}

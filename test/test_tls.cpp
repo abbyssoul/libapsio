@@ -18,7 +18,7 @@
  *	@file test/test_tls.cpp
  *	@brief		TLS endpoints: who is let in by a certificate, end to end over TCP
  ******************************************************************************/
-#include <apsio/simpleServer.hpp>    // Class being tested.
+#include <apsio/server.hpp>    // Class being tested.
 
 #include "asio_utils.hpp"
 #include "buffers.hpp"
@@ -32,6 +32,8 @@
 #include "shard.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
+#include "testServer.hpp"
+#include "threadPool.hpp"
 #include "tlsRecords.hpp"
 
 #if defined(__linux__)
@@ -44,7 +46,6 @@
 #include <asio/local/stream_protocol.hpp>
 #include <asio/read.hpp>
 #include <asio/ssl.hpp>
-#include <asio/thread_pool.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
@@ -162,7 +163,7 @@ std::ostream& operator<< (std::ostream& ostr, Outcome outcome) {
 
 /// Run the server until something has happened. False if it did not in time.
 bool
-runUntil(asio::io_context& iocontext, std::function<bool()> const& isDone,
+runUntil(TestLoop& iocontext, std::function<bool()> const& isDone,
 		 std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
 	auto const giveUpAt = std::chrono::steady_clock::now() + timeout;
 	while (!isDone()) {
@@ -179,7 +180,7 @@ runUntil(asio::io_context& iocontext, std::function<bool()> const& isDone,
 /// Run an operation to its end. None if it did not end in time: then it can still end later, so it owns its result.
 template <typename Operation>
 std::optional<asio::error_code>
-outcomeOf(asio::io_context& iocontext, Operation&& start) {
+outcomeOf(TestLoop& iocontext, Operation&& start) {
 	auto const outcome = std::make_shared<std::optional<asio::error_code>>();
 	start([outcome](asio::error_code const& ec, auto...) { *outcome = ec; });
 	runUntil(iocontext, [&] { return outcome->has_value(); });
@@ -190,7 +191,7 @@ outcomeOf(asio::io_context& iocontext, Operation&& start) {
 /// Run an operation to its end. True if it succeeded.
 template <typename Operation>
 bool
-succeeds(asio::io_context& iocontext, Operation&& start) {
+succeeds(TestLoop& iocontext, Operation&& start) {
 	auto const outcome = outcomeOf(iocontext, start);
 	return outcome && !*outcome;
 }
@@ -198,7 +199,7 @@ succeeds(asio::io_context& iocontext, Operation&& start) {
 
 /// A 9P client over TLS, on the thread of the server.
 struct TlsClient {
-	TlsClient(asio::io_context& iocontext, uint16 port, std::string const& authorities, pki::Identity const* identity,
+	TlsClient(TestLoop& iocontext, uint16 port, std::string const& authorities, pki::Identity const* identity,
 			  X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION, size_t padding = 0,
 			  Optional<int> segmentSize = none)
 		: _iocontext{iocontext}
@@ -329,7 +330,7 @@ private:
 		return _isOpen;
 	}
 
-	asio::io_context&										_iocontext;
+	TestLoop&										_iocontext;
 	asio::ssl::context										_context;
 	std::optional<asio::ssl::stream<asio::ip::tcp::socket>>	_stream;
 	std::vector<byte>										_buffer = std::vector<byte>(LargeMessage + 1024);
@@ -342,8 +343,7 @@ struct TestTls : public ::testing::Test {
 	/// @param sendsOnThreads Whether the server has other threads to send large responses.
 	explicit TestTls(bool sendsOnThreads = false, MemoryManager& memory = getSystemHeapMemoryManager())
 		: _apsio{_iocontext, _vfs, memory,
-				 Workers{_threads.get_executor(),
-						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}},
+				 Workers{&_threads, sendsOnThreads ? &_threads : nullptr},
 				 &_log, &_metrics}
 	{}
 
@@ -360,11 +360,9 @@ struct TestTls : public ::testing::Test {
 
 	void TearDown() override {
 		_apsio.terminate();
-		_iocontext.restart();
-		_iocontext.poll();
 	}
 
-	apsio::Result<std::shared_ptr<Server::ConnectionListener>>
+	apsio::Result<void>
 	tryListen(StringView port = "0") {
 		auto maybeRules = makeArrayOf<Auth::Policy::ACL>(Auth::Policy::ACL{{"*", "*"}, mv(_strategy)});
 		_strategy = std::make_unique<CertificateUsers>();
@@ -380,18 +378,15 @@ struct TestTls : public ::testing::Test {
 	/// Listen on a free port.
 	void listen() {
 		// The port that the OS chooses is not reported, so take one that was free a moment ago
-		for (int i = 0; i < 20 && !_listener; ++i) {
+		for (int i = 0; i < 20 && !_isListening; ++i) {
 			auto probe = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
 			_port = probe.local_endpoint().port();
 			probe.close();
 
 			auto const port = std::to_string(uint32{_port});
-			auto maybeListener = tryListen(asView(port));
-			if (maybeListener) {
-				_listener = maybeListener.moveResult();
-			}
+			_isListening = tryListen(asView(port)).isOk();
 		}
-		ASSERT_TRUE(_listener);
+		ASSERT_TRUE(_isListening);
 	}
 
 	TlsClient connect(pki::Identity const* identity, X509* intermediate = nullptr, int maxVersion = TLS1_3_VERSION) {
@@ -437,16 +432,16 @@ struct TestTls : public ::testing::Test {
 
 	RecordedLog			_log;
 	RecordedMetrics		_metrics;
-	asio::io_context	_iocontext;
+	TestLoop			_iocontext;
 	kasofs::Vfs			_vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0777}};
-	asio::thread_pool	_threads{4};
-	SimpleServer		_apsio;
+	ThreadPool			_threads{4};
+	TestServer			_apsio;
 
 	TlsConfig							_tls;
 	std::string							_forwardTo;
 	Server::BaseConfig					_config;
 	std::unique_ptr<Auth::Strategy>		_strategy{std::make_unique<CertificateUsers>()};
-	std::shared_ptr<Server::ConnectionListener>	_listener;
+	bool								_isListening{false};
 	uint16								_port{0};
 };
 
@@ -512,7 +507,7 @@ TEST_F(TestTls, rootNeedsPermission) {
 	listen();
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("root"), "root"));
 
-	_listener.reset();
+	_isListening = false;  // This one, to another port, has its own rules
 	_strategy = std::make_unique<CertificateUsers>(CertificateUsers::Root::Allowed);
 	listen();
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor("root"), "root"));
@@ -656,13 +651,13 @@ TEST_F(TestTls, reloadEndsSessionsOfRevokedCertificates) {
 	auto second = connect(&good);
 	ASSERT_EQ(Outcome::Attached, first.attach(_me));
 	ASSERT_EQ(Outcome::Attached, second.attach(_me));
-	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
 	EXPECT_TRUE(first.isAlive());
 
 	std::remove(file("revoked").c_str());
 	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
 	EXPECT_TRUE(first.isAlive());  // Not before it is told
-	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
 	EXPECT_FALSE(first.isAlive());
 	EXPECT_TRUE(second.isAlive());
 	EXPECT_EQ(Outcome::NoSession, attachWith(revoked, _me));
@@ -682,7 +677,7 @@ TEST_F(TestTls, reloadEndsSessionsOfKeysNoLongerListed) {
 	ASSERT_EQ(Outcome::Attached, reassigned.attach(_me));
 
 	std::ofstream{file("keys")} << second.keyDigest() << " root\n";
-	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
 	EXPECT_FALSE(removed.isAlive());
 	EXPECT_FALSE(reassigned.isAlive());  // It is someone else's key now
 }
@@ -694,7 +689,7 @@ TEST_F(TestTls, failedReloadChangesNothing) {
 	ASSERT_EQ(Outcome::Attached, session.attach(_me));
 
 	std::ofstream{file("users.crt")} << "not a certificate";
-	EXPECT_TRUE(_listener->reloadCredentials().isError());
+	EXPECT_TRUE(_apsio->reloadCredentials().isError());
 	EXPECT_TRUE(session.isAlive());
 	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
 }
@@ -812,7 +807,7 @@ TEST_F(TestTlsWithLittleMemory, silentClientsDoNotLockOthersOut) {
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
 	EXPECT_EQ(0U, handshakes.waitingCount());
 	EXPECT_LE(10, _metrics.count(ClientEvent::HandshakeFailed));
-	EXPECT_TRUE(_listener->reloadCredentials().isOk());	 // Ends those that still have a place
+	EXPECT_TRUE(_apsio->reloadCredentials().isOk());	 // Ends those that still have a place
 	EXPECT_EQ(0U, handshakes.takenCount());
 }
 
@@ -832,7 +827,6 @@ TEST_F(TestTlsWithLittleMemory, serverCanEndWhileClientsWait) {
 	auto const silent = stall(20);
 	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.shard().handshakes().waitingCount() == 17; }));
 	_apsio.terminate();
-	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 }
 
 TEST_F(TestTls, serverCanEndDuringHandshake) {
@@ -841,12 +835,11 @@ TEST_F(TestTls, serverCanEndDuringHandshake) {
 	client.connect({asio::ip::address_v4::loopback(), _port});
 	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 
-	EXPECT_TRUE(_listener->reloadCredentials().isOk());  // Ends it, as it has no certificate yet
+	EXPECT_TRUE(_apsio->reloadCredentials().isOk());  // Ends it, as it has no certificate yet
 	client = asio::ip::tcp::socket{_iocontext};
 	client.connect({asio::ip::address_v4::loopback(), _port});
 	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 	_apsio.terminate();
-	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 }
 
 TEST_F(TestTls, memoryForLargeMessagesIsOnlyBorrowed) {
@@ -876,15 +869,15 @@ TEST_F(TestTls, newestClientsAreShedFirst) {
 		ASSERT_EQ(Outcome::Attached, clients.back()->attach(_me));
 	}
 
-	EXPECT_EQ(0U, _listener->shedClients(0));
-	EXPECT_EQ(2U, _listener->shedClients(2));
+	EXPECT_EQ(0U, _apsio->shedClients(0));
+	EXPECT_EQ(2U, _apsio->shedClients(2));
 	EXPECT_EQ(2, _metrics.count(ClientEvent::Shed));
 	EXPECT_EQ(0, clients[2]->call(styxe::Request::Clunk{77}));
 	EXPECT_EQ(0, clients[1]->call(styxe::Request::Clunk{77}));
 	EXPECT_NE(0, clients[0]->call(styxe::Request::Clunk{77}));
 
-	EXPECT_EQ(1U, _listener->shedClients(100));
-	EXPECT_EQ(0U, _listener->shedClients(100));
+	EXPECT_EQ(1U, _apsio->shedClients(100));
+	EXPECT_EQ(0U, _apsio->shedClients(100));
 	EXPECT_EQ(0U, _apsio.takeStats().sessions);
 	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));  // The server goes on
 }
@@ -895,12 +888,12 @@ TEST_F(TestTls, clientsCanBeRefusedForAWhile) {
 	auto client = connect(&mine);
 	ASSERT_EQ(Outcome::Attached, client.attach(_me));
 
-	_apsio.refuseClients(true);
+	_apsio->refuseClients(true);
 	EXPECT_EQ(Outcome::NoSession, attachWith(mine, _me));
 	EXPECT_EQ(1, _metrics.count(ClientEvent::RefusedBusy));
 	EXPECT_NE(0, client.call(styxe::Request::Clunk{77}));  // It is here already
 
-	_apsio.refuseClients(false);
+	_apsio->refuseClients(false);
 	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
 }
 
@@ -937,7 +930,7 @@ TEST_F(TestTls, manyLargeResponsesTakeTurns) {
 	for (int round = 0; round < 3 || (round < 30 && mostTurns < 2); ++round) {
 		for (auto const& client : clients) {
 			ASSERT_TRUE(client->send(writer.viewWritten()));
-			mostTurns = std::max(mostTurns, _apsio.sendGate().turnCount());
+			mostTurns = std::max(mostTurns, _apsio.shard().gate().turnCount());
 		}
 		for (auto const& client : clients) {
 			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client->receiveResponse());
@@ -1131,7 +1124,7 @@ TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
 	// Clients are in this process too, so see what is freed when the server is done with them
 	auto const inUseBefore = inUse();
 	auto const countedBefore = counted();
-	_apsio.terminate();
+	EXPECT_EQ(ClientCount, _apsio->shedClients(ClientCount));
 	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.buffers().reservedSize() == 0; }));
 	auto const used = static_cast<double>(inUseBefore - inUse()) / ClientCount;
 	auto const known = static_cast<double>(countedBefore - counted()) / ClientCount;
@@ -1270,7 +1263,7 @@ TEST_P(TestTlsFiles, senderCanChangeWhileDataWaits) {
 
 /// A client that decides which bytes of its records go together.
 struct PiecewiseClient {
-	PiecewiseClient(asio::io_context& iocontext, uint16 port, std::string const& authorities,
+	PiecewiseClient(TestLoop& iocontext, uint16 port, std::string const& authorities,
 					pki::Identity const& identity)
 		: _iocontext{iocontext}
 		, _socket{iocontext}
@@ -1368,7 +1361,7 @@ private:
 		return true;
 	}
 
-	asio::io_context&											_iocontext;
+	TestLoop&											_iocontext;
 	asio::ip::tcp::socket										_socket;
 	std::unique_ptr<SSL_CTX, pki::Deleter<SSL_CTX_free>>		_context{SSL_CTX_new(TLS_client_method())};
 	std::unique_ptr<SSL, pki::Deleter<SSL_free>>				_ssl;
@@ -1516,12 +1509,9 @@ struct TestForwarding : public TestTls {
 		}
 #endif
 		auto const path = _forwardTo + '/' + user;
-		auto maybeListener = _apsio.listen(DialString{kProtocolUnix, asView(path), {}}, mv(config));
-		ASSERT_TRUE(maybeListener.isOk());
-		_backend = maybeListener.moveResult();
+		ASSERT_TRUE(_apsio.listen(DialString{kProtocolUnix, asView(path), {}}, mv(config)).isOk());
 	}
 
-	std::shared_ptr<Server::ConnectionListener>	_backend;
 	bool	_takesConnections{false};
 };
 
@@ -1605,9 +1595,7 @@ TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {
 	serve(_me);
 	listen();
 	auto const mine = issueFor(_me);
-	auto const areAllEnded = [&] {
-		return _apsio.takeStats().sessions == 0 && _backend->server().takeStats().sessions == 0;
-	};
+	auto const areAllEnded = [&] { return _apsio.takeStats().sessions == 0; };
 	{
 		auto client = connect(&mine);
 		ASSERT_EQ(Outcome::Attached, client.attach(_me));
@@ -1636,7 +1624,7 @@ TEST_P(TestForwardingTo, reloadEndsSessionsOfRevokedCertificates) {
 
 	std::remove(file("revoked").c_str());
 	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
-	ASSERT_TRUE(_listener->reloadCredentials().isOk());
+	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
 	EXPECT_FALSE(first.isAlive());
 	EXPECT_TRUE(second.isAlive());
 }
@@ -1886,23 +1874,19 @@ TEST_F(TestForwarding, serverWithTooManyClientsIsTriedAgain) {
 	EXPECT_EQ(impl::HandOverMessage, offer);
 }
 
-TEST_F(TestForwarding, gatewayKeepsNothingWhileAClientIsIdle) {
+TEST_P(TestForwardingTo, gatewayKeepsNothingWhileAClientIsIdle) {
+	serve(_me);
 	listen();
 	auto const mine = issueFor(_me);
 	auto const& memory = getSystemHeapMemoryManager();
-	for (auto const isTaken : {false, true}) {
-		_takesConnections = isTaken;
-		serve(_me);
-		auto const before = memory.size();
-		{
-			auto client = connect(&mine);
-			ASSERT_EQ(Outcome::Attached, client.attach(_me));
-			EXPECT_GT(before + impl::GatewaySession::CopySize, memory.size());
-			EXPECT_TRUE(client.isAlive());
-		}
-		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
-		ASSERT_TRUE(_backend->terminate().isOk());
+	auto const before = memory.size();
+	{
+		auto client = connect(&mine);
+		ASSERT_EQ(Outcome::Attached, client.attach(_me));
+		EXPECT_GT(before + impl::GatewaySession::CopySize, memory.size());
+		EXPECT_TRUE(client.isAlive());
 	}
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
 }
 
 TEST_P(TestForwardingTo, clientCanLeaveWhenItHasReadAll) {

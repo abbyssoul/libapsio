@@ -18,6 +18,8 @@
  ******************************************************************************/
 #include "tlsLink.hpp"
 
+#include "outOfMemory.hpp"
+
 #include <solace/posixErrorDomain.hpp>
 
 #include <openssl/crypto.h>

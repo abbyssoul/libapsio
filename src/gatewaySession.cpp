@@ -19,7 +19,7 @@
 #include "gatewaySession.hpp"
 
 #include "handOver.hpp"
-#include "handlerStorage.hpp"  // runsOutOfMemory
+#include "outOfMemory.hpp"
 #include "shard.hpp"
 #include "socketPath.hpp"
 
@@ -73,42 +73,31 @@ impl::isSocketName(std::string const& user) noexcept {
 }
 
 
-GatewaySession::GatewaySession(Connection&& client, std::shared_ptr<std::string const> directory, Server& server,
-							   std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-							   std::chrono::milliseconds timeout, std::shared_ptr<void> connectionToken,
-							   ReservedMemory&& ownMemory) noexcept
-	: Session{server, mv(authPolicy), observer}
-	, _shard{&server.shard()}
-	, _metrics{server.metrics()}
-	, _connection{mv(client)}
+GatewaySession::GatewaySession(Connection&& client, std::shared_ptr<std::string const> directory, Shard& shard,
+							   std::shared_ptr<Endpoint> endpoint, ReservedMemory&& ownMemory) noexcept
+	: SessionBase{shard, mv(endpoint), mv(client), mv(ownMemory)}
 	, _peerName{_connection.native()}
-	, _timeout{timeout}
 	, _directory{mv(directory)}
-	, _connectionToken{mv(connectionToken)}
-	, _ownMemory{mv(ownMemory)}
 {}
 
 
-GatewaySession::~GatewaySession() {
-	if (!_isTerminated) {  // It was never started
-		abandon();
-	}
-}
-
-
 apsio::Result<std::shared_ptr<GatewaySession>>
-GatewaySession::make(Connection&& client, std::shared_ptr<std::string const> directory, Server& server,
-					 std::shared_ptr<Auth::Policy> authPolicy, Observer& observer, Server::BaseConfig const& config,
-					 std::shared_ptr<void> connectionToken) {
-	auto ownMemory = server.buffers().reserve(sizeof(GatewaySession));
+GatewaySession::make(Connection&& client, std::shared_ptr<std::string const> directory, Shard& shard,
+					 std::shared_ptr<Endpoint> endpoint) {
+	auto ownMemory = shard.buffers().reserve(sizeof(GatewaySession));
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
 
 	return apsio::Result<std::shared_ptr<GatewaySession>>{
 			types::okTag,
-			std::make_shared<GatewaySession>(mv(client), mv(directory), server, mv(authPolicy), observer,
-											 config.requestTimeout, mv(connectionToken), ownMemory.moveResult())};
+			std::make_shared<GatewaySession>(mv(client), mv(directory), shard, mv(endpoint), ownMemory.moveResult())};
+}
+
+
+Log
+GatewaySession::log() const noexcept {
+	return Log{_shard.log()}.of(_peerName.view());
 }
 
 
@@ -118,71 +107,32 @@ GatewaySession::make(Connection&& client, std::shared_ptr<std::string const> dir
 
 void
 GatewaySession::start() {
-	if (_isTerminated) {  // By the observer that was told of it
-		return;
-	}
-
-	_shard->updateTime();
-	_shard->add(shared_from_this());
-	_isStarted = true;
-	_startedAt = _shard->now();
+	join();
+	_startedAt = _shard.now();
 	expectProgress();
 	updateInterest({}, {});
 }
 
 
-apsio::Result<void>
-GatewaySession::terminate() {
-	if (_isTerminated) {
-		return Ok();
-	}
-	_isTerminated = true;
-
-	auto const keeper = std::static_pointer_cast<GatewaySession>(shared_from_this());
-	auto& shard = *std::exchange(_shard, nullptr);
-	shard.buffers().leave(*this);
+void
+GatewaySession::release() noexcept {
+	_shard.buffers().leave(*this);
 	_records = {};
 	_toBackend = {};
 	_toClient = {};
 	_connection.endHandshake();
-	_connectionToken.reset();
-	if (_isStarted) {
-		if (_clientWatch.isRegistered) {
-			shard.reactor().remove(_connection.native());
-		}
-		if (_backendWatch.isRegistered) {
-			shard.reactor().remove(_backend.native());
-		}
-		shard.remove(*this);
-	}
-	runsOutOfMemory([&]() { observer().onSessionTerminated(keeper); });
+	stopWatching(_clientWatch, _connection.native());
+	stopWatching(_backendWatch, _backend.native());
+}
 
+
+void
+GatewaySession::close() noexcept {
 	_backend.close();
 	if (_state == State::HandedOver) {  // The other server may still have it
 		_connection.socket().shutdown();
 	}
 	_connection.socket().close();
-	return Ok();
-}
-
-
-void
-GatewaySession::abandon() noexcept {
-	_isTerminated = true;
-	Clock::drop(*this);
-	_shard = nullptr;
-}
-
-
-void
-GatewaySession::shed() noexcept {
-	if (_isTerminated) {
-		return;
-	}
-
-	_connection.socket().resetOnClose();
-	count(ClientEvent::Shed);
-	runsOutOfMemory([this]() { terminate(); });
 }
 
 
@@ -194,7 +144,7 @@ GatewaySession::endWithoutMemory() noexcept {
 
 	runsOutOfMemory([this]() { log().error("Forwarding ended: no memory"); });
 	count(ClientEvent::NoMemory);
-	runsOutOfMemory([this]() { terminate(); });
+	terminate();
 }
 
 
@@ -286,13 +236,13 @@ GatewaySession::onClock(TimePoint now) {
 void
 GatewaySession::onRoom() noexcept {
 	_waitsForRoom = false;
-	_shard->markReady(*this);
+	_shard.markReady(*this);
 }
 
 
 void
 GatewaySession::expectProgress() noexcept {
-	_deadline = _timeout.count() == 0 ? TimePoint{} : _shard->now() + _timeout;
+	_deadline = timeout().count() == 0 ? TimePoint{} : _shard.now() + timeout();
 	setClock();
 }
 
@@ -302,7 +252,7 @@ GatewaySession::setClock() noexcept {
 	auto const earliest = _deadline == TimePoint{} ? _retryAt
 			: _retryAt == TimePoint{} ? _deadline : std::min(_deadline, _retryAt);
 	if (earliest != TimePoint{}) {
-		_shard->clock().set(*this, earliest);
+		_shard.clock().set(*this, earliest);
 	}
 }
 
@@ -361,14 +311,14 @@ GatewaySession::watch(Watch& watch, NativeSocket socket, Handle::Kind kind, Inte
 		if (!isWanted) {
 			return {};
 		}
-		ec = _shard->reactor().add(socket, ofSocket, wanted);
+		ec = _shard.reactor().add(socket, ofSocket, wanted);
 		watch.isRegistered = !ec;
 	} else {
 		auto const isInTheWay = watch.interest.read && !wanted.read && event.isReadable;
 		if ((!wanted.read || watch.interest.read) && wanted.write == watch.interest.write && !isInTheWay) {
 			return {};
 		}
-		ec = _shard->reactor().change(socket, ofSocket, wanted);
+		ec = _shard.reactor().change(socket, ofSocket, wanted);
 	}
 	watch.interest = wanted;
 	return ec;
@@ -378,7 +328,7 @@ GatewaySession::watch(Watch& watch, NativeSocket socket, Handle::Kind kind, Inte
 void
 GatewaySession::stopWatching(Watch& watch, NativeSocket socket) noexcept {
 	if (std::exchange(watch.isRegistered, false)) {
-		_shard->reactor().remove(socket);
+		_shard.reactor().remove(socket);
 	}
 }
 
@@ -389,7 +339,7 @@ GatewaySession::stopWatching(Watch& watch, NativeSocket socket) noexcept {
 
 void
 GatewaySession::shakeHands() {
-	auto const answer = _connection.askForPlace(_shard->handshakes(), *this, _shard->now());
+	auto const answer = _connection.askForPlace(_shard.handshakes(), *this, _shard.now());
 	if (answer == HandshakeGate::Answer::Wait) {
 		return;
 	}
@@ -415,8 +365,8 @@ GatewaySession::shakeHands() {
 		return;
 	}
 
-	if (_metrics) {
-		_metrics->onHandshake(Clock::Source::now() - _startedAt);
+	if (auto* const metrics = _shard.metrics()) {
+		metrics->onHandshake(Clock::Source::now() - _startedAt);
 	}
 	if (!isSocketName(_connection.user()) || pathOfBackend().size() > MaxSocketPathLength) {
 		log().warning("Forwarding refused: a user can not have this name");
@@ -441,7 +391,7 @@ GatewaySession::connect() {
 	_retryAt = {};
 	_backend = connectSocket(*address.data(), address.size(), ec);
 	if (isBusy(ec)) {  // Too many wait there already
-		_retryAt = _shard->now() + RetryDelay;
+		_retryAt = _shard.now() + RetryDelay;
 		setClock();
 		return;
 	}
@@ -524,7 +474,7 @@ GatewaySession::startCopying() {
 	_deadline = {};
 	if (!_records.empty()) {
 		auto arrived = mv(_records);
-		auto const dest = _shard->text().slice(0, CopySize);
+		auto const dest = _shard.text().slice(0, CopySize);
 		takeRequests(_connection.open(arrived.view(), dest, log()), dest.size());
 	}
 }
@@ -533,7 +483,7 @@ GatewaySession::startCopying() {
 bool
 GatewaySession::hasRoom() noexcept {
 	// Who holds something already goes on: it is only given back when both sides do
-	auto& buffers = _shard->buffers();
+	auto& buffers = _shard.buffers();
 	if (!_records.empty() || !_toBackend.empty() || !_toClient.empty() || buffers.hasRoom()) {
 		return true;
 	}
@@ -548,7 +498,7 @@ GatewaySession::hasRoom() noexcept {
 
 MemoryResource
 GatewaySession::keep(MemoryView data) {
-	auto maybeMemory = _shard->buffers().allocate(data.size());
+	auto maybeMemory = _shard.buffers().allocate(data.size());
 	if (!maybeMemory) {
 		throw std::bad_alloc{};	 // It ends this session, @see Shard::guarded
 	}
@@ -563,7 +513,7 @@ GatewaySession::copyRequests() {
 		return;
 	}
 
-	auto const dest = _shard->text().slice(0, CopySize);
+	auto const dest = _shard.text().slice(0, CopySize);
 	auto const received = _connection.receive(_records.view(), dest, log());
 	takeRequests(received, dest.size());
 }
@@ -571,7 +521,7 @@ GatewaySession::copyRequests() {
 
 void
 GatewaySession::takeRequests(Received received, size_t wantedSize) {
-	auto space = _shard->text();
+	auto space = _shard.text();
 	auto size = received.size;
 	for (;;) {
 		copyTo(space.slice(size, space.size()), received.rest);
@@ -639,7 +589,7 @@ GatewaySession::copyResponses() {
 		return;
 	}
 
-	auto const space = _shard->text().slice(0, CopySize);
+	auto const space = _shard.text().slice(0, CopySize);
 	asio::error_code ec;
 	auto const size = _backend.receive(space, ec);
 	if (isBusy(ec)) {

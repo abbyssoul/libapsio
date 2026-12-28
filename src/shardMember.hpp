@@ -66,9 +66,6 @@ public:
 	/// There was no memory to go on.
 	virtual void endWithoutMemory() noexcept = 0;
 
-	/// The server is gone. Whoever still has this can do nothing with it.
-	virtual void abandon() noexcept = 0;
-
 	/// Whether to advance it can take as long as a handshake.
 	virtual bool isInHandshake() const noexcept { return false; }
 

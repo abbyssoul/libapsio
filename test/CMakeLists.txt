@@ -25,8 +25,10 @@ find_package(GTest REQUIRED)
 
 add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})
 
-# Tests exercise private implementation headers.
+# Tests exercise private implementation headers. These have to be compiled in the same way as in the library.
+set(ASIO_DEFINITIONS $<$<PLATFORM_ID:Windows>:_WIN32_WINNT=0x0A00> $<$<BOOL:${APSIO_ASIO_REACTOR}>:APSIO_ASIO_REACTOR>)
 target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(test_${PROJECT_NAME} PRIVATE ${ASIO_DEFINITIONS})
 if (APSIO_WITH_TLS)
   target_compile_definitions(test_${PROJECT_NAME} PRIVATE APSIO_WITH_TLS)  # Some of these depend on it
 endif()
@@ -35,6 +37,7 @@ target_include_directories(test_${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/ex
 
 target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}
+    asio::asio
     GTest::gtest
     $<$<PLATFORM_ID:Linux>:rt>
     $<$<BOOL:${APSIO_WITH_TLS}>:OpenSSL::SSL>
@@ -65,8 +68,9 @@ endif()
 
 foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
   add_executable(${ALLOCATION_TEST} EXCLUDE_FROM_ALL ${ALLOCATION_TEST}.cpp)
-  target_include_directories(${ALLOCATION_TEST} PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(${ALLOCATION_TEST} PRIVATE ${PROJECT_NAME})
+  target_include_directories(${ALLOCATION_TEST} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/examples)
+  target_link_libraries(${ALLOCATION_TEST} PRIVATE ${PROJECT_NAME} asio::asio)
+  target_compile_definitions(${ALLOCATION_TEST} PRIVATE ${ASIO_DEFINITIONS})
   # Asio does not use operator new for its handlers. Only the GNU linkers can redirect what it uses.
   # In a shared library, that would be the wrong program.
   if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
@@ -86,4 +90,4 @@ if (APSIO_WITH_TLS)
   target_link_libraries(test_tlsRecordAllocation PRIVATE OpenSSL::Crypto)
 endif()
 # With a shared library, its internals have to be part of the test
-target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp ../src/turnHost.cpp)
+target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)

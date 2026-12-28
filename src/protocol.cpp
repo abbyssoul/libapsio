@@ -15,7 +15,8 @@
 */
 #include "protocol.hpp"
 
-#include "handlerStorage.hpp"  // runsOutOfMemory
+#include "outOfMemory.hpp"
+#include "shard.hpp"
 #include "hostAccounts.hpp"
 
 #include <styxe/styxe.hpp>
@@ -429,15 +430,15 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 	UnauthenticatedRequestVisiter(styxe::Tag responseTag,
 								  ByteWriter& outputStream,
 								  UnauthenticatedSessionHandler& handler,
-								  Server& server,
+								  Shard& shard,
 								  Server::BaseConfig const& sessionConfig,
 								  ClientRecord& client)
 		: UnversionedRequestVisiter{responseTag, outputStream, handler, handler.authPolicy()}
 		, config{sessionConfig}
 		, _client{client}
 		, _unauthenticatedHandler{handler}
-		, _server{server}
-		, _vfs{server.vfs()}
+		, _shard{shard}
+		, _vfs{shard.vfs()}
 	{
 		dialect = handler.dialect();
 	}
@@ -457,7 +458,7 @@ protected:
 			return responseNAK(GenericError::MFILE, "auth: too many exchanges");
 		}
 
-		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _server.log()};
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _shard.log()};
 		auto maybeName = makeString(uname);
 		auto maybeResource = makeString(aname);
 		if (!maybeName || !maybeResource) {
@@ -481,7 +482,7 @@ protected:
 	}
 
 	/// The log for lines about this client.
-	Log log() const noexcept { return Log{_server.log()}.of(_client.name.view()); }
+	Log log() const noexcept { return Log{_shard.log()}.of(_client.name.view()); }
 
 	bool
 	hasFailedTooOften() const noexcept {
@@ -540,7 +541,7 @@ protected:
 			return responseNAK(GenericError::BADF, "attach: fid can not be used");
 		}
 
-		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _server.log()};
+		auto const claim = Auth::Claim{uname, uid, aname, _client.peer, _shard.log()};
 		auto* const exchange = _unauthenticatedHandler.findAuth(afid);
 		auto const hadFailed = exchange && exchange->hasFailed();
 		auto user = [&]() -> apsio::Result<kasofs::User> {
@@ -559,7 +560,7 @@ protected:
 
 		logAuthDecision(log(), claim, user.isOk());
 		if (!user) {  // Authentication failed / incomplete
-			if (auto* const metrics = _server.metrics()) {
+			if (auto* const metrics = _shard.metrics()) {
 				metrics->onClient(ClientEvent::LoginDenied);
 			}
 			countFailure(!hadFailed);
@@ -580,14 +581,14 @@ protected:
 
 		reply() << styxe::Response::Attach{nodeToQid(treeId, *maybeTreeNode)};
 
-		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _server.locks(), _server.changes(),
+		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _shard.locks(), _shard.changes(),
 												 mv(_unauthenticatedHandler));
 	}
 
 protected:
 
 	/// Whether there are other threads to wait for files.
-	bool hasFileThreads() const noexcept { return static_cast<bool>(_server.workers().files); }
+	bool hasFileThreads() const noexcept { return _shard.hasThreadsForFiles(); }
 
 	Server::BaseConfig const&		config;
 
@@ -596,7 +597,7 @@ private:
 	ClientRecord&					_client;
 
 	UnauthenticatedSessionHandler&  _unauthenticatedHandler;
-	Server&							_server;
+	Shard&							_shard;
 	kasofs::Vfs&					_vfs;
 };
 
@@ -2182,9 +2183,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	}
 
 
-	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, Server& server,
+	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, Shard& shard,
 						Server::BaseConfig const& sessionConfig, ClientRecord& client, RequestContext& thisSession)
-		: UnauthenticatedRequestVisiter{tag, outputStream, handler, server, sessionConfig, client}
+		: UnauthenticatedRequestVisiter{tag, outputStream, handler, shard, sessionConfig, client}
 		, sessionHandler{handler}
 		, session{thisSession}
 	{}
@@ -2209,7 +2210,7 @@ struct SessionStateHandler {
 		return handler.parser()
 				.parseRequest(messageHeader, payloadStream)
 				.then([this, &handler](styxe::RequestMessage const& req) {
-					return std::visit(UnauthenticatedRequestVisiter{messageHeader.tag, outputStream, handler, server,
+					return std::visit(UnauthenticatedRequestVisiter{messageHeader.tag, outputStream, handler, shard,
 																	config, client},
 									  req);
 				});
@@ -2219,19 +2220,19 @@ struct SessionStateHandler {
 		return handler.parser()
 				.parseRequest(messageHeader, payloadStream)
 				.then([this, &handler](styxe::RequestMessage&& req) {
-					return std::visit(StyxeRequestVisiter{messageHeader.tag, outputStream, handler, server, config, client,
+					return std::visit(StyxeRequestVisiter{messageHeader.tag, outputStream, handler, shard, config, client,
 														  session},
 									  req);
 				});
 	}
 
-	SessionStateHandler(styxe::MessageHeader header, ByteReader& input, ByteWriter& output, Server& s,
+	SessionStateHandler(styxe::MessageHeader header, ByteReader& input, ByteWriter& output, Shard& s,
 						Auth::Policy const& policy, Server::BaseConfig const& sessionConfig, ClientRecord& clientRecord,
 						RequestContext& thisSession) noexcept
 		: messageHeader{header}
 		, payloadStream{input}
 		, outputStream{output}
-		, server{s}
+		, shard{s}
 		, authenticationPolicy{policy}
 		, config{sessionConfig}
 		, client{clientRecord}
@@ -2241,7 +2242,7 @@ struct SessionStateHandler {
 	ByteReader& payloadStream;
 	ByteWriter& outputStream;
 
-	Server& server;
+	Shard& shard;
 	Auth::Policy const&		  authenticationPolicy;
 	Server::BaseConfig const& config;
 	ClientRecord& client;
@@ -2271,7 +2272,7 @@ apsio::Result<SessionStateTransition>
 impl::handleMessage(SessionHandler& state, styxe::MessageHeader header, MemoryView payload, ByteWriter& output,
 					RequestEnvironment const& environment) {
 	auto payloadReader = ByteReader{payload};
-	return std::visit(SessionStateHandler{header, payloadReader, output, environment.server, environment.authPolicy,
+	return std::visit(SessionStateHandler{header, payloadReader, output, environment.shard, environment.authPolicy,
 										  environment.config, environment.client, environment.context},
 					  state);
 }
@@ -2280,7 +2281,7 @@ impl::handleMessage(SessionHandler& state, styxe::MessageHeader header, MemoryVi
 apsio::Result<SessionStateTransition>
 impl::finishWork(SessionProtocolHandler& state, styxe::Tag tag, FileWork& work, FileWork::Outcome&& outcome,
 				 ByteWriter& output, RequestEnvironment const& environment) {
-	auto visiter = StyxeRequestVisiter{tag, output, state, environment.server, environment.config, environment.client,
+	auto visiter = StyxeRequestVisiter{tag, output, state, environment.shard, environment.config, environment.client,
 									   environment.context};
 	return work.names ? static_cast<AnsweredWork&>(*work.names).finish(visiter)
 					  : visiter.finish(work.reply, mv(outcome));

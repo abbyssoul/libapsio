@@ -19,17 +19,21 @@
 #include "reactor.hpp"
 
 #include "asio_utils.hpp"
+#include "outOfMemory.hpp"
 
 #include <solace/posixErrorDomain.hpp>
 
 #if defined(__linux__)
+#include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>  // std::clamp
 #include <cerrno>
+#include <limits>
 #endif
 
+#include <exception>
 #include <new>
-#include <utility>  // std::exchange
 
 
 using namespace Solace;
@@ -39,31 +43,33 @@ using namespace apsio::impl;
 
 #if defined(__linux__)
 
-EpollReactor::EpollReactor(asio::io_context& iocontext, int descriptor, Listener& listener)
-	: _descriptor{iocontext, descriptor}
-	, _listener{listener}
-	, _waiting{std::make_shared<Waiting>()}
-{
-	_waiting->reactor = this;
+EpollReactor::~EpollReactor() {
+	::close(_wakeup);
+	::close(_descriptor);
 }
 
 
-EpollReactor::~EpollReactor() { _waiting->reactor = nullptr; }
-
-
 apsio::Result<std::unique_ptr<EpollReactor>>
-EpollReactor::make(asio::io_context& iocontext, Listener& listener) {
+EpollReactor::make() noexcept {
 	auto const descriptor = ::epoll_create1(EPOLL_CLOEXEC);
 	if (descriptor < 0) {
 		return fromAsioError({errno, asio::error::get_system_category()});
 	}
+	auto const wakeup = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (wakeup < 0) {
+		auto const ec = asio::error_code{errno, asio::error::get_system_category()};
+		::close(descriptor);
+		return fromAsioError(ec);
+	}
 
-	auto reactor = std::unique_ptr<EpollReactor>{};
-	try {
-		reactor.reset(new EpollReactor{iocontext, descriptor, listener});
-	} catch (std::exception const&) {  // No memory, or Asio can not watch another descriptor
+	auto reactor = std::unique_ptr<EpollReactor>{new (std::nothrow) EpollReactor{descriptor, wakeup}};
+	if (!reactor) {
+		::close(wakeup);
 		::close(descriptor);
 		return makeError(GenericError::NOMEM, "reactor");
+	}
+	if (auto const ec = reactor->add(wakeup, {.kind = Handle::Kind::Wakeup}, {.read = true})) {
+		return fromAsioError(ec);
 	}
 
 	return apsio::Result<std::unique_ptr<EpollReactor>>{types::okTag, mv(reactor)};
@@ -76,7 +82,7 @@ EpollReactor::control(int operation, NativeSocket socket, Handle handle, Interes
 	event.events = (interest.read ? EPOLLIN : 0U) | (interest.write ? EPOLLOUT : 0U);
 	event.data.u64 = handle.pack();
 
-	return ::epoll_ctl(_descriptor.native_handle(), operation, socket, &event) == 0
+	return ::epoll_ctl(_descriptor, operation, socket, &event) == 0
 			? asio::error_code{}
 			: asio::error_code{errno, asio::error::get_system_category()};
 }
@@ -101,69 +107,40 @@ EpollReactor::remove(NativeSocket socket) noexcept {
 
 
 std::span<Event const>
-EpollReactor::poll() noexcept {
-	auto const count = ::epoll_wait(_descriptor.native_handle(), _found.data(), static_cast<int>(MaxEvents), 0);
-	if (count <= 0) {
-		return {};
-	}
-
-	auto const size = static_cast<size_t>(count);
-	for (size_t i = 0; i < size; ++i) {
-		auto const& found = _found[i];
-		_events[i] = {Handle::unpack(found.data.u64), (found.events & EPOLLIN) != 0, (found.events & EPOLLOUT) != 0,
-					  (found.events & (EPOLLHUP | EPOLLERR)) != 0};
+EpollReactor::wait(std::chrono::milliseconds limit) noexcept {
+	using Count = std::chrono::milliseconds::rep;
+	auto const timeout = std::clamp<Count>(limit.count(), -1, std::numeric_limits<int>::max());
+	auto const count = ::epoll_wait(_descriptor, _found.data(), static_cast<int>(MaxEvents), static_cast<int>(timeout));
+	size_t size = 0;
+	for (int i = 0; i < count; ++i) {
+		auto const& found = _found[static_cast<size_t>(i)];
+		auto const handle = Handle::unpack(found.data.u64);
+		if (handle.kind == Handle::Kind::Wakeup) {
+			eventfd_t ignored = 0;
+			::eventfd_read(_wakeup, &ignored);
+			continue;
+		}
+		_events[size++] = {handle, (found.events & EPOLLIN) != 0, (found.events & EPOLLOUT) != 0,
+						   (found.events & (EPOLLHUP | EPOLLERR)) != 0};
 	}
 	return std::span{_events}.first(size);
 }
 
 
-bool
-EpollReactor::arm() noexcept {
-	_isWanted = true;
-	if (_isArmed) {
-		return true;
-	}
-
-	_isArmed = true;
-	auto const isWithoutMemory = runsOutOfMemory([this]() {
-		_descriptor.async_wait(asio::posix::descriptor_base::wait_read,
-							   within(_waiting->storage, [waiting = _waiting](asio::error_code const& ec) {
-			auto* const reactor = waiting->reactor;
-			if (!reactor) {
-				return;
-			}
-
-			reactor->_isArmed = false;
-			// If it was cancelled, somebody may want it again since then
-			if (reactor->_isWanted && (!ec || !reactor->arm())) {
-				reactor->_isWanted = false;
-				reactor->_listener.onEvents();
-			}
-		}));
-	});
-	if (isWithoutMemory) {
-		_isArmed = false;
-	}
-	return _isArmed;
-}
-
-
 void
-EpollReactor::disarm() noexcept {
-	_isWanted = false;
-	if (_isArmed) {
-		asio::error_code ignored;
-		_descriptor.cancel(ignored);
-	}
+EpollReactor::wake() noexcept {
+	::eventfd_write(_wakeup, 1);  // It fails only if that was done very often, and then it can be read
 }
 
 #endif  // __linux__
 
 
 apsio::Result<std::unique_ptr<AsioReactor>>
-AsioReactor::make(asio::io_context& iocontext, Listener& listener) {
-	auto reactor = std::unique_ptr<AsioReactor>{new (std::nothrow) AsioReactor{iocontext, listener}};
-	if (!reactor) {
+AsioReactor::make() noexcept {
+	auto reactor = std::unique_ptr<AsioReactor>{};
+	try {
+		reactor.reset(new AsioReactor{});
+	} catch (std::exception const&) {  // Asio has no memory, or no descriptors
 		return makeError(GenericError::NOMEM, "reactor");
 	}
 
@@ -239,8 +216,34 @@ AsioReactor::remove(NativeSocket socket) noexcept {
 }
 
 
+void
+AsioReactor::wake() noexcept {
+	if (!_isWoken.exchange(true)) {	 // Otherwise wait has not returned since the last time, and will do so
+		postWithin(_wakeupStorage, _iocontext, [this]() { _isWoken.store(false); });
+	}
+}
+
+
 std::span<Event const>
-AsioReactor::poll() noexcept {
+AsioReactor::wait(std::chrono::milliseconds limit) noexcept {
+	auto longest = limit;
+	if (!arm() && (longest.count() < 0 || longest > RetryDelay)) {
+		longest = RetryDelay;
+	}
+	if (_ready.empty() && longest.count() != 0) {
+		if (longest.count() < 0) {
+			_iocontext.run_one();
+		} else {
+			_iocontext.run_one_for(longest);
+		}
+	}
+	_iocontext.poll();
+	return takeReady();
+}
+
+
+std::span<Event const>
+AsioReactor::takeReady() noexcept {
 	size_t count = 0;
 	while (count < MaxEvents) {
 		auto* const watched = _ready.pop();
@@ -272,9 +275,7 @@ AsioReactor::arm() noexcept {
 			return false;
 		}
 	}
-
-	_isArmed = _ready.empty();
-	return _isArmed;
+	return true;
 }
 
 
@@ -313,8 +314,5 @@ AsioReactor::Watched::onReady(bool& isWaiting, bool& isReady, asio::error_code c
 	(ec ? event.isHungUp : isReady) = true;
 	if (!reactor->_ready.contains(*this)) {
 		reactor->_ready.push(*this);
-	}
-	if (std::exchange(reactor->_isArmed, false)) {
-		reactor->_listener.onEvents();
 	}
 }

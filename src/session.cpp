@@ -142,44 +142,24 @@ reportOf(RequestTiming const& timing, MemoryView response) noexcept {
 
 
 apsio::Result<std::shared_ptr<ClientSession>>
-ClientSession::make(Connection&& connection, Auth::Peer peer, Server& server, std::shared_ptr<Auth::Policy> authPolicy,
-					Observer& observer, std::shared_ptr<Server::BaseConfig const> config,
-					std::shared_ptr<void> connectionToken) {
-	auto ownMemory = server.buffers().reserve(sizeof(ClientSession) + TypicalStateSize);
+ClientSession::make(Connection&& connection, Auth::Peer peer, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
+	auto ownMemory = shard.buffers().reserve(sizeof(ClientSession) + TypicalStateSize);
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
 
 	return apsio::Result<std::shared_ptr<ClientSession>>{
-			types::okTag,
-			std::make_shared<ClientSession>(mv(connection), peer, server, mv(authPolicy), observer, mv(config),
-											mv(connectionToken), ownMemory.moveResult())};
+			types::okTag, std::make_shared<ClientSession>(mv(connection), peer, shard, mv(endpoint), ownMemory.moveResult())};
 }
 
 
-ClientSession::ClientSession(Connection&& connection, Auth::Peer peer, Server& server,
-							 std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-							 std::shared_ptr<Server::BaseConfig const> config, std::shared_ptr<void> connectionToken,
+ClientSession::ClientSession(Connection&& connection, Auth::Peer peer, Shard& shard, std::shared_ptr<Endpoint> endpoint,
 							 ReservedMemory&& ownMemory) noexcept
-	: Session{server, mv(authPolicy), observer}
-	, _shard{&server.shard()}
-	, _config{mv(config)}
-	, _log{server.log()}
-	, _metrics{server.metrics()}
-	, _connection{mv(connection)}
-	, _connectionToken{mv(connectionToken)}
-	, _ownMemory{mv(ownMemory)}
-	, _protocolHandler{UnversionedSessionHandler{_config->maxMessageSize}}
+	: SessionBase{shard, mv(endpoint), mv(connection), mv(ownMemory)}
+	, _protocolHandler{UnversionedSessionHandler{config().maxMessageSize}}
 {
 	_client.peer = peer;
 	_client.name = PeerName{_connection.native()};
-}
-
-
-ClientSession::~ClientSession() {
-	if (!_isTerminated) {  // It was never started
-		abandon();
-	}
 }
 
 
@@ -189,14 +169,8 @@ ClientSession::~ClientSession() {
 
 void
 ClientSession::start() {
-	if (_isTerminated) {  // By the observer that was told of it
-		return;
-	}
-
 	_startedAt = RequestTiming::Clock::now();
-	_shard->updateTime();
-	_shard->add(shared_from_this());
-	_isStarted = true;
+	join();
 	_expects = _connection.isBeginning() ? Expects::Handshake : Expects::Nothing;
 	_isBusy = true;
 	updateInterest({});
@@ -204,16 +178,10 @@ ClientSession::start() {
 }
 
 
-apsio::Result<void>
-ClientSession::terminate() {
-	if (_isTerminated) {
-		return Ok();
-	}
-	_isTerminated = true;
-
-	auto const keeper = self();
-	_shard->gate().leave(*this);
-	_shard->buffers().leave(*this);
+void
+ClientSession::release() noexcept {
+	_shard.gate().leave(*this);
+	_shard.buffers().leave(*this);
 	abandonWork(true);
 	_granted.giveBack();
 	_answerBuffer.giveBack();
@@ -221,11 +189,20 @@ ClientSession::terminate() {
 	_kept = {};
 	_unsent = {};
 	_connection.endHandshake();
-	runsOutOfMemory([this]() { switchState(UnversionedSessionHandler{_config->maxMessageSize}); });
-	_connectionToken.reset();
-	leaveShard();
-	runsOutOfMemory([&]() { observer().onSessionTerminated(keeper); });
+	runsOutOfMemory([this]() { switchState(UnversionedSessionHandler{config().maxMessageSize}); });
 
+	if (_isRegistered) {
+		_shard.reactor().remove(_connection.native());
+		_isRegistered = false;
+	}
+	if (_connection.gateway().isOpen()) {
+		_shard.reactor().remove(_connection.gateway().native());
+	}
+}
+
+
+void
+ClientSession::close() noexcept {
 	_connection.gateway().close();
 	if (_isThreadSending) {
 		// It notices, and then the socket is closed. If that was done now, another connection could get the same
@@ -234,55 +211,6 @@ ClientSession::terminate() {
 	} else {
 		_connection.socket().close();
 	}
-	return Ok();
-}
-
-
-void
-ClientSession::leaveShard() noexcept {
-	auto& shard = *std::exchange(_shard, nullptr);
-	if (!_isStarted) {
-		return;
-	}
-
-	if (_isRegistered) {
-		shard.reactor().remove(_connection.native());
-		_isRegistered = false;
-	}
-	if (_connection.gateway().isOpen()) {
-		shard.reactor().remove(_connection.gateway().native());
-	}
-	shard.remove(*this);
-}
-
-
-void
-ClientSession::abandon() noexcept {
-	_isTerminated = true;
-	Clock::drop(*this);
-	for (auto* job = _jobs.front(); job != nullptr; job = _jobs.front()) {
-		_jobs.remove(*job);
-		auto const isWithThread = job->state == Job::State::Working || (_isThreadSending && job == _firstToSend);
-		if (isWithThread) {
-			job->session = nullptr;
-			job->isAbandoned = true;
-		} else {
-			auto const dropped = std::unique_ptr<Job>{job};
-		}
-	}
-	_shard = nullptr;
-}
-
-
-void
-ClientSession::shed() noexcept {
-	if (_isTerminated) {
-		return;
-	}
-
-	_connection.socket().resetOnClose();
-	count(ClientEvent::Shed);
-	runsOutOfMemory([this]() { terminate(); });
 }
 
 
@@ -296,7 +224,7 @@ ClientSession::endWithoutMemory() noexcept {
 		log().warning("Session error: {}. Session will be closed", makeError(GenericError::NOMEM, "session"));
 	});
 	count(ClientEvent::NoMemory);
-	runsOutOfMemory([this]() { terminate(); });
+	terminate();
 }
 
 
@@ -338,11 +266,21 @@ ClientSession::recheckPeer(TlsContext& credentials) {
 #endif
 
 
-void
-ClientSession::count(ClientEvent event) const noexcept {
-	if (_metrics) {
-		_metrics->onClient(event);
-	}
+MetricsSink*
+ClientSession::metrics() const noexcept {
+	return _shard.metrics();
+}
+
+
+Log
+ClientSession::log() const noexcept {
+	return Log{_shard.log()}.of(_client.name.view());
+}
+
+
+OwnerNames&
+ClientSession::ownerNames() noexcept {
+	return _shard.ownerNames();
 }
 
 
@@ -356,7 +294,7 @@ ClientSession::countEnd(Error const& reason) const noexcept {
 
 void
 ClientSession::logHeader(styxe::MessageHeader const& header, char const* direction) const noexcept {
-	if (_config->logsMessages) {
+	if (config().logsMessages) {
 		log().debug("{} [{:5}] {} {}", direction, header.messageSize,
 					as_string(messageName(_protocolHandler, header.type)), header.tag);
 	}
@@ -370,7 +308,7 @@ ClientSession::logHeader(styxe::MessageHeader const& header, char const* directi
 void
 ClientSession::markReady() noexcept {
 	if (!_isTerminated && _isStarted && !_isAdvancing) {
-		_shard->markReady(*this);
+		_shard.markReady(*this);
 	}
 }
 
@@ -394,7 +332,7 @@ ClientSession::advance(Event const& event) {
 		_isFullSocket = false;
 	}
 
-	auto text = Text{.space = _shard->text()};
+	auto text = Text{.space = _shard.text()};
 	if (_connection.isBeginning()) {
 		if (hasArrived || event.isWritable || (_connection.isInHandshake() && !_connection.isUntouched())) {
 			establish(text);
@@ -480,7 +418,7 @@ ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 		if (!sealer->left.empty()) {
 			keepUnsent(sealer->left);
 		}
-		_shard->giveBack(mv(sealer));
+		_shard.giveBack(mv(sealer));
 	}
 #endif
 	if (isBusy(ec)) {
@@ -498,7 +436,7 @@ ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 void
 ClientSession::onGatewayEvent([[maybe_unused]] Event const& event) noexcept {
 	if (!_isTerminated && _connection.gateway().isOpen()) {
-		_shard->reactor().remove(_connection.gateway().native());
+		_shard.reactor().remove(_connection.gateway().native());
 		_connection.gateway().close();
 		_connection.socket().shutdown();  // This is found when the session receives
 	}
@@ -532,7 +470,7 @@ ClientSession::onNews() noexcept {
 
 void
 ClientSession::onBuffer(apsio::Result<LentBuffer>&& result) {
-	if (_metrics) {
+	if (metrics()) {
 		_memoryWait += RequestTiming::Clock::now() - _wantedAt;
 	}
 	if (result) {
@@ -546,7 +484,7 @@ ClientSession::onBuffer(apsio::Result<LentBuffer>&& result) {
 
 void
 ClientSession::onRoom() noexcept {
-	if (_metrics) {
+	if (metrics()) {
 		_memoryWait += RequestTiming::Clock::now() - _wantedAt;
 	}
 	markReady();
@@ -576,7 +514,7 @@ ClientSession::hasArrived() noexcept {
 void
 ClientSession::establish(Text& text) {
 	auto const wasHandshake = _connection.isInHandshake();
-	auto const answer = _connection.askForPlace(_shard->handshakes(), *this, _shard->now());
+	auto const answer = _connection.askForPlace(_shard.handshakes(), *this, _shard.now());
 	if (answer == HandshakeGate::Answer::Wait) {
 		return;
 	}
@@ -612,7 +550,7 @@ ClientSession::establish(Text& text) {
 	if (_connection.native() != socket) {  // The gateway has handed over another one. The session ends with the gateway
 		auto gateway = handle;
 		gateway.kind = Handle::Kind::Gateway;
-		ec = _shard->reactor().change(socket, gateway, {.read = true});
+		ec = _shard.reactor().change(socket, gateway, {.read = true});
 		_isRegistered = false;
 		if (ec) {
 			end(ec);
@@ -622,8 +560,8 @@ ClientSession::establish(Text& text) {
 	if (wasHandshake) {
 		auto const& user = _connection.user();  // The session outlives the view: it has both
 		_client.peer = {none, StringView{user.data(), static_cast<StringView::size_type>(user.size())}, true};
-		if (_metrics) {
-			_metrics->onHandshake(RequestTiming::Clock::now() - _startedAt);
+		if (metrics()) {
+			metrics()->onHandshake(RequestTiming::Clock::now() - _startedAt);
 		}
 	}
 	_client.name = PeerName{_connection.native()};
@@ -647,13 +585,13 @@ ClientSession::load(Text& text) const noexcept {
 
 bool
 ClientSession::hasRoomFor(Text const& text) noexcept {
-	auto& buffers = _shard->buffers();
+	auto& buffers = _shard.buffers();
 	auto const isInRest = text.size() > 0 || !text.records.empty() || _large.isActive();
 	if (isInRest || buffers.hasRoom()) {  // The memory of a part is only free again when the rest has come
 		return true;
 	}
 
-	if (_metrics) {
+	if (metrics()) {
 		_wantedAt = RequestTiming::Clock::now();
 	}
 	_waits = Waits::Room;
@@ -737,12 +675,12 @@ ClientSession::keep(Text& text) {
 void
 ClientSession::handleRequests(Text& text) {
 	while (!_isTerminated) {
-		if (_shard->buffers().isWaiting(*this)) {
+		if (_shard.buffers().isWaiting(*this)) {
 			return;
 		}
 
 		_waits = _isNamesWorkPending ? Waits::Names
-				: _jobCount >= _config->maxRequests ? Waits::Slot
+				: _jobCount >= config().maxRequests ? Waits::Slot
 				: Waits::Nothing;
 		if (_waits != Waits::Nothing) {
 			return;
@@ -785,7 +723,7 @@ ClientSession::nextRequest(Text& text) {
 		if (text.size() < styxe::headerSize()) {
 			return std::nullopt;
 		}
-		if (!isAttached() && _attachBy != TimePoint{} && _shard->now() >= _attachBy) {
+		if (!isAttached() && _attachBy != TimePoint{} && _shard.now() >= _attachBy) {
 			// Do not rely on the clock alone: a client that keeps sending requests has to attach too
 			end(makeError(SystemErrors::TIMEDOUT, "attach"));
 			return std::nullopt;
@@ -828,7 +766,7 @@ ClientSession::nextRequest(Text& text) {
 
 void
 ClientSession::measureArrival() noexcept {
-	if (!_metrics || _arrivedAt != RequestTiming::Clock::time_point{}) {
+	if (!metrics() || _arrivedAt != RequestTiming::Clock::time_point{}) {
 		return;
 	}
 
@@ -859,10 +797,10 @@ ClientSession::beginLarge(styxe::MessageHeader header, Text& text) {
 bool
 ClientSession::borrow(size_t size, LentBuffer& dest) {
 	if (_granted.empty() && !_isMemoryRefused) {
-		if (_metrics) {
+		if (metrics()) {
 			_wantedAt = RequestTiming::Clock::now();
 		}
-		_shard->buffers().take(size, *this);
+		_shard.buffers().take(size, *this);
 	}
 	if (_isMemoryRefused) {
 		end(makeError(GenericError::NOMEM, "buffer"));
@@ -898,7 +836,7 @@ ClientSession::whatToWaitFor(styxe::MessageHeader header, MemoryView payload) {
 
 	if (isAttached()) {
 		// Without memory for one more request, there is still the memory of those that are worked on
-		if (_jobCount > 0 && (!_shard->buffers().allowsMoreWork(MostForSmallRequest) || !hasSpareJob())) {
+		if (_jobCount > 0 && (!_shard.buffers().allowsMoreWork(MostForSmallRequest) || !hasSpareJob())) {
 			return Waits::Slot;
 		}
 	}
@@ -915,7 +853,7 @@ void
 ClientSession::handleRequest(Request const& request) {
 	auto const header = request.header;
 	auto timing = RequestTiming{};
-	if (_metrics) {
+	if (metrics()) {
 		timing.isMeasured = true;
 		timing.type = header.type;
 		timing.arrived = _arrivedAt;
@@ -926,7 +864,7 @@ ClientSession::handleRequest(Request const& request) {
 
 	auto job = std::unique_ptr<Job>{};
 	auto payload = request.payload;
-	if (!_large.isActive() && isAttached() && _shard->hasThreadsForFiles() && !usesNoNamesLater(header.type)) {
+	if (!_large.isActive() && isAttached() && _shard.hasThreadsForFiles() && !usesNoNamesLater(header.type)) {
 		job = takeJob();
 		job->request = obtain(payload.size());
 		copyTo(job->request.view(), payload);
@@ -1008,7 +946,7 @@ ClientSession::callHandler(Request const& request, MutableMemoryView output) {
 
 MemoryResource
 ClientSession::obtain(size_t size) {
-	auto maybeMemory = _shard->buffers().allocate(size);
+	auto maybeMemory = _shard.buffers().allocate(size);
 	if (!maybeMemory) {
 		throw std::bad_alloc{};	 // It ends this session, @see Shard::guarded
 	}
@@ -1018,9 +956,9 @@ ClientSession::obtain(size_t size) {
 
 bool
 ClientSession::hasSpareJob() {
-	auto& spare = _shard->spareJob();
+	auto& spare = _shard.spareJob();
 	if (!spare) {
-		auto maybeMemory = _shard->buffers().reserveForWork(sizeof(Job));
+		auto maybeMemory = _shard.buffers().reserveForWork(sizeof(Job));
 		if (!maybeMemory) {
 			return false;
 		}
@@ -1036,7 +974,7 @@ ClientSession::takeJob() {
 	if (!hasSpareJob()) {
 		throw std::bad_alloc{};
 	}
-	return mv(_shard->spareJob());
+	return mv(_shard.spareJob());
 }
 
 
@@ -1110,10 +1048,7 @@ ClientSession::startWork(std::unique_ptr<Job>&& newJob,
 void
 ClientSession::hand(Job& job) {
 	job.state = Job::State::Working;
-	if (!_shard->runFileWork(std::unique_ptr<Job>{&job})) {
-		_jobCount -= 1;
-		end(makeError(GenericError::AGAIN, "no threads for files"));
-	}
+	_shard.runFileWork(std::unique_ptr<Job>{&job});
 }
 
 
@@ -1242,7 +1177,7 @@ ClientSession::abandonWork(bool isEnd) noexcept {
 			current.session = nullptr;
 		} else {
 			if (current.state == Job::State::Done) {
-				_shard->finishEnded(current);
+				_shard.finishEnded(current);
 			}
 			drop(current);
 		}
@@ -1261,7 +1196,7 @@ ClientSession::abandonWork(bool isEnd) noexcept {
 
 MutableMemoryView
 ClientSession::answerSpace() {
-	auto& batch = _shard->batch();
+	auto& batch = _shard.batch();
 	if (batch.size + SmallMessageSize > Connection::SendSize || batch.reports.full()) {
 		flush();
 	}
@@ -1280,7 +1215,7 @@ ClientSession::answer(MemoryView response, styxe::Tag tag, RequestTiming const& 
 		copyTo(job.answer.view(), response);
 		enqueue(job, job.answer.view());
 	} else {
-		auto& batch = _shard->batch();
+		auto& batch = _shard.batch();
 		batch.size += response.size();
 		if (timing.isMeasured) {
 			[[maybe_unused]] auto const added = batch.reports.push_back(  // answerSpace has left room
@@ -1294,7 +1229,7 @@ ClientSession::answer(MemoryView response, styxe::Tag tag, RequestTiming const& 
 
 void
 ClientSession::answerWith(Job& job, MemoryView response) {
-	auto const& batch = _shard->batch();
+	auto const& batch = _shard.batch();
 	auto const isInBatch = response.dataAddress() == batch.memory + batch.size;
 	auto const isPiped = job.work && job.work->piped;
 	auto const isSmall = response.size() <= SmallMessageSize && !isPiped;
@@ -1399,18 +1334,18 @@ ClientSession::flush() {
 	if (_isTerminated) {
 		return;
 	}
-	auto& batch = _shard->batch();
+	auto& batch = _shard.batch();
 	if (batch.owner != this || batch.size == 0) {
 		return;
 	}
 
 	auto const sent = _connection.send(batch.view(), log());
-	if (!sent.error && _metrics && !batch.reports.empty()) {
+	if (!sent.error && metrics() && !batch.reports.empty()) {
 		auto const now = RequestTiming::Clock::now();
 		for (auto& answered : batch.reports) {
 			answered.report.total = now - answered.arrived;
 			answered.report.sending = now - answered.ready;
-			_metrics->onRequest(answered.report);
+			metrics()->onRequest(answered.report);
 		}
 	}
 	auto const left = sent.left;  // A copy of what is in the batch, or in memory of the listener
@@ -1437,8 +1372,8 @@ ClientSession::keepUnsent(MemoryView left) {
 
 void
 ClientSession::limitSending() noexcept {
-	auto const limit = _config->requestTimeout;
-	_sendBy = limit == Timeout{0} ? TimePoint{} : _shard->now() + limit;
+	auto const limit = config().requestTimeout;
+	_sendBy = limit == Timeout{0} ? TimePoint{} : _shard.now() + limit;
 }
 
 
@@ -1489,7 +1424,7 @@ ClientSession::sendAnswer(Job& job) {
 		// A large one waits for its turn, without a limit: it is not the client who takes time. @see SendGate
 		auto const isLarge = isPiped || job.response.size() > SmallMessageSize;
 		if (isLarge && _connection.isRemote() && !_hasSendTurn) {
-			if (_shard->gate().isWaiting(*this) || !_shard->gate().enter(*this)) {
+			if (_shard.gate().isWaiting(*this) || !_shard.gate().enter(*this)) {
 				return false;
 			}
 			_hasSendTurn = true;
@@ -1510,7 +1445,7 @@ ClientSession::sendAnswer(Job& job) {
 	}
 
 	if (_connection.isDirect()) {
-		if (_shard->hasThreadsToSend() && (isPiped || job.response.size() >= MinPipedSize)) {
+		if (_shard.hasThreadsToSend() && (isPiped || job.response.size() >= MinPipedSize)) {
 			sendOnThread(job);
 			return false;
 		}
@@ -1525,8 +1460,8 @@ ClientSession::sendAnswer(Job& job) {
 		}
 	}
 #if defined(APSIO_WITH_TLS)
-	if (!_connection.isDirect() && _shard->hasThreadsToSend() && job.response.size() - job.sentSize >= MinPipedSize) {
-		job.sealer = _shard->takeSealer();
+	if (!_connection.isDirect() && _shard.hasThreadsToSend() && job.response.size() - job.sentSize >= MinPipedSize) {
+		job.sealer = _shard.takeSealer();
 		if (job.sealer) {
 			sendOnThread(job);
 			return false;
@@ -1568,12 +1503,7 @@ void
 ClientSession::sendOnThread(Job& job) {
 	job.sender = self();
 	_isThreadSending = true;
-	if (!_shard->runSend(std::unique_ptr<Job>{&job})) {
-		_isThreadSending = false;
-		_firstToSend = nullptr;	 // The job is gone. The others are found by the list of all
-		_jobCount -= 1;
-		end(makeError(GenericError::AGAIN, "no threads to send"));
-	}
+	_shard.runSend(std::unique_ptr<Job>{&job});
 }
 
 
@@ -1588,14 +1518,14 @@ ClientSession::onAnswerSent() {
 	_isBusy = true;
 	if (_hasSendTurn) {
 		_hasSendTurn = false;
-		_shard->gate().onWritten(*this);
+		_shard.gate().onWritten(*this);
 	}
-	if (_metrics && job.timing.isMeasured) {
+	if (metrics() && job.timing.isMeasured) {
 		auto const now = RequestTiming::Clock::now();
 		auto report = reportOf(job.timing, job.response);
 		report.total = now - job.timing.arrived;
 		report.sending = now - job.timing.ready;
-		_metrics->onRequest(report);
+		metrics()->onRequest(report);
 	}
 	drop(job);
 }
@@ -1621,7 +1551,7 @@ ClientSession::maxMessageSize() const noexcept {
 		return handler->parser().maxMessageSize();
 	}
 
-	return std::min(_config->maxMessageSize, Server::BaseConfig::InitialMessageSize);
+	return std::min(config().maxMessageSize, Server::BaseConfig::InitialMessageSize);
 }
 
 
@@ -1632,7 +1562,7 @@ ClientSession::largestRequest() const noexcept {
 		return size;
 	}
 
-	auto const maxProof = size_t{_config->maxExchangeSize} + MaxFixedPart;
+	auto const maxProof = size_t{config().maxExchangeSize} + MaxFixedPart;
 	return std::min(size, std::max<size_t>(SmallMessageSize, maxProof));
 }
 
@@ -1716,7 +1646,7 @@ ClientSession::prepareForLarge() noexcept {
 std::optional<PipedData>
 ClientSession::takePipe(size_t size) noexcept {
 	// If the library encrypts, it needs the data in memory
-	return size >= MinPipedSize && prepareForLarge() ? _server.pipes().take() : std::nullopt;
+	return size >= MinPipedSize && prepareForLarge() ? _shard.pipes().take() : std::nullopt;
 }
 
 
@@ -1734,7 +1664,7 @@ ClientSession::updateInterest(Event const& event) noexcept {
 	if (!wanted.read && !wanted.write && event.isHungUp) {
 		// That would be reported again and again. Requests that have arrived are still handled
 		if (_isRegistered) {
-			_shard->reactor().remove(socket);
+			_shard.reactor().remove(socket);
 			_isRegistered = false;
 		}
 		return;
@@ -1745,12 +1675,12 @@ ClientSession::updateInterest(Event const& event) noexcept {
 		if (!wanted.read && !wanted.write) {
 			return;
 		}
-		ec = _shard->reactor().add(socket, handle, wanted);
+		ec = _shard.reactor().add(socket, handle, wanted);
 		_isRegistered = !ec;
 	} else {
 		auto const isInTheWay = _registered.read && !wanted.read && event.isReadable;
 		if ((wanted.read && !_registered.read) || wanted.write != _registered.write || isInTheWay) {
-			ec = _shard->reactor().change(socket, handle, wanted);
+			ec = _shard.reactor().change(socket, handle, wanted);
 		} else {
 			return;
 		}
@@ -1768,14 +1698,14 @@ ClientSession::updateLimits() noexcept {
 		return;
 	}
 
-	auto const now = _shard->now();
+	auto const now = _shard.now();
 	auto const after = [now](Timeout timeout) noexcept {
 		return timeout == Timeout{0} ? TimePoint{} : now + timeout;
 	};
 	if (isAttached()) {
 		_attachBy = {};
 	} else if (_attachBy == TimePoint{}) {
-		_attachBy = after(_config->authTimeout);
+		_attachBy = after(config().authTimeout);
 	}
 
 	auto const isInRest = _large.isActive() || _kept.size > 0;
@@ -1791,26 +1721,26 @@ ClientSession::updateLimits() noexcept {
 		break;
 	case Expects::Handshake:
 		if (isNew) {
-			_receiveBy = after(_config->requestTimeout);
+			_receiveBy = after(config().requestTimeout);
 		}
 		break;
 	case Expects::Request:
 		if (isNew) {  // A client that waits for a response is not idle
 			auto const isIdle = _jobCount == 0 && !isSendBlocked();
-			_receiveBy = after(!isAttached() ? _config->requestTimeout
-							   : isIdle ? _config->idleTimeout : Timeout{0});
+			_receiveBy = after(!isAttached() ? config().requestTimeout
+							   : isIdle ? config().idleTimeout : Timeout{0});
 		}
 		break;
 	case Expects::Rest:
 		if (isNew) {
 			_restSince = now;
 			_restSize = 0;
-			_receiveBy = after(isAttached() ? _config->stallTimeout : _config->requestTimeout);
-		} else if (_hasProgress && isAttached() && _config->stallTimeout != Timeout{0}) {
+			_receiveBy = after(isAttached() ? config().stallTimeout : config().requestTimeout);
+		} else if (_hasProgress && isAttached() && config().stallTimeout != Timeout{0}) {
 			// More time, unless all of it together comes too slowly
 			auto const atMinRate = _restSince
 					+ std::chrono::milliseconds{_restSize * 1000 / Server::BaseConfig::MinRequestRate};
-			_receiveBy = std::max(_receiveBy, std::min(now, atMinRate) + _config->stallTimeout);
+			_receiveBy = std::max(_receiveBy, std::min(now, atMinRate) + config().stallTimeout);
 		}
 		break;
 	}
@@ -1828,6 +1758,6 @@ ClientSession::setClock() noexcept {
 		}
 	}
 	if (earliest != TimePoint{}) {
-		_shard->clock().set(*this, earliest);
+		_shard.clock().set(*this, earliest);
 	}
 }

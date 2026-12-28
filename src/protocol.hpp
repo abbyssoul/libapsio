@@ -180,7 +180,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
 						   styxe::Fid fid, kasofs::INode::Id id,
-						   LockTable& locks, std::shared_ptr<ChangeHub> const& changes,
+						   LockTable& locks, ChangeHub& changes,
 						   UnauthenticatedSessionHandler&& handler)
 		: UnauthenticatedSessionHandler{Solace::mv(handler)}
 		, _vfs{vfs}
@@ -189,7 +189,6 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		, _treeHold{vfs.hold(id)}
 		, _locks{locks}
 		, _lockSession{locks.newSession()}
-		, _attachment{changes->attach()}
 		, _feed{tellsChanges() ? std::make_unique<ChangeFeed>(changes, vfs, user) : nullptr}
 	{
 		hashFid(fid, FidEntry{id, id, kasofs::NoLink});
@@ -309,7 +308,6 @@ private:
 	// Cache
 	std::unordered_map<styxe::Fid, HeldEntry>		_fidToEntry;
 
-	ChangeHub::Attachment							_attachment;
 	std::unique_ptr<ChangeFeed>						_feed;
 	std::optional<styxe::Fid>						_changesFid;
 };
@@ -422,7 +420,7 @@ protected:
 
 /// What a request is handled with, besides the state of its session.
 struct RequestEnvironment {
-	Server&						server;
+	Shard&						shard;
 	Auth::Policy const&			authPolicy;
 	Server::BaseConfig const&	config;
 	ClientRecord&				client;

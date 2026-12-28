@@ -18,10 +18,12 @@
  *	@file test/test_server.cpp
  *	@brief		Test suit for apsio::Server
  ******************************************************************************/
-#include <apsio/simpleServer.hpp>    // Class being tested.
+#include <apsio/server.hpp>    // Class being tested.
 
 #include "listener.hpp"
+#include "recordedLog.hpp"
 #include "tempDirectory.hpp"
+#include "testServer.hpp"
 
 #include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
@@ -30,10 +32,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -53,7 +57,7 @@ bool isPresent(std::string const& path) {
 }
 
 
-struct TestServer: public ::testing::Test {
+struct TestEndpoints : public ::testing::Test {
 
 	void SetUp() override {
 		_baseMem = _memManager.size();
@@ -71,7 +75,7 @@ protected:
 
 	TempDirectory		_directory;
 	std::string			_path;
-	asio::io_context	_iocontext;
+	TestLoop			_iocontext;
 	kasofs::User		_owner{0, 0};
 	kasofs::Vfs			_vfs{_owner, kasofs::FilePermissions{0666}};
 
@@ -84,39 +88,34 @@ protected:
 
 
 
-TEST_F(TestServer, listeningOnNoAddressFails) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, listeningOnNoAddressFails) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 
 	Server::Config config;
 
 	DialString invalidEndpoint;
-	auto maybeListeners = server.listen(invalidEndpoint, mv(config));
-	EXPECT_TRUE(maybeListeners.isError());
+	auto const isListening = server.listen(invalidEndpoint, mv(config));
+	EXPECT_TRUE(isListening.isError());
 }
 
 
-TEST_F(TestServer, callingListenMoreThenOnceIsOk) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, callingListenMoreThenOnceIsOk) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 
 	EXPECT_TRUE(server.listen(unixEndpoint("socket"), Server::Config{}).isOk());
 	EXPECT_TRUE(server.listen(DialString{kProtocolTCP, "127.0.0.1", "0"}, Server::Config{}).isOk());
 }
 
 
-TEST_F(TestServer, emptyAuthPolicyDenyAll) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
-
-	auto maybeListener = server.listen(unixEndpoint("socket"), Server::Config{});
-	ASSERT_TRUE(maybeListener.isOk());
-	auto& listener = *maybeListener;
-
-	auto& policy = listener->authPolicy()->findAuthStrategyFor({"root", "somewhere"});
-	EXPECT_TRUE(policy.authenticate({"root", none, "somewhere", {}}).isError());
+TEST_F(TestEndpoints, emptyAuthPolicyDenyAll) {
+	auto policy = Auth::Policy{};
+	auto& strategy = policy.findAuthStrategyFor({"root", "somewhere"});
+	EXPECT_TRUE(strategy.authenticate({"root", none, "somewhere", {}}).isError());
 }
 
 
-TEST_F(TestServer, socketInUseIsNotTakenOver) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, socketInUseIsNotTakenOver) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	auto maybeFirst = server.listen(unixEndpoint("socket"), Server::Config{});
 	ASSERT_TRUE(maybeFirst.isOk());
 
@@ -130,18 +129,18 @@ TEST_F(TestServer, socketInUseIsNotTakenOver) {
 }
 
 
-TEST_F(TestServer, existingFileIsNotRemoved) {
+TEST_F(TestEndpoints, existingFileIsNotRemoved) {
 	auto const path = _directory.file("precious");
 	std::ofstream{path} << "data";
 
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	EXPECT_TRUE(server.listen(unixEndpoint("precious"), Server::Config{}).isError());
 	server.terminate();
 	EXPECT_TRUE(std::filesystem::is_regular_file(path));
 }
 
 
-TEST_F(TestServer, portOfStoppedServerCanBeUsedAgain) {
+TEST_F(TestEndpoints, portOfStoppedServerCanBeUsedAgain) {
 	auto const localhost = asio::ip::address_v4::loopback();
 	uint16 port = 0;
 	{
@@ -159,7 +158,7 @@ TEST_F(TestServer, portOfStoppedServerCanBeUsedAgain) {
 
 	auto const service = std::to_string(uint32{port});
 	auto const endpoint = DialString{kProtocolTCP, "127.0.0.1", StringView{service.c_str()}};
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	auto maybeListener = server.listen(endpoint, Server::Config{});
 	EXPECT_TRUE(maybeListener.isOk());
 
@@ -168,33 +167,34 @@ TEST_F(TestServer, portOfStoppedServerCanBeUsedAgain) {
 }
 
 
-TEST_F(TestServer, terminatedListenerRemovesItsSocket) {
+TEST_F(TestEndpoints, endedServerRemovesItsSocket) {
 	auto const path = _directory.file("socket");
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
 	{
-		auto maybeListener = server.listen(unixEndpoint("socket"), Server::Config{});
-		ASSERT_TRUE(maybeListener.isOk());
+		auto server = TestServer{_iocontext, _vfs, _memManager};
+		ASSERT_TRUE(server.listen(unixEndpoint("socket"), Server::Config{}).isOk());
 		EXPECT_TRUE(isPresent(path));
-		EXPECT_TRUE((*maybeListener)->terminate().isOk());
+		server.terminate();
+		EXPECT_FALSE(isPresent(path));
+		EXPECT_TRUE(server.listen(unixEndpoint("socket"), Server::Config{}).isError());
 		EXPECT_FALSE(isPresent(path));
 	}
 
-	// The address can be used again. A file that takes the socket's place is not the listener's to remove.
-	auto maybeListener = server.listen(unixEndpoint("socket"), Server::Config{});
-	ASSERT_TRUE(maybeListener.isOk());
+	// The address can be used again. A file that takes the socket's place is not the server's to remove.
+	auto server = TestServer{_iocontext, _vfs, _memManager};
+	ASSERT_TRUE(server.listen(unixEndpoint("socket"), Server::Config{}).isOk());
 	std::filesystem::rename(path, _directory.file("moved"));  // Keeps the inode, so that it can not be reused
 	std::ofstream{path} << "data";
-	EXPECT_TRUE((*maybeListener)->terminate().isOk());
+	server.terminate();
 	EXPECT_TRUE(isPresent(path));
 }
 
 
 #ifndef _WIN32  // Sockets can not be inherited there
 
-TEST_F(TestServer, inheritedSocketIsUsed) {
+TEST_F(TestEndpoints, inheritedSocketIsUsed) {
 	auto const path = _directory.file("inherited");
 	auto inherited = asio::local::stream_protocol::acceptor{_iocontext, {path}};
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	Server::Config config;
 	config.inheritedSocket = inherited.native_handle();
 	auto maybeListener = server.listen(unixEndpoint("inherited"), mv(config));
@@ -208,14 +208,13 @@ TEST_F(TestServer, inheritedSocketIsUsed) {
 	asio::async_read(client, asio::dynamic_buffer(data), [&](asio::error_code const& ec, size_t) {
 		isEnded = (ec == asio::error::eof);
 	});
-	_iocontext.restart();
-	for (int i = 0; i < 100 && !isEnded; ++i) {
+	for (int i = 0; i < 1000 && !isEnded; ++i) {
 		_iocontext.run_one_for(std::chrono::milliseconds{10});
 	}
 	EXPECT_TRUE(isEnded);
 
 	// The socket belongs to someone else, who can go on using it
-	EXPECT_TRUE((*maybeListener)->terminate().isOk());
+	server.terminate();
 	EXPECT_TRUE(isPresent(path));
 	asio::error_code ec;
 	asio::local::stream_protocol::socket{_iocontext}.connect({path}, ec);
@@ -224,36 +223,27 @@ TEST_F(TestServer, inheritedSocketIsUsed) {
 
 #if defined(__linux__) && !defined(APSIO_ASIO_REACTOR)  // Asio does not tell of the end
 
-TEST_F(TestServer, inheritedSocketThatEndsIsNotTriedAllTheTime) {
-	struct ErrorCounter final : public Observer {
-		void onError(DialString, Error) override { errors += 1; }
-		void onSessionAccepted(DialString, std::shared_ptr<Session>) override {}
-		void onSessionTerminated(std::shared_ptr<Session>) override {}
-
-		int errors{0};
-	};
-
+TEST_F(TestEndpoints, inheritedSocketThatEndsIsNotTriedAllTheTime) {
 	auto inherited = asio::local::stream_protocol::acceptor{_iocontext, {_directory.file("inherited")}};
-	auto observer = ErrorCounter{};
-	auto server = Server{_iocontext, _vfs, _memManager};
+	auto log = RecordedLog{};
+	auto server = TestServer{_iocontext, _vfs, _memManager, {}, &log};
 	Server::Config config;
 	config.inheritedSocket = inherited.native_handle();
-	auto maybeListener = server.listen(unixEndpoint("inherited"), mv(config), observer);
+	auto maybeListener = server.listen(unixEndpoint("inherited"), mv(config));
 	ASSERT_TRUE(maybeListener.isOk());
 
 	// Whoever else has the socket can do this. The system reports it for as long as anybody asks
 	ASSERT_EQ(0, ::shutdown(inherited.native_handle(), SHUT_RDWR));
-	_iocontext.restart();
 	_iocontext.run_for(std::chrono::milliseconds{300});
-	EXPECT_LE(1, observer.errors);
-	EXPECT_GE(6, observer.errors);  // After 10 ms, then 20 ms, and so on
-	EXPECT_TRUE((*maybeListener)->terminate().isOk());
+	auto const errors = std::ranges::count_if(log.lines, [](auto const& line) { return line.first <= LogLevel::Warning; });
+	EXPECT_LE(1, errors);
+	EXPECT_GE(6, errors);  // After 10 ms, then 20 ms, and so on
 }
 
 #endif
 
-TEST_F(TestServer, inheritedSocketHasToListen) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, inheritedSocketHasToListen) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	auto const isListening = [&](AtomValue protocol, int descriptor) {
 		Server::Config config;
 		config.inheritedSocket = descriptor;
@@ -277,8 +267,8 @@ TEST_F(TestServer, inheritedSocketHasToListen) {
 #endif  // _WIN32
 
 
-TEST_F(TestServer, invalidEndpointsFail) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, invalidEndpointsFail) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	auto const isListening = [&server](DialString endpoint) {
 		return server.listen(endpoint, Server::Config{}).isOk();
 	};
@@ -296,7 +286,7 @@ TEST_F(TestServer, invalidEndpointsFail) {
 }
 
 
-TEST_F(TestServer, portIsParsedWithinItsView) {
+TEST_F(TestEndpoints, portIsParsedWithinItsView) {
 	// The view ends before the text does
 	auto const port = impl::parsePort(StringView{"56401", 4});
 	ASSERT_TRUE(port.isOk());
@@ -305,8 +295,8 @@ TEST_F(TestServer, portIsParsedWithinItsView) {
 }
 
 
-TEST_F(TestServer, messageSizeOutOfRangeFails) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, messageSizeOutOfRangeFails) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	Server::Config config;
 	config.maxMessageSize = Server::BaseConfig::MinMessageSize - 1;
 	EXPECT_TRUE(server.listen(unixEndpoint("socket"), mv(config)).isError());
@@ -317,8 +307,8 @@ TEST_F(TestServer, messageSizeOutOfRangeFails) {
 }
 
 
-TEST_F(TestServer, manyClientsCanWaitToBeAccepted) {
-	auto server = SimpleServer{_iocontext, _vfs, _memManager};
+TEST_F(TestEndpoints, manyClientsCanWaitToBeAccepted) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
 	auto config = Server::Config{};
 	config.maxConnections = 200;
 	ASSERT_TRUE(server.listen(unixEndpoint("socket"), mv(config)).isOk());
@@ -335,7 +325,7 @@ TEST_F(TestServer, manyClientsCanWaitToBeAccepted) {
 }
 
 
-TEST_F(TestServer, goneClientsAreNoticed) {
+TEST_F(TestEndpoints, goneClientsAreNoticed) {
 	auto acceptor = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
 	auto client = asio::ip::tcp::socket{_iocontext};
 	client.connect(acceptor.local_endpoint());
@@ -358,28 +348,134 @@ TEST_F(TestServer, goneClientsAreNoticed) {
 }
 
 
-TEST_F(TestServer, endedSessionsAreForgotten) {
-	using List = impl::SessionList<int>;
-	auto const levels = std::make_shared<impl::Levels>();
-	auto list = std::make_shared<List>(levels);
-	auto const first = std::make_shared<int>(1);
-	auto const second = std::make_shared<int>(2);
-	auto firstEntry = std::make_shared<List::Entry>(list);
-	auto secondEntry = std::make_shared<List::Entry>(list);
-	auto unusedEntry = std::make_shared<List::Entry>(list);
-	firstEntry->setSession(first);
-	secondEntry->setSession(second);
-	EXPECT_EQ(3U, list->size());
-	EXPECT_EQ(3U, levels->sessions);
-	EXPECT_EQ((std::vector<std::shared_ptr<int>>{first, second}), list->hold());
+TEST_F(TestEndpoints, endedSessionsAreForgotten) {
+	using Local = asio::local::stream_protocol;
 
-	unusedEntry.reset();
-	firstEntry.reset();  // The session has ended, although somebody keeps it
-	EXPECT_EQ(1U, list->size());
-	EXPECT_EQ((std::vector<std::shared_ptr<int>>{second}), list->hold());
-	EXPECT_EQ(0, first.use_count() - 1);
+	auto server = TestServer{_iocontext, _vfs, _memManager};
+	auto config = Server::Config{};
+	config.maxConnections = 2;
+	ASSERT_TRUE(server.listen(unixEndpoint("socket"), mv(config)).isOk());
 
-	list.reset();  // The listener goes first
-	secondEntry.reset();
-	EXPECT_EQ(0U, levels->sessions);
+	for (int i = 0; i < 3; ++i) {  // There is a place for the next ones each time
+		std::vector<Local::socket> clients;
+		for (size_t count : {1, 2, 2}) {
+			clients.emplace_back(_iocontext).connect({_path});
+			_iocontext.run_for(std::chrono::milliseconds{20});
+			EXPECT_EQ(count, server.takeStats().sessions) << i;
+		}
+
+		clients.clear();
+		_iocontext.run_for(std::chrono::milliseconds{20});
+		EXPECT_EQ(0U, server.takeStats().sessions);
+	}
+}
+
+
+/// Notes in which order tasks ran, and where.
+struct Note final : public Task {
+	Note(std::vector<int>& notes, int number) noexcept
+		: _notes{notes}
+		, _number{number}
+	{}
+
+	void run() noexcept override {
+		_notes.push_back(_number);
+		thread = std::this_thread::get_id();
+	}
+
+	std::thread::id		thread{};
+
+private:
+	std::vector<int>&	_notes;
+	int					_number;
+};
+
+
+TEST_F(TestEndpoints, tasksRunInOrderOnTheThreadOfTheServer) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
+	std::vector<int> notes;
+	auto first = Note{notes, 1};
+	auto second = Note{notes, 2};
+	auto third = Note{notes, 3};
+	server->post(first);
+	EXPECT_TRUE(notes.empty());
+	auto other = std::thread{[&] {
+		server->post(second);
+		server->post(third);
+	}};
+	other.join();
+	EXPECT_TRUE(server->turn(std::chrono::milliseconds{0}));
+	EXPECT_EQ((std::vector{1, 2, 3}), notes);
+	EXPECT_EQ(std::this_thread::get_id(), second.thread);
+
+	server.terminate();
+	server->post(first);
+	EXPECT_FALSE(server->turn(std::chrono::milliseconds{0}));
+	EXPECT_EQ(3U, notes.size());
+}
+
+
+/// Posts itself again.
+struct Busy final : public Task {
+	explicit Busy(Server& server) noexcept
+		: _server{server}
+	{}
+
+	void run() noexcept override {
+		count += 1;
+		_server.post(*this);
+	}
+
+	int		count{0};
+
+private:
+	Server&	_server;
+};
+
+
+TEST_F(TestEndpoints, tasksDoNotKeepTheServerFromItsWork) {
+	auto server = TestServer{_iocontext, _vfs, _memManager};
+	ASSERT_TRUE(server.listen(unixEndpoint("socket"), Server::Config{}).isOk());
+	auto busy = Busy{*server};
+	server->post(busy);
+	auto client = asio::local::stream_protocol::socket{_iocontext};
+	client.connect({_path});
+	_iocontext.run_for(std::chrono::milliseconds{20});
+	EXPECT_LT(1, busy.count);
+	EXPECT_EQ(1U, server.takeStats().sessions);
+}
+
+
+TEST_F(TestEndpoints, serverIsStoppedByAnotherThread) {
+	for (int i = 0; i < 100; ++i) {
+		auto maybeServer = Server::make(_vfs, _memManager);
+		ASSERT_TRUE(maybeServer.isOk());
+		auto const server = maybeServer.moveResult();
+		ASSERT_TRUE(server->listen(unixEndpoint("socket"), Server::Config{}).isOk());
+		auto client = asio::local::stream_protocol::socket{_iocontext};
+		client.connect({_path});
+
+		auto thread = std::thread{[&] { server->run(); }};
+		if (i % 2 == 0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		}
+		server->stop();
+		server->stop();
+		thread.join();
+		EXPECT_EQ(0U, server->takeStats().sessions);
+		EXPECT_FALSE(isPresent(_path));
+		server->run();	// It is over at once
+	}
+}
+
+
+TEST_F(TestEndpoints, turnsWaitNoLongerThanToldTo) {
+	using Clock = std::chrono::steady_clock;
+
+	auto server = TestServer{_iocontext, _vfs, _memManager};
+	auto const start = Clock::now();
+	while (Clock::now() < start + std::chrono::milliseconds{30}) {
+		EXPECT_TRUE(server->turn(std::chrono::milliseconds{30}));
+	}
+	EXPECT_GT(start + std::chrono::seconds{5}, Clock::now());
 }

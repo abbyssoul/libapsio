@@ -19,12 +19,15 @@
  ******************************************************************************/
 #include "buffers.hpp"  // Class being tested
 
+#include "wakeable.hpp"
+
 #include <gtest/gtest.h>
 
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>  // std::exchange
 #include <vector>
 
 
@@ -37,7 +40,7 @@ namespace {
 
 constexpr BufferPool::size_type Step = BufferPool::SizeStep;
 
-struct TestBuffers : public ::testing::Test, public TurnHost::Runner {
+struct TestBuffers : public ::testing::Test, public Wakeable {
 	struct Request final : BufferPool::Receiver {
 		Request(TestBuffers& test, char name) noexcept
 			: _test{test}
@@ -58,21 +61,22 @@ struct TestBuffers : public ::testing::Test, public TurnHost::Runner {
 		char		 _name;
 	};
 
-	TestBuffers() { _host.setRunner(this); }
-
 	/// Ask for a buffer. What comes of it is added to 'events'.
 	void take(BufferPool::size_type size, char name) { _pool->take(size, requests.emplace_back(*this, name)); }
 
-	void onTurn() override {
-		if (_pool) {
+	void wake() noexcept override { _isWoken = true; }
+
+	/// Do what a server does once it was woken.
+	void
+	work() {
+		while (std::exchange(_isWoken, false) && _pool) {
 			_pool->deliver();
 		}
 	}
 
 	MemoryManager				memory{16 * Step};  // 14 of them can be lent
-	asio::io_context			iocontext;
-	TurnHost					_host{iocontext};
-	std::shared_ptr<BufferPool>	_pool{std::make_shared<BufferPool>(_host, memory)};
+	bool						_isWoken{false};
+	std::shared_ptr<BufferPool>	_pool{std::make_shared<BufferPool>(*this, memory)};
 	std::deque<Request>			requests;  //!< They leave the line when they are destroyed
 	std::vector<LentBuffer>		buffers;
 	std::string					events;
@@ -133,18 +137,16 @@ TEST_F(TestBuffers, areGivenInTheOrderOfRequests) {
 	take(8 * Step, 'b');
 	take(1, 'c');  // There would be memory for it, but others came first
 	take(8 * Step, 'd');
-	iocontext.poll();
+	work();
 	EXPECT_EQ("a", events);
 
 	buffers.clear();
 	EXPECT_EQ("a", events);  // Not in the middle of that
-	iocontext.restart();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("abc", events);
 
 	buffers.clear();
-	iocontext.restart();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("abcd", events);
 }
 
@@ -154,7 +156,7 @@ TEST_F(TestBuffers, whoAsksLaterDoesNotOvertake) {
 	buffers.clear();
 	take(Step, 'c');  // Before the first one is served
 	EXPECT_EQ("a", events);
-	iocontext.poll();
+	work();
 	EXPECT_EQ("abc", events);
 }
 
@@ -165,7 +167,7 @@ TEST_F(TestBuffers, aReceiverWaitsForOneAtATime) {
 	EXPECT_ANY_THROW(_pool->take(Step, receiver));
 
 	buffers.clear();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("ab", events);
 	_pool->take(Step, receiver);  // Its turn is over, so it can ask again
 	EXPECT_EQ("abb", events);
@@ -194,12 +196,11 @@ TEST_F(TestBuffers, aReceiverCanWaitAgainWhenItIsCalled) {
 	_pool->take(14 * Step, again);
 	take(14 * Step, 'b');
 	buffers.clear();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("axb", events);
 
 	buffers.clear();
-	iocontext.restart();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("axbx", events);
 }
 
@@ -223,7 +224,7 @@ TEST_F(TestBuffers, someMemoryIsLeftForNewSessions) {
 	take(7 * Step, 'a');
 	take(7 * Step, 'b');
 	take(1, 'c');
-	iocontext.poll();
+	work();
 	EXPECT_EQ("ab", events);
 	EXPECT_TRUE(_pool->allocate(2 * Step).isOk());
 }
@@ -236,13 +237,13 @@ TEST_F(TestBuffers, nobodyWaitsForWhatCanNotBe) {
 	take(17 * Step, 'c');
 	take(8 * Step, 'd');
 	buffers.clear();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("a!bc!d", events);
 }
 
 TEST_F(TestBuffers, notMoreIsKeptThanTheLimit) {
 	auto large = MemoryManager{4 * BufferPool::MaxIdleSize};
-	_pool = std::make_shared<BufferPool>(_host, large);
+	_pool = std::make_shared<BufferPool>(*this, large);
 	take(BufferPool::MaxIdleSize, 'a');
 	take(BufferPool::MaxIdleSize, 'b');
 	buffers.clear();
@@ -258,7 +259,7 @@ TEST_F(TestBuffers, canOutliveTheirPool) {
 	EXPECT_EQ(Step, memory.size());
 	buffers.clear();
 	EXPECT_EQ(0U, memory.size());
-	iocontext.poll();
+	work();
 	EXPECT_EQ("a", events);
 }
 
@@ -267,7 +268,7 @@ TEST_F(TestBuffers, canGoWhileSomebodyWaits) {
 	take(Step, 'b');
 	buffers.clear();
 	_pool.reset();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("a", events);
 	EXPECT_EQ(0U, memory.size());
 }
@@ -282,7 +283,7 @@ TEST_F(TestBuffers, whoLeavesIsNotServed) {
 	EXPECT_EQ(1U, _pool->takeWaiting().now);
 
 	buffers.clear();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("ac", events);
 }
 
@@ -308,12 +309,11 @@ TEST_F(TestBuffers, sessionsThatEndMakeRoomForMessages) {
 	auto reserved = std::make_optional(maybeReserved.moveResult());
 	take(4 * Step, 'a');
 	take(4 * Step, 'b');
-	iocontext.poll();
+	work();
 	EXPECT_EQ("a", events);
 
 	reserved.reset();
-	iocontext.restart();
-	iocontext.poll();
+	work();
 	EXPECT_EQ("ab", events);
 }
 

@@ -22,6 +22,7 @@
 #include "hostUser.hpp"
 #include "smallServer.hpp"
 #include "tempDirectory.hpp"
+#include "threadPool.hpp"
 #if defined(APSIO_WITH_TLS)
 #include "testPki.hpp"
 #endif
@@ -32,8 +33,6 @@
 #include <kasofs/extras/ramfsDriver.hpp>
 
 #include <asio/ip/tcp.hpp>
-#include <asio/post.hpp>
-#include <asio/thread_pool.hpp>
 
 #if defined(APSIO_WITH_TLS)
 #include <openssl/ssl.h>
@@ -247,13 +246,15 @@ struct TestServer {
 
 		_thread = JoiningThread{std::thread{[this]() {
 			try {
-				_iocontext.run();
+				_server->run();
 			} catch (std::exception const&) {
 				failAllocation	  = false;
 				failingAllocation = 0;
 				hasFailed		  = true;
-				_server.terminate();  // So that the clients do not wait
+				_server->stop();
+				_server->run();	 // So that the clients do not wait
 			}
+			_hasEnded = true;
 		}}};
 		return true;
 	}
@@ -287,36 +288,36 @@ struct TestServer {
 	}
 
 	void reloadCredentials() {
-		onThread([this]() { _listener->reloadCredentials(); });
+		onThread([this]() { _server->reloadCredentials(); });
 	}
 
 	/// End all sessions, and refuse one more client meanwhile.
 	void shedClients() {
 		onThread([this]() {
-			_server.refuseClients(true);
-			_listener->shedClients(1000);
+			_server->refuseClients(true);
+			_server->shedClients(1000);
 		});
 		try {
 			connect()->open("file");
 		} catch (std::exception const&) {
 			// It is refused
 		}
-		onThread([this]() { _server.refuseClients(false); });
+		onThread([this]() { _server->refuseClients(false); });
 	}
 
 	/// End the server. False if something keeps it busy.
 	bool stop() {
-		onThread([this]() {
-			_listener.reset();
-			_server.terminate();
-		});
-		for (int i = 0; i < 300 && !hasFailed && !_iocontext.stopped(); ++i) {
+		_server->stop();
+		for (int i = 0; i < 300 && !_hasEnded; ++i) {
 			std::this_thread::sleep_for(std::chrono::milliseconds{10});
 		}
-		auto const isOver = _iocontext.stopped();
-		_iocontext.stop();
+		if (!_hasEnded) {  // Nothing can be freed while it works
+			std::printf("%s: the server does not end\n", nameOf(_route));
+			std::fflush(stdout);
+			std::_Exit(EXIT_FAILURE);
+		}
 		_thread.join();
-		return isOver;
+		return true;
 	}
 
 	Environment const& environment() const noexcept { return _environment; }
@@ -324,18 +325,23 @@ struct TestServer {
 	std::atomic<bool> hasFailed{false};
 
 private:
-	using MaybeListener = apsio::Result<std::shared_ptr<apsio::Server::ConnectionListener>>;
-
-	MaybeListener listenAt(std::string const& address, apsio::Server::Config&& config) {
+	bool listenAt(std::string const& address, apsio::Server::Config&& config) {
 		auto rules =
 			makeArrayOf<apsio::Auth::Policy::ACL>(apsio::Auth::Policy::ACL{{"*", "*"}, std::make_unique<AnyoneIsMe>()});
 		config.authPolicy	  = apsio::Auth::Policy{rules.moveResult()};
 		config.newFileKind	  = apsio::Server::NodeKind{_ram, kasofs::RamFS::kNodeType};
 		config.maxConnections = 2;  // So that a connection that is not cleaned up keeps others out
-		return _server.listen(tryParseDialString(StringView{address.c_str()}).unwrap(), mv(config));
+		return _server->listen(tryParseDialString(StringView{address.c_str()}).unwrap(), mv(config)).isOk();
 	}
 
 	bool listen() {
+		auto maybeServer = apsio::Server::make(_vfs, getSystemHeapMemoryManager(),
+											   apsio::Workers{.files = &_files, .sends = &_sends}, &_log, &_metrics);
+		if (!maybeServer) {
+			return false;
+		}
+		_server = maybeServer.moveResult();
+
 		if (_route == Route::Unix || _route == Route::Copied || _route == Route::HandedOver) {
 			auto config = apsio::Server::Config{};
 #if defined(__linux__)
@@ -343,16 +349,15 @@ private:
 				config.gatewayUid = uint32{getuid()};
 			}
 #endif
-			auto maybeListener = listenAt("unix:" + _path, mv(config));
-			if (!maybeListener) {
+			if (!listenAt("unix:" + _path, mv(config))) {
 				return false;
 			}
-			_listener = maybeListener.moveResult();
 		}
 #if defined(APSIO_WITH_TLS)
 		for (int i = 0; i < 20 && _route != Route::Unix && _port == 0; ++i) {
 			// The port that the system chooses is not reported, so take one that was free a moment ago
-			auto	   probe = asio::ip::tcp::acceptor{_iocontext, {asio::ip::address_v4::loopback(), 0}};
+			auto	   iocontext = asio::io_context{};
+			auto	   probe = asio::ip::tcp::acceptor{iocontext, {asio::ip::address_v4::loopback(), 0}};
 			auto const port	 = probe.local_endpoint().port();
 			probe.close();
 
@@ -362,28 +367,40 @@ private:
 			config.tls			  = mv(tls);
 			auto const isGateway  = (_route == Route::Copied || _route == Route::HandedOver);
 			config.forwardTo	  = isGateway ? _environment.directory.file("sockets") : std::string{};
-			auto maybeListener	  = listenAt("tls:127.0.0.1:" + std::to_string(uint32{port}), mv(config));
-			if (maybeListener) {
-				_port	  = port;
-				_listener = maybeListener.moveResult();
+			if (listenAt("tls:127.0.0.1:" + std::to_string(uint32{port}), mv(config))) {
+				_port = port;
 			}
 		}
 #endif
-		return _listener != nullptr;
+		return _route == Route::Unix || _port != 0;
 	}
 
+	template <typename Function>
+	struct Posted final : public apsio::Task {
+		explicit Posted(Function& function) noexcept
+			: _function{function} {}
+
+		void run() noexcept override {
+			_function();
+			isDone.set_value();
+		}
+
+		std::promise<void> isDone{};
+
+	private:
+		Function& _function;
+	};
+
+	/// Do something on the thread of the server, and wait for it. Nothing is allocated there for that.
 	template <typename Function>
 	void onThread(Function&& function) {
 		if (hasFailed) {
 			return;
 		}
-		auto done	= std::promise<void>{};
-		auto isDone = done.get_future();
-		asio::post(_iocontext, [&]() {
-			function();
-			done.set_value();
-		});
-		while (!hasFailed && isDone.wait_for(std::chrono::milliseconds{10}) != std::future_status::ready) {}
+		auto task	= Posted{function};
+		auto isDone = task.isDone.get_future();
+		_server->post(task);
+		while (!_hasEnded && isDone.wait_for(std::chrono::milliseconds{10}) != std::future_status::ready) {}
 	}
 
 	Environment&		_environment;
@@ -394,13 +411,10 @@ private:
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0777}};
 	LengthOnly			_log;
 	CountOnly			_metrics;
-	asio::io_context	_iocontext;
-	asio::thread_pool	_files{1};
-	asio::thread_pool	_sends{1};
-	apsio::SimpleServer _server{_iocontext, _vfs, getSystemHeapMemoryManager(),
-								apsio::Workers{_files.get_executor(), _sends.get_executor()}, &_log,
-								&_metrics};
-	std::shared_ptr<apsio::Server::ConnectionListener> _listener;
+	ThreadPool			_files{1};
+	ThreadPool			_sends{1};
+	std::atomic<bool>	_hasEnded{false};
+	std::unique_ptr<apsio::Server>	_server;
 	JoiningThread									   _thread;
 };
 

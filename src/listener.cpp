@@ -32,6 +32,7 @@
 
 #include <charconv>
 #include <string>
+#include <utility>  // std::exchange
 
 #ifdef _WIN32
 #include <windows.h>  // CreateFileA
@@ -330,24 +331,21 @@ struct GatewayProtocol {
 template <>
 struct Transport<GatewayProtocol> {
 	using SessionType = ClientSession;
-	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+	spawn(Socket&& connection, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
 		auto const peer = localPeerOf(connection.native());
-		auto const isGateway = peer.user && (*peer.user).uid == *config->gatewayUid;
-		Log{server.log()}.info("Local connection from {}", isGateway ? "the gateway" : "a user");
+		auto const isGateway = peer.user && (*peer.user).uid == *endpoint->config.gatewayUid;
+		Log{shard.log()}.info("Local connection from {}", isGateway ? "the gateway" : "a user");
 #if defined(APSIO_WITH_TLS)
 		auto channel = isGateway ? Connection{mv(connection), workspace} : Connection{mv(connection), false};
 #else
 		auto channel = Connection{mv(connection), false};
 #endif
-		return ClientSession::make(mv(channel), peer, server, mv(authPolicy), observer, mv(config), mv(connectionToken));
+		return ClientSession::make(mv(channel), peer, shard, mv(endpoint));
 	}
 
-	template <typename Sessions>
-	apsio::Result<void> reload(Shard&, Sessions const&) { return Ok(); }
+	apsio::Result<void> reload(Shard&, Endpoint const&) { return Ok(); }
 
 #if defined(APSIO_WITH_TLS)
 	std::shared_ptr<TlsWorkspace>	workspace{};  //!< For connections that are handed over
@@ -370,7 +368,6 @@ struct TlsProtocol {
 template <>
 struct Transport<TlsProtocol> {
 	using SessionType = ClientSession;
-	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
 
 	Transport(TlsConfig&& settings, std::shared_ptr<TlsContext> firstContext, Log const& serverLog,
 			  std::shared_ptr<TlsWorkspace> memory) noexcept
@@ -381,30 +378,31 @@ struct Transport<TlsProtocol> {
 	{}
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+	spawn(Socket&& connection, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
 		prepareRemoteConnection(connection.native());
 		logConnection(connection.native());
 		auto acceptance = std::make_unique<TlsAcceptance>(context);
-		return ClientSession::make(Connection{mv(connection), mv(acceptance), workspace}, {}, server, mv(authPolicy),
-								   observer, mv(config), mv(connectionToken));
+		return ClientSession::make(Connection{mv(connection), mv(acceptance), workspace}, {}, shard, mv(endpoint));
 	}
 
 	void logConnection(NativeSocket socket) const {
 		log.info("Remote connection from: '{}'", PeerName{socket}.view());
 	}
 
-	template <typename Sessions>
 	apsio::Result<void>
-	reload(Shard& shard, Sessions const& sessions) {
+	reload(Shard& shard, Endpoint const& endpoint) {
 		auto maybeContext = TlsContext::make(tls, log);
 		if (!maybeContext) {
 			return maybeContext.moveError();
 		}
 
 		context = maybeContext.moveResult();
-		for (auto const& session : sessions) {  // One whose client can not be checked has to end
-			shard.guarded(*session, [&]() { session->recheckPeer(*context); });
+		auto& sessions = shard.sessions();
+		for (auto* session = sessions.front(); session != nullptr;) {
+			auto& current = *std::exchange(session, sessions.after(*session));	// It can end
+			if (&current.endpoint() == &endpoint) {	 // One whose client can not be checked has to end
+				shard.guarded(current, [&]() { current.recheckPeer(*context); });
+			}
 		}
 
 		return Ok();
@@ -434,13 +432,12 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	{}
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+	spawn(Socket&& connection, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
 		prepareRemoteConnection(connection.native());
 		logConnection(connection.native());
 		auto acceptance = std::make_unique<TlsAcceptance>(context);
-		return GatewaySession::make(Connection{mv(connection), mv(acceptance), workspace}, directory, server,
-									mv(authPolicy), observer, *config, mv(connectionToken));
+		return GatewaySession::make(Connection{mv(connection), mv(acceptance), workspace}, directory, shard,
+									mv(endpoint));
 	}
 
 	std::shared_ptr<std::string const>	directory;  //!< Shared with the sessions
@@ -452,47 +449,45 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 
 namespace /*anonymous*/ {
 
-template<typename Protocol>
-std::shared_ptr<apsio::ListenerBase>
-makeListener(apsio::Server& server, std::shared_ptr<apsio::Auth::Policy> authPolicy, apsio::Observer& observer,
-			 apsio::Server::BaseConfig config, apsio::impl::Transport<Protocol>&& transport = {}) {
-	// TODO(abbyssoul): Should we use memory manager to allocate listener too?
-	return std::make_shared<apsio::impl::SocketListener<Protocol>>(server, mv(authPolicy), observer, mv(config),
-																   mv(transport));
+using namespace apsio::impl;
+using MaybeListener = apsio::Result<std::shared_ptr<ListenerBase>>;
+
+
+template <typename Protocol>
+MaybeListener
+makeListener(Shard& shard, std::shared_ptr<Endpoint> endpoint, Transport<Protocol>&& transport = {}) {
+	return MaybeListener{types::okTag,
+						 std::make_shared<SocketListener<Protocol>>(shard, mv(endpoint), mv(transport))};
 }
 
 
 /// Make a listener for TLS connections, if the library was built with support for them.
-apsio::Result<std::shared_ptr<apsio::ListenerBase>>
-createTlsListener([[maybe_unused]] apsio::Server& server,
-				[[maybe_unused]] apsio::Observer& observer,
-				[[maybe_unused]] apsio::Server::Config&& config) {
+MaybeListener
+createTlsListener([[maybe_unused]] Shard& shard, [[maybe_unused]] std::shared_ptr<Endpoint> endpoint,
+				  [[maybe_unused]] apsio::Server::Config&& config) {
 #if defined(APSIO_WITH_TLS)
 	if (!config.tls) {
 		return makeError(GenericError::INVAL, "listen: tls is not configured");
 	}
 
-	auto const log = apsio::impl::Log{server.log()};
+	auto const log = Log{shard.log()};
 	auto tlsConfig = config.tls.move();
-	auto maybeContext = apsio::impl::TlsContext::make(tlsConfig, log);
+	auto maybeContext = TlsContext::make(tlsConfig, log);
 	if (!maybeContext) {
 		return maybeContext.moveError();
 	}
 
-	auto policy = std::make_shared<apsio::Auth::Policy>(mv(config.authPolicy));
-	auto maybeWorkspace = apsio::impl::TlsWorkspace::make(server.buffers());
+	auto maybeWorkspace = TlsWorkspace::make(shard.buffers());
 	if (!maybeWorkspace) {
 		return maybeWorkspace.moveError();
 	}
-	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log,
-																	  maybeWorkspace.moveResult()};
+	auto transport = Transport<TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log, maybeWorkspace.moveResult()};
 	if (!config.forwardTo.empty()) {
-		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
-		return makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,
-																	  mv(forwarding));
+		return makeListener(shard, mv(endpoint),
+							Transport<ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)});
 	}
 
-	return makeListener<apsio::impl::TlsProtocol>(server, mv(policy), observer, config, mv(transport));
+	return makeListener(shard, mv(endpoint), mv(transport));
 #else
 	return makeError(SystemErrors::OPNOTSUPP, "listen: built without tls");
 #endif
@@ -501,10 +496,11 @@ createTlsListener([[maybe_unused]] apsio::Server& server,
 }  // anonymous namespace
 
 
-apsio::Result<std::shared_ptr<apsio::ListenerBase>>
-apsio::createListener(AtomValue protocol, Server& server, Observer& observer, Server::Config&& config) {
-	if (kProtocolTLS == protocol) {
-		return createTlsListener(server, observer, mv(config));
+apsio::Result<std::shared_ptr<ListenerBase>>
+apsio::impl::createListener(Shard& shard, DialString ds, Server::Config&& config) {
+	auto endpoint = std::make_shared<Endpoint>(std::string{as_string(ds.address)}, config, mv(config.authPolicy));
+	if (kProtocolTLS == ds.protocol) {
+		return createTlsListener(shard, mv(endpoint), mv(config));
 	}
 	if (config.tls) {  // Someone expects this endpoint to be protected
 		return makeError(GenericError::INVAL, "listen: tls is configured for an endpoint without it");
@@ -513,39 +509,31 @@ apsio::createListener(AtomValue protocol, Server& server, Observer& observer, Se
 		return makeError(GenericError::INVAL, "listen: only tls connections can be forwarded");
 	}
 
-	if (config.gatewayUid && !(kProtocolUnix == protocol)) {
+	if (config.gatewayUid && !(kProtocolUnix == ds.protocol)) {
 		return makeError(GenericError::INVAL, "listen: a gateway connects to unix sockets only");
 	}
 
 #if defined(__linux__)
 	if (config.gatewayUid) {
-		auto transport = impl::Transport<impl::GatewayProtocol>{};
+		auto transport = Transport<GatewayProtocol>{};
 #if defined(APSIO_WITH_TLS)
-		auto maybeWorkspace = impl::TlsWorkspace::make(server.buffers());
+		auto maybeWorkspace = TlsWorkspace::make(shard.buffers());
 		if (!maybeWorkspace) {
 			return maybeWorkspace.moveError();
 		}
 		transport.workspace = maybeWorkspace.moveResult();
 #endif
-		return makeListener<impl::GatewayProtocol>(server, std::make_shared<Auth::Policy>(mv(config.authPolicy)), observer,
-												   config, mv(transport));
+		return makeListener(shard, mv(endpoint), mv(transport));
 	}
 #endif
 #ifdef ASIO_HAS_LOCAL_SOCKETS
-	if (kProtocolUnix == protocol) {
-		return makeListener<impl::LocalProtocol>(server,
-														  std::make_shared<Auth::Policy>(mv(config.authPolicy)),
-														  observer,
-														  config);
+	if (kProtocolUnix == ds.protocol) {
+		return makeListener<LocalProtocol>(shard, mv(endpoint));
 	}
 #endif
-	if (kProtocolTCP == protocol) {
-		return makeListener<impl::TcpProtocol>(server,
-										   std::make_shared<Auth::Policy>(mv(config.authPolicy)),
-										   observer,
-										   config);
+	if (kProtocolTCP == ds.protocol) {
+		return makeListener<TcpProtocol>(shard, mv(endpoint));
 	}
 
 	return makeError(GenericError::IO, "listen: not supported protocol");
 }
-

@@ -18,12 +18,14 @@
  ******************************************************************************/
 #include "shard.hpp"
 
+#include "listener.hpp"
+#include "log.hpp"
 #include "session.hpp"
-
-#include <asio/post.hpp>
+#include "sessionBase.hpp"
 
 #include <algorithm>  // std::min
 #include <exception>
+#include <thread>  // std::this_thread
 #include <utility>  // std::exchange
 
 
@@ -32,57 +34,158 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
-Shard::Shard(asio::io_context& iocontext, TurnHost& host, BufferPool& buffers, SendGate& gate, Workers const& workers,
-			 std::shared_ptr<Levels> levels, std::shared_ptr<ChangeHub> const& changes)
-	: _iocontext{iocontext}
-	, _host{host}
-	, _buffers{buffers}
-	, _gate{gate}
+Shard::Shard(std::unique_ptr<Reactor>&& reactor, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers,
+			 LogSink* log, MetricsSink* metrics)
+	: _reactor{mv(reactor)}
+	, _vfs{vfs}
+	, _memManager{memManager}
 	, _workers{workers}
-	, _levels{mv(levels)}
-	, _changes{changes}
-	, _inbox{std::make_shared<Inbox>(iocontext)}
+	, _log{log}
+	, _metrics{metrics}
+	, _buffers{std::make_shared<BufferPool>(*this, memManager)}
+	, _changes{*this, vfs}
+	, _gate{*this}
 	, _clock{Clock::Source::now()}
-	, _handshakes{buffers}
+	, _handshakes{*_buffers}
 	, _now{Clock::Source::now()}
-{
-	_inbox->setOwner(this);
-	_host.setRunner(this);
+{}
+
+
+apsio::Result<std::unique_ptr<Shard>>
+Shard::make(kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers, LogSink* log, MetricsSink* metrics) {
+	auto maybeReactor = Reactor::make();
+	if (!maybeReactor) {
+		return maybeReactor.moveError();
+	}
+
+	auto shard = std::unique_ptr<Shard>{};
+	auto const isWithoutMemory = runsOutOfMemory([&]() {
+		shard = std::make_unique<Shard>(maybeReactor.moveResult(), vfs, memManager, workers, log, metrics);
+	});
+	if (isWithoutMemory) {
+		return makeError(GenericError::NOMEM, "server");
+	}
+	return apsio::Result<std::unique_ptr<Shard>>{types::okTag, mv(shard)};
 }
 
 
-Shard::~Shard() {
-	_host.setRunner(nullptr);
-	_inbox->setOwner(nullptr);
-	for (auto const& chunk : _chunks) {
-		for (auto& slot : *chunk) {
-			if (auto const member = mv(slot.member)) {
-				member->abandon();
-			}
-		}
+Shard::~Shard() { end(); }
+
+
+void
+Shard::end() noexcept {
+	if (_hasEnded) {
+		return;
+	}
+	_hasEnded = true;
+
+	for (auto const& listener : _listeners) {
+		listener->close();
+	}
+	_listeners.clear();
+	while (auto* const session = _sessions.back()) {
+		session->terminate();
+	}
+
+	while (_jobCount > 0) {
+		sleep(NoLimit);
+		runTasks();
+	}
+	while (_callerCount.load() > 0) {  // Such as the thread that has just returned the last job
+		std::this_thread::yield();
 	}
 }
 
 
 apsio::Result<void>
-Shard::open() noexcept {
-	if (_reactor) {
-		return Ok();
+Shard::listen(DialString endpoint, Server::Config&& config) {
+	using Limits = Server::BaseConfig;
+	if (config.maxMessageSize < Limits::MinMessageSize || config.maxMessageSize > Limits::MaxMessageSize) {
+		return makeError(GenericError::INVAL, "listen: maxMessageSize");
+	}
+	if (config.maxRequests == 0) {
+		return makeError(GenericError::INVAL, "listen: maxRequests");
+	}
+	if (_hasEnded) {
+		return makeError(GenericError::INVAL, "listen: the server has ended");
 	}
 
-	auto maybeReactor = Reactor::make(_iocontext, *this);
-	if (!maybeReactor) {
-		return maybeReactor.moveError();
+	auto maybeListener = createListener(*this, endpoint, mv(config));
+	if (!maybeListener) {
+		return maybeListener.moveError();
 	}
-	_reactor = maybeReactor.moveResult();
-	return Ok();
+
+	_listeners.push_back(*maybeListener);
+	auto started = (*maybeListener)->listen(endpoint);
+	if (!started) {
+		_listeners.pop_back();
+	}
+	return started;
+}
+
+
+apsio::Result<void>
+Shard::reloadCredentials() {
+	auto result = apsio::Result<void>{Ok()};
+	for (auto const& listener : _listeners) {
+		auto reloaded = apsio::Result<void>{Ok()};
+		if (runsOutOfMemory([&]() { reloaded = listener->reloadCredentials(); })) {
+			reloaded = makeError(GenericError::NOMEM, "credentials");
+		}
+		if (!reloaded && result) {
+			result = mv(reloaded);
+		}
+	}
+	return result;
+}
+
+
+size_t
+Shard::shedClients(size_t count) noexcept {
+	size_t ended = 0;
+	for (auto* session = _sessions.back(); session != nullptr && ended < count; session = _sessions.back()) {
+		session->shed();
+		ended += 1;
+	}
+	return ended;
+}
+
+
+ServerStats
+Shard::takeStats() noexcept {
+	return {
+		.sessions	   = _levels.sessions,
+		.fileWork	   = _levels.fileWork.take(),
+		.sendWork	   = _levels.sendWork.take(),
+		.waitForMemory = _buffers->takeWaiting(),
+		.waitForTurn   = _gate.takeWaiting(),
+		.memoryUsed	   = _memManager.size() - _buffers->idleSize() + _buffers->reservedSize(),
+		.memoryLimit   = _memManager.capacity(),
+	};
+}
+
+
+void
+Shard::onSessionMade(SessionBase& session) noexcept {
+	_sessions.push(session);
+	_levels.sessions += 1;
+}
+
+
+void
+Shard::onSessionEnded(SessionBase& session) noexcept {
+	_sessions.remove(session);
+	_levels.sessions -= 1;
+	if (!_hasEnded) {  // Then all do
+		runsOutOfMemory([this]() { Log{_log}.info("Client disconnected. Clients now: {}", _levels.sessions); });
+	}
 }
 
 
 bool
 Shard::hasThreadsToSend() const noexcept {
 #if defined(__linux__)
-	return static_cast<bool>(_workers.sends);
+	return _workers.sends != nullptr;
 #else
 	return false;
 #endif
@@ -104,8 +207,6 @@ Shard::add(std::shared_ptr<ShardMember> const& member) {
 	_firstFree = slot.nextFree;
 	slot.member = member;
 	member->handle = {Handle::Kind::Member, slot.generation, index};
-	_memberCount += 1;
-	_host.wake();  // To begin to wait for it
 }
 
 
@@ -118,10 +219,6 @@ Shard::remove(ShardMember& member) noexcept {
 	auto const released = mv(slot.member);
 	slot.generation = (slot.generation + 1) & Handle::GenerationMask;
 	slot.nextFree = std::exchange(_firstFree, member.handle.slot);
-	_memberCount -= 1;
-	if (_memberCount == 0) {  // Then there is nothing to wait for
-		_host.wake();
-	}
 }
 
 
@@ -140,9 +237,6 @@ void
 Shard::markReady(ShardMember& member) noexcept {
 	if (!_ready.contains(member)) {
 		_ready.push(member);
-		if (!_isInTurn) {
-			_host.wake();
-		}
 	}
 }
 
@@ -151,39 +245,26 @@ Shard::markReady(ShardMember& member) noexcept {
 // Turns
 //----------------------------------------------------------------------------------------------------------------------
 
-void
-Shard::onTurn() {
-	if (_isInTurn || !_reactor) {
-		return;
+bool
+Shard::turn(std::chrono::milliseconds limit) {
+	if (_hasEnded) {
+		return false;
 	}
 
-	struct Turn {
-		explicit Turn(bool& flag) noexcept
-			: isInTurn{flag} { isInTurn = true; }
-		~Turn() { isInTurn = false; }
-
-		bool& isInTurn;
-	};
-
-	{
-		auto const turn = Turn{_isInTurn};
-		for (size_t i = 0; i == 0 || (i < MaxRounds && !_ready.empty()); ++i) {
-			round();
-		}
-	}
-	settle();
-}
-
-
-void
-Shard::round() {
+	auto const events = sleep(limit);
 	_now = Clock::Source::now();
 	_handshakeCount = 0;
-	takeFinishedJobs();
-	for (auto const& event : _reactor->poll()) {
+	runTasks();
+	if (_isStopping) {
+		end();
+		return false;
+	}
+
+	for (auto const& event : events) {
 		onEvent(event);
 	}
-	_buffers.deliver();
+	_isWoken = false;
+	_buffers->deliver();
 	_gate.deliver();
 	_handshakes.deliver(_now, [this](ShardMember& member) noexcept { markReady(member); });
 	advanceReady();
@@ -191,6 +272,53 @@ Shard::round() {
 		auto& member = static_cast<ShardMember&>(entry);
 		guarded(member, [&]() { member.onClock(_now); });
 	});
+	return true;
+}
+
+
+std::chrono::milliseconds
+Shard::timeToSleep(std::chrono::milliseconds limit) noexcept {
+	using std::chrono::milliseconds;
+
+	if (_hasEnded) {  // It only waits for threads
+		return limit;
+	}
+	if (limit == milliseconds{0} || _isWoken || !_ready.empty() || _buffers->isRoomWanted()
+		|| _handshakes.isPlaceFree()) {
+		return milliseconds{0};
+	}
+
+	auto next = _clock.next();
+	if (auto const look = _gate.nextLook()) {
+		next = next ? std::min(*next, *look) : *look;
+	}
+	if (auto const look = _handshakes.nextLook(_now)) {
+		next = next ? std::min(*next, *look) : *look;
+	}
+	if (!next) {
+		return limit;
+	}
+
+	// Not less than what is left, or it would look for nothing many times before
+	auto const left = std::max(std::chrono::ceil<milliseconds>(*next - Clock::Source::now()), milliseconds{0});
+	return limit < milliseconds{0} ? left : std::min(left, limit);
+}
+
+
+std::span<Event const>
+Shard::sleep(std::chrono::milliseconds limit) noexcept {
+	auto time = timeToSleep(limit);
+	if (time.count() != 0) {
+		// Sequentially consistent with wakeThread: either this finds what was done there, or that finds this asleep
+		_isAsleep.store(true);
+		if (!_tasks.empty() || (_isStopping && !_hasEnded)) {
+			time = std::chrono::milliseconds{0};
+		}
+	}
+
+	auto const events = _reactor->wait(time);
+	_isAsleep.store(false);
+	return events;
 }
 
 
@@ -227,83 +355,66 @@ Shard::advanceReady() {
 }
 
 
-void
-Shard::settle() noexcept {
-	if (_jobCount == 0) {
-		_workGuard.reset();
-	}
-	if (_memberCount == 0) {
-		_reactor->disarm();
-		_host.forgetTime();
-		return;
-	}
-
-	if (!_ready.empty() || _buffers.isRoomWanted() || _handshakes.isPlaceFree() || !_reactor->arm()) {
-		_host.wake();
-	}
-	auto next = _clock.next();
-	if (auto const look = _gate.nextLook()) {
-		next = next ? std::min(*next, *look) : *look;
-	}
-	if (auto const look = _handshakes.nextLook(_now)) {
-		next = next ? std::min(*next, *look) : *look;
-	}
-	if (next) {
-		_host.wakeAt(*next);
-	}
-}
-
-
 //----------------------------------------------------------------------------------------------------------------------
 // Other threads
 //----------------------------------------------------------------------------------------------------------------------
 
-bool
-Shard::run(asio::any_io_executor const& threads, std::unique_ptr<Job>&& job, LevelCounter& level) noexcept {
-	try {
-		if (!_workGuard) {
-			_workGuard.emplace(_iocontext.get_executor());
-		}
-		asio::post(threads, [inbox = _inbox, job = mv(job)]() mutable {
-			if (job->task == Job::Task::Send) {
-				job->sendError = job->sender->sendFromThread(*job);
-			} else {
-				auto const isMeasured = job->timing.isMeasured;
-				if (isMeasured) {
-					job->timing.begun = RequestTiming::Clock::now();
-				}
-				job->outcome = mv(*job->work).run(job->isAbandoned);
-				if (isMeasured) {
-					job->timing.done = RequestTiming::Clock::now();
-				}
-			}
-			inbox->push(*job.release());
-		});
-	} catch (std::exception const&) {
-		return false;
+void
+Shard::wakeThread() noexcept {
+	if (_isAsleep.exchange(false)) {
+		_reactor->wake();
 	}
-
-	level.add();
-	_jobCount += 1;
-	return true;
 }
 
 
-bool
+void
+Shard::post(Task& task) noexcept {
+	_callerCount += 1;
+	_tasks.push(task);
+	wakeThread();
+	_callerCount -= 1;
+}
+
+
+void
+Shard::stop() noexcept {
+	_callerCount += 1;
+	_isStopping = true;
+	wakeThread();
+	_callerCount -= 1;
+}
+
+
+void
+Shard::runTasks() noexcept {
+	for (auto* task = _tasks.takeAll(); task != nullptr;) {
+		auto& current = *std::exchange(task, task->next);
+		current.run();
+	}
+}
+
+
+void
 Shard::runFileWork(std::unique_ptr<Job>&& job) noexcept {
-	job->task = Job::Task::File;
+	job->shard = this;
+	job->kind = Job::Kind::File;
 	if (job->timing.isMeasured) {
 		job->timing.usedThread = true;
 		job->timing.handedOver = RequestTiming::Clock::now();
 	}
-	return run(_workers.files, mv(job), _levels->fileWork);
+	_levels.fileWork.add();
+	_jobCount += 1;
+	_workers.files->execute(*job.release());
 }
 
 
-bool
+void
 Shard::runSend(std::unique_ptr<Job>&& job) noexcept {
-	job->task = Job::Task::Send;
-	return run(_workers.sends, mv(job), _levels->sendWork);
+	job->shard = this;
+	job->kind = Job::Kind::Send;
+	_levels.sendWork.add();
+	_jobCount += 1;
+	_workers.sends->execute(*job.release());
 }
 
 
@@ -317,7 +428,7 @@ Shard::takeSealer() noexcept {
 		return sealer;
 	}
 
-	auto maybeSealer = TlsSealer::make(_buffers);
+	auto maybeSealer = TlsSealer::make(*_buffers);
 	return maybeSealer ? maybeSealer.moveResult() : nullptr;
 }
 
@@ -335,42 +446,30 @@ Shard::giveBack(std::unique_ptr<TlsSealer>&& sealer) noexcept {
 
 
 void
-Shard::takeFinishedJobs() {
-	for (auto* job = _inbox->takeAll(); job != nullptr;) {
-		auto done = std::unique_ptr<Job>{job};
-		job = std::exchange(done->nextDone, nullptr);
-		_jobCount -= 1;
-		onJobDone(mv(done));
-	}
-}
-
-
-void
-Shard::onJobDone(std::unique_ptr<Job>&& job) {
-	if (job->task == Job::Task::Send) {
-		_levels->sendWork.remove();
+Shard::onJobDone(std::unique_ptr<Job>&& job) noexcept {
+	_jobCount -= 1;
+	job->isReturning = false;  // It can be handed to a thread again, to send the answer
+	if (job->kind == Job::Kind::Send) {
+		_levels.sendWork.remove();
 		auto const sender = mv(job->sender);
 		guarded(*sender, [&]() { sender->onThreadSent(mv(job)); });
 		return;
 	}
 
-	_levels->fileWork.remove();
+	_levels.fileWork.remove();
+	auto* const session = job->session;
 	// Tell watchers before confirming a write. Even a failed write can have changed the file
 	if (auto const& written = job->work->written) {
 		auto const isWithoutMemory = runsOutOfMemory([&]() {
-			if (auto* const session = job->session) {
-				auto const own = ChangeFeed::OwnChanges{session->changeFeed()};
-				session->server().vfs().changed(*written, kasofs::ChangeKind::Content);
-			} else if (auto const changes = _changes.lock()) {
-				changes->writtenByEnded(*written);
-			}
+			auto const own = ChangeFeed::OwnChanges{session ? session->changeFeed() : nullptr};
+			_vfs.changed(*written, kasofs::ChangeKind::Content);
 		});
-		if (isWithoutMemory && job->session) {
-			job->session->endWithoutMemory();
+		if (isWithoutMemory && session) {
+			session->endWithoutMemory();
 		}
 	}
 
-	if (auto* const session = job->session) {
+	if (job->session) {
 		session->onJobDone(*job.release());
 	} else {
 		finishEnded(*job);
@@ -380,8 +479,7 @@ Shard::onJobDone(std::unique_ptr<Job>&& job) {
 
 void
 Shard::finishEnded(Job& job) noexcept {
-	auto const changes = _changes.lock();
-	if (job.work && job.work->names && changes && changes->hasSessions()) {	 // Otherwise nobody has to know
+	if (job.work && job.work->names) {
 		runsOutOfMemory([&]() { job.work->names->finishEnded(); });
 	}
 }

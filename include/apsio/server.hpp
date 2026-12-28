@@ -20,14 +20,12 @@
 #include "types.hpp"
 #include "auth.hpp"
 #include "metrics.hpp"
+#include "workers.hpp"
 
 #include <kasofs/kasofs.hpp>
 #include <solace/dialstring.hpp>
 #include <solace/optional.hpp>
 #include <solace/posixErrorDomain.hpp>
-
-#include <asio/any_io_executor.hpp>
-#include <asio/io_context.hpp>
 
 #include <chrono>
 #include <memory>
@@ -35,8 +33,6 @@
 
 
 namespace apsio {
-
-struct Server;
 
 /// Protocol of endpoints that serve TLS over TCP, such as "tls:[::]:5640".
 inline constexpr Solace::AtomValue kProtocolTLS = Solace::atom("tls");
@@ -84,120 +80,22 @@ struct TlsConfig {
 };
 
 namespace impl {
-struct BufferPool;
-struct ChangeHub;
-struct Levels;
-struct LockTable;
-struct OwnerNames;
-struct PipePool;
-struct SendGate;
 class Shard;
-class TurnHost;
 }  // namespace impl
 
+
 /**
- * Threads of the application that a server may use, such as those of an asio::thread_pool. The library starts none: the
- * application decides how many there are, and what else they do. Each of these is optional, and both can be the same.
- * It is better if they are not: slow disks can keep all threads for files waiting, and then nothing large is sent.
+ * Serves files to clients that connect to its endpoints.
  *
- * Lifetime: the threads can work for sessions that have ended, or whose server is gone. Join them, or destroy their
- * pool, while the IO context and the memory manager of the server still exist. Declare the pool after those.
- */
-struct Workers {
-	/**
-	 * Wait for the content of files, if their driver supports it, @see kasofs::Filesystem::share, and to open, create,
-	 * rename and remove them, @see kasofs::TreeFilesystem::prepare. Without these, a slow disk delays every session.
-	 */
-	asio::any_io_executor	files{};
-
-	/**
-	 * Send large responses, and encrypt them. They never wait for a client, so there is no use for more of them than
-	 * processors. Without these, the thread of the server sends everything, and small requests of others wait meanwhile.
-	 * Only used on Linux.
-	 */
-	asio::any_io_executor	sends{};
-};
-
-
-/**
- * Active session established and managed by the server.
- */
-struct Session {
-	virtual ~Session();
-
-	Session(Server& server, std::shared_ptr<Auth::Policy> authPolicy, struct Observer& observer) noexcept
-		: _server{server}
-		, _authPolicy{Solace::mv(authPolicy)}
-		, _observer{observer}
-	{
-	}
-
-	Server&	server() noexcept { return _server; }
-
-	Observer& observer() noexcept { return _observer; }
-
-	std::shared_ptr<Auth::Policy> authPolicy() noexcept { return _authPolicy; }
-
-	virtual Result<void> terminate() = 0;
-
-protected:
-	Server&							_server;
-	/// Authentication policy to be user for this session
-	std::shared_ptr<Auth::Policy>	_authPolicy;
-	/// Observer of sessions
-	struct Observer&				_observer;
-};
-
-
-/**
- * Session stream observer interface.
- * Lifetime note: It is users responsibility to make sure that instance of the observer
- * passed to server lives at least as long as the server
- */
-struct Observer {
-	virtual ~Observer();
-
-	/**
-	 * Event handler: A new session has been created by a listener. It starts after this call, unless it is terminated.
-	 * A session keeps itself alive until it is terminated. An observer that stores sessions can terminate them.
-	 * @param listenerInterface Dialstring passed to the listener to identify listener interface. Its text is only
-	 * valid during the call.
-	 * @param newSession An newly created session.
-	 */
-	virtual void onSessionAccepted(Solace::DialString listenerInterface, std::shared_ptr<Session> newSession) = 0;
-
-	/**
-	 * Event handler: An error occurred when attempting to accept a new session. The listener goes on accepting.
-	 * @param listenerInterface Dialstring passed to the listener to identify listener interface. Its text is only
-	 * valid during the call.
-	 * @param error Error details.
-	 */
-	virtual void onError(Solace::DialString listenerInterface, Error error) = 0;
-
-	/**
-	 * Terminate has been called on a session object and no read operations will be scheduler for it.
-	 * @param session Session object being terminated. If observer saved a reference to the session -
-	 * this is a good opportunity to drop this reference.
-	 */
-	virtual void onSessionTerminated(std::shared_ptr<Session> session) = 0;
-
-};
-
-
-/**
- * Server is IPC handler that receive request and spawns a session with appropriate protocol
- * to handle communications.
+ * Threads: it does its work on the one thread that calls run, and so does whatever it calls: its VFS, authentication, and
+ * the sinks for the log and metrics. They share state without synchronization. All functions are for that thread too,
+ * unless they say otherwise, or for another one before it has begun and after it has ended. Others use post. The library
+ * starts no threads. It can use some of the application for what would hold up that one, @see Workers.
  *
- * Threads: a server, its VFS, listeners, sessions and observer share state without synchronization. Run the IO context
- * on one thread, and use all of them only from that thread. The server starts no threads. It can use some of the
- * application for what would hold up that one, @see Workers.
- *
- * Lifetime: listeners and sessions refer to the server, the VFS and the observer until they are terminated. Terminate
- * them before any of those is destroyed, @see SimpleServer::terminate. The memory manager must outlive the IO context,
- * as a cancelled operation keeps its session's buffers until its handler runs or is destroyed. The IO context must
- * outlive the server, and the threads that work for it, @see Workers.
+ * Lifetime: whatever it was made with has to outlive it.
  */
-struct Server {
+class Server {
+public:
 
 	/// Kind of a node: the filesystem driver that serves it and the driver's node type.
 	struct NodeKind {
@@ -221,8 +119,11 @@ struct Server {
 		 */
 		Solace::Optional<NodeKind>	newFileKind{};
 
-		/// Maximum number of concurrent connections allowed. A connection over the limit is closed at once.
-		Solace::uint16		maxConnections{32};
+		/**
+		 * Maximum number of concurrent connections to this endpoint. A connection over the limit is closed at once. Each
+		 * takes a file descriptor of the process at least, so its limit has to allow for them.
+		 */
+		Solace::uint32		maxConnections{32};
 
 		/**
 		 * Connections that the system keeps until they are accepted. More are not refused: their clients try again after
@@ -299,7 +200,7 @@ struct Server {
 		/**
 		 * A Unix socket that listens already, to be used by a "unix" endpoint instead of making one, such as a socket
 		 * that systemd passes to a service. The listener uses a duplicate of the descriptor. It does not remove the
-		 * file, and other holders of the socket can go on accepting after the listener is terminated.
+		 * file, and other holders of the socket can go on accepting after the server has ended.
 		 * Not supported on Windows: listening fails.
 		 */
 		Solace::Optional<int>	inheritedSocket{};
@@ -341,157 +242,88 @@ struct Server {
 
 
 	/**
-	 * Network connection listener.
-	 * Spawns new session on successful connection.
+	 * Make a server. It does nothing until it is told to listen, and then to run.
+	 * @param vfs Filesystem to be served.
+	 * @param memManager Its limit is that of the memory of all sessions together.
+	 * @param workers Threads of the application to use. By default the one that calls run does everything.
+	 * @param log Where to log to, or nullptr to log nothing.
+	 * @param metrics Who wants numbers about requests and clients, or nullptr to measure nothing.
+	 * @return An error if the system has no descriptors or memory for it.
 	 */
-	struct ConnectionListener {
-		virtual ~ConnectionListener();
+	[[nodiscard]]
+	static Result<std::unique_ptr<Server>>
+	make(kasofs::Vfs& vfs, Solace::MemoryManager& memManager, Workers workers = {}, LogSink* log = nullptr,
+		 MetricsSink* metrics = nullptr);
 
-		ConnectionListener(Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer) noexcept
-			: _server{server}
-			, _authPolicy{Solace::mv(authPolicy)}
-			, _observer{observer}
-		{
-		}
+	/// Ends all sessions as stop does, if that was not done.
+	~Server();
 
-		Server&	server() noexcept { return _server; }
-
-		Observer& observer() noexcept { return _observer; }
-
-		std::shared_ptr<Auth::Policy> authPolicy() noexcept { return _authPolicy; }
-
-		virtual Result<void> terminate() = 0;
-
-		/**
-		 * Read the files of a TLS endpoint again, such as after certificates were renewed or revoked. Sessions whose
-		 * client would not be accepted any more, or is still in the handshake, are ended.
-		 * @return An error if the files can not be used. Then nothing changes. Without TLS there is nothing to do.
-		 */
-		virtual Result<void> reloadCredentials();
-
-		/**
-		 * End sessions at once, the newest ones first, to get the memory of the system back that they use. Those who
-		 * came first can go on. Their connections are reset: what is on its way in either direction is lost.
-		 * @param count Most sessions to end. It takes time for each, in which others are not served.
-		 * @return Number of sessions that were ended.
-		 */
-		virtual size_t shedClients(size_t count) noexcept;
-
-	protected:
-		Server&							_server;
-		/// Auth handlers protecting different 'realms'
-		std::shared_ptr<Auth::Policy>	_authPolicy;
-
-		/// Observer of sessions
-		Observer&						_observer;
-	};
-
-
-
-public:
+	Server(Server const&) = delete;
+	Server& operator= (Server const&) = delete;
 
 	/**
-	 * Construct a new instance of a server.
-	 * @param iocontext IO context used for communications.
-	 * @param vfs Filesystem to be served by the server instance.
-	 * @param memManager Memory manager used for memory allocation.
-	 * @param workers Threads of the application to use. By default the one that runs the IO context does everything.
-	 * @param log Where to log to, or nullptr to log nothing. It has to outlive the IO context and the server.
-	 * @param metrics Who wants numbers about requests and clients, or nullptr to measure nothing. It has to live as long
-	 * as the log.
+	 * Begin to listen for connections. Clients are served once the server runs. If accepting one fails later on, that is
+	 * logged, and tried again.
+	 * @param endpoint "tcp:<numeric address>:<port>", "tls:<numeric address>:<port>" or "unix:<path>".
+	 * The path of a Unix socket must not exist. It is removed when the server ends.
+	 * @return An error if the endpoint or the configuration is not valid.
 	 */
-	Server(asio::io_context& iocontext, kasofs::Vfs& vfs, Solace::MemoryManager& memManager,
-		   Workers workers = {}, LogSink* log = nullptr, MetricsSink* metrics = nullptr);
+	Result<void> listen(Solace::DialString endpoint, Config&& config);
 
-	asio::io_context& iocontext() noexcept { return _iocontext; }
-	asio::io_context const& iocontext() const noexcept { return _iocontext; }
-
-	Solace::MemoryManager& memoryManager() noexcept { return _memManager; }
-	Solace::MemoryManager const& memoryManager() const noexcept { return _memManager; }
-
-	kasofs::Vfs& vfs() noexcept { return _vfs; }
-	kasofs::Vfs const& vfs() const noexcept { return _vfs; }
-
-	/// Byte-range locks that clients hold on the files served.
-	impl::LockTable& locks() noexcept { return *_locks; }
-
-	/// Threads of the application that this server may use.
-	Workers const& workers() const noexcept { return _workers; }
-
-	/// The log of the application, or nullptr.
-	LogSink* log() const noexcept { return _log; }
-
-	/// Who wants numbers, or nullptr.
-	MetricsSink* metrics() const noexcept { return _metrics; }
+	/// Serve clients until stop is called. Then all sessions have ended, their files are closed, and no thread of the
+	/// application works for them any more. It can not be run again.
+	void run();
 
 	/**
-	 * How busy this server is now. As with everything else, only its own thread can ask. It costs next to nothing, also
-	 * without a MetricsSink. The peaks are those since the last call, so there can only be one who asks.
+	 * The same for an application whose thread has other things to do: serve those who want something now, and return.
+	 * @param limit Longest time to wait for somebody. Less than 0 stands for no limit.
+	 * @return False if the server was stopped, and has ended.
 	 */
-	ServerStats takeStats() noexcept;
+	bool turn(std::chrono::milliseconds limit);
+
+	/// Have run return soon. Any thread can do that, also from a handler of a signal.
+	void stop() noexcept;
+
+	/**
+	 * Have the thread of the server run a task soon, between its own work, so that has to be short. Any thread can do that.
+	 * Tasks run in the order in which they were posted. One that is posted when the server has ended is never run.
+	 */
+	void post(Task& task) noexcept;
+
+	/**
+	 * Read the files of all TLS endpoints again, such as after certificates were renewed or revoked. Sessions whose
+	 * client would not be accepted any more, or is still in the handshake, are ended.
+	 * @return An error if the files of an endpoint can not be used. Then nothing changes for that one.
+	 */
+	Result<void> reloadCredentials();
+
+	/**
+	 * End sessions at once, the newest ones first, to get the memory of the system back that they use. Those who came
+	 * first can go on. Their connections are reset: what is on its way in either direction is lost.
+	 * @param count Most sessions to end. It takes time for each, in which others are not served.
+	 * @return Number of sessions that were ended.
+	 */
+	size_t shedClients(size_t count) noexcept;
 
 	/**
 	 * Close new connections at once, or accept them again. This is for an application that notices that the system is
-	 * short of memory. It holds for all listeners.
+	 * short of memory. It holds for all endpoints.
 	 */
-	void refuseClients(bool isRefusing) noexcept { _refusesClients = isRefusing; }
-
-	bool refusesClients() const noexcept { return _refusesClients; }
-
-	/// What the sessions of this server are busy with.
-	std::shared_ptr<impl::Levels> const& levels() const noexcept { return _levels; }
-
-	/// Buffers for large messages.
-	impl::BufferPool& buffers() noexcept { return *_buffers; }
-
-	/// Limits how many large responses are on their way to the network.
-	impl::SendGate& sendGate() noexcept { return *_sendGate; }
-
-	/// Pipes that carry the content of files to clients without copying it.
-	impl::Shard& shard() noexcept { return *_shard; }
-
-	impl::PipePool& pipes() noexcept { return *_pipes; }
-
-	/// What sessions need to tell their clients of changes that others make.
-	std::shared_ptr<impl::ChangeHub> const& changes() const noexcept { return _changes; }
-
-	/// Cached uid/gid names shared by all sessions on the server's thread.
-	impl::OwnerNames& ownerNames() noexcept { return *_ownerNames; }
+	void refuseClients(bool isRefusing) noexcept;
 
 	/**
-	 * Begin listening for incoming connections using given configuration
-	 * @param endpoint Endpoint to listen on for connections: "tcp:<numeric address>:<port>",
-	 * "tls:<numeric address>:<port>" or "unix:<path>".
-	 * The path of a Unix socket must not exist. It is removed when the listener is terminated.
-	 * @param config Options for listening
-	 * @return A listener, or an error if the endpoint or the configuration is not valid.
+	 * How busy this server is now. It costs next to nothing, also without a MetricsSink. The peaks are those since the last
+	 * call, so there can only be one who asks.
 	 */
-	Result<std::shared_ptr<ConnectionListener>>
-	listen(Solace::DialString endpoint, Config&& config, Observer& sessionObserver);
+	ServerStats takeStats() noexcept;
 
+	/// What it is made of, for the tests of the library.
+	impl::Shard& shard() noexcept { return *_shard; }
 
 private:
+	explicit Server(std::unique_ptr<impl::Shard>&& shard) noexcept;
 
-	/// IO context used for async operations
-	asio::io_context&			_iocontext;
-	/// Memory manager used for memory allocation.
-	Solace::MemoryManager&		_memManager;
-	/// Resource served by the server instance.
-	kasofs::Vfs&				_vfs;
-	/// Shared pointer, as it can own a type that is private to the library.
-	std::shared_ptr<impl::LockTable>	_locks;
-	std::shared_ptr<impl::ChangeHub>	_changes;
-	std::shared_ptr<impl::PipePool>		_pipes;
-	std::shared_ptr<impl::TurnHost>		_host;
-	std::shared_ptr<impl::BufferPool>	_buffers;
-	std::shared_ptr<impl::SendGate>		_sendGate;
-	std::shared_ptr<impl::OwnerNames>	_ownerNames;
-	Workers								_workers;
-	LogSink*							_log;
-	MetricsSink*						_metrics;
-	std::shared_ptr<impl::Levels>		_levels;
-	std::shared_ptr<impl::Shard>		_shard;  //!< It uses the others, so it goes first
-	bool								_refusesClients{false};
+	std::unique_ptr<impl::Shard>	_shard;
 };
 
 }  // end of namespace apsio

@@ -100,7 +100,7 @@ class LibapsioConan(ConanFile):
         self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
         self.requires("libstyxe/[>=0.7 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
         self.requires("libkasofs/[>=0.4 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
-        self.requires("asio/1.38.2", transitive_headers=True)
+        self.requires("asio/1.38.2")
         if self.options.with_tls:
             self.requires("openssl/[>=3.0 <4]")
 
@@ -150,6 +150,3 @@ class LibapsioConan(ConanFile):
         self.cpp_info.set_property("cmake_target_name", "libapsio::libapsio")
         self.cpp_info.set_property("pkg_config_name", "libapsio")
         self.cpp_info.libs = ["apsio"]
-        if self.settings.os == "Windows":
-            # The same as the library is built with: Asio is configured by it
-            self.cpp_info.defines = ["_WIN32_WINNT=0x0A00"]

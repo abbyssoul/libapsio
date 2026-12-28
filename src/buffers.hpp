@@ -24,7 +24,7 @@
 #include "apsio/server.hpp"
 #include "intrusiveList.hpp"
 #include "levels.hpp"
-#include "turnHost.hpp"  // Wakeable
+#include "wakeable.hpp"
 
 #include <solace/memoryManager.hpp>
 #include <solace/memoryResource.hpp>

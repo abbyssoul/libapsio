@@ -17,95 +17,91 @@
 
 #include "listener.hpp"
 #include "buffers.hpp"
-#include "changeFeed.hpp"
-#include "sendGate.hpp"
+#include "apsio/server.hpp"
+
 #include "shard.hpp"
-#include "turnHost.hpp"
+
 
 using namespace Solace;
 using namespace apsio;
-
-
-Observer::~Observer() = default;
-
-Session::~Session() = default;
-
-Server::ConnectionListener::~ConnectionListener() = default;
-
-
-apsio::Result<void>
-Server::ConnectionListener::reloadCredentials() {
-	return Ok();
-}
-
-
-size_t
-Server::ConnectionListener::shedClients([[maybe_unused]] size_t count) noexcept {
-	return 0;
-}
 
 
 static_assert(std::is_move_assignable_v<Server::Config>);
 static_assert(std::is_move_constructible_v<Server::Config>);
 
 
-Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers,
-			   LogSink* log, MetricsSink* metrics)
-	: _iocontext{iocontext}
-	, _memManager{memManager}
-	, _vfs{vfs}
-	, _locks{std::make_shared<impl::LockTable>()}
-	, _changes{std::make_shared<impl::ChangeHub>(iocontext, vfs)}
-	, _pipes{std::make_shared<impl::PipePool>()}
-	, _host{std::make_shared<impl::TurnHost>(iocontext)}
-	, _buffers{std::make_shared<impl::BufferPool>(*_host, memManager)}
-	, _sendGate{std::make_shared<impl::SendGate>(*_host)}
-	, _ownerNames{std::make_shared<impl::OwnerNames>()}
-	, _workers{mv(workers)}
-	, _log{log}
-	, _metrics{metrics}
-	, _levels{std::make_shared<impl::Levels>()}
-	, _shard{std::make_shared<impl::Shard>(iocontext, *_host, *_buffers, *_sendGate, _workers, _levels, _changes)}
+Server::Server(std::unique_ptr<impl::Shard>&& shard) noexcept
+	: _shard{mv(shard)}
 {}
+
+
+Server::~Server() = default;
+
+
+apsio::Result<std::unique_ptr<Server>>
+Server::make(kasofs::Vfs& vfs, MemoryManager& memManager, Workers workers, LogSink* log, MetricsSink* metrics) {
+	auto maybeShard = impl::Shard::make(vfs, memManager, workers, log, metrics);
+	if (!maybeShard) {
+		return maybeShard.moveError();
+	}
+
+	auto server = std::unique_ptr<Server>{new (std::nothrow) Server{maybeShard.moveResult()}};
+	if (!server) {
+		return makeError(GenericError::NOMEM, "server");
+	}
+	return apsio::Result<std::unique_ptr<Server>>{types::okTag, mv(server)};
+}
+
+
+apsio::Result<void>
+Server::listen(DialString endpoint, Config&& config) {
+	return _shard->listen(endpoint, mv(config));
+}
+
+
+void
+Server::run() {
+	while (_shard->turn(impl::Shard::NoLimit)) {}
+}
+
+
+bool
+Server::turn(std::chrono::milliseconds limit) {
+	return _shard->turn(limit);
+}
+
+
+void
+Server::stop() noexcept {
+	_shard->stop();
+}
+
+
+void
+Server::post(Task& task) noexcept {
+	_shard->post(task);
+}
+
+
+apsio::Result<void>
+Server::reloadCredentials() {
+	return _shard->reloadCredentials();
+}
+
+
+size_t
+Server::shedClients(size_t count) noexcept {
+	return _shard->shedClients(count);
+}
+
+
+void
+Server::refuseClients(bool isRefusing) noexcept {
+	_shard->refuseClients(isRefusing);
+}
 
 
 ServerStats
 Server::takeStats() noexcept {
-	return {
-		.sessions	   = _levels->sessions,
-		.fileWork	   = _levels->fileWork.take(),
-		.sendWork	   = _levels->sendWork.take(),
-		.waitForMemory = _buffers->takeWaiting(),
-		.waitForTurn   = _sendGate->takeWaiting(),
-		.memoryUsed	   = _memManager.size() - _buffers->idleSize() + _buffers->reservedSize(),
-		.memoryLimit   = _memManager.capacity(),
-	};
-}
-
-
-apsio::Result<std::shared_ptr<Server::ConnectionListener>>
-Server::listen(DialString endpoint, Config&& config, Observer& sessionObserver) {
-	if (config.maxMessageSize < BaseConfig::MinMessageSize || config.maxMessageSize > BaseConfig::MaxMessageSize) {
-		return makeError(GenericError::INVAL, "listen: maxMessageSize");
-	}
-	if (config.maxRequests == 0) {
-		return makeError(GenericError::INVAL, "listen: maxRequests");
-	}
-
-	auto opened = _shard->open();
-	if (!opened) {
-		return opened.moveError();
-	}
-
-	auto maybeServer = createListener(endpoint.protocol, *this, sessionObserver, mv(config));
-	if (!maybeServer) {
-		return maybeServer.moveError();
-	}
-
-	auto started = (*maybeServer)->listen(endpoint);
-	if (!started) {
-		return started.moveError();
-	}
-
-	return apsio::Result<std::shared_ptr<Server::ConnectionListener>>{types::okTag, maybeServer.moveResult()};
+	return _shard->takeStats();
 }

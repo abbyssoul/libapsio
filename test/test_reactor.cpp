@@ -35,6 +35,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -54,8 +55,9 @@ TEST(TestHandle, isOneNumber) {
 
 
 template <typename ReactorType>
-struct TestReactor : public ::testing::Test, public ReactorType::Listener {
+struct TestReactor : public ::testing::Test {
 	using Tcp = asio::ip::tcp;
+	using Clock = std::chrono::steady_clock;
 
 	/// A connection. The reactor watches one end.
 	struct Pair {
@@ -74,43 +76,28 @@ struct TestReactor : public ::testing::Test, public ReactorType::Listener {
 	};
 
 	void SetUp() override {
-		auto maybeReactor = ReactorType::make(_iocontext, *this);
+		auto maybeReactor = ReactorType::make();
 		ASSERT_TRUE(maybeReactor);
 		_reactor = maybeReactor.moveResult();
 	}
 
-	void onEvents() override {
-		++_calls;
-		take();
-	}
-
-	void take() {
-		for (auto const& event : _reactor->poll()) {
-			_last = event;
-			++_count;
-		}
-	}
-
-	/// The first event within some time, if there is one.
+	/// The last event of those that come first within some time, if there are any.
 	std::optional<Event> next(std::chrono::milliseconds time = 1s) {
-		_last.reset();
-		take();
-		if (!_last && _reactor->arm()) {
-			_iocontext.restart();
-			_iocontext.run_one_for(time);
-			while (!_last && _iocontext.poll_one() > 0) {}
+		auto const end = Clock::now() + time;
+		for (auto left = time; left >= 0ms; left = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now())) {
+			auto const events = _reactor->wait(left);
+			if (!events.empty()) {
+				return events.back();
+			}
+			if (Clock::now() >= end) {
+				break;
+			}
 		}
-		if (!_last) {
-			take();
-		}
-		return _last;
+		return std::nullopt;
 	}
 
 	asio::io_context				_iocontext;
 	std::unique_ptr<ReactorType>	_reactor;
-	std::optional<Event>			_last{};
-	int								_calls{0};
-	int								_count{0};
 };
 
 struct Names {
@@ -232,40 +219,48 @@ TYPED_TEST(TestReactor, aSocketCanBeRemovedWithItsEvent) {
 	ASSERT_FALSE(this->_reactor->add(pair.served.native(), Name, {.read = true}));
 	asio::write(pair.client, asio::buffer("abc", 3));
 	ASSERT_TRUE(this->next());
-	this->_reactor->arm();
 	this->_reactor->remove(pair.served.native());
 	pair.served.close();
 	EXPECT_FALSE(this->next(AMoment));
 }
 
-TYPED_TEST(TestReactor, callsOnceForEachArm) {
-	auto pair = typename TestFixture::Pair{this->_iocontext};
-	ASSERT_FALSE(this->_reactor->add(pair.served.native(), Name, {.read = true}));
-	ASSERT_TRUE(this->_reactor->arm());
-	asio::write(pair.client, asio::buffer("abc", 3));
-	this->_iocontext.run_for(AMoment);
-	EXPECT_EQ(1, this->_calls);
-	EXPECT_EQ(1, this->_count);
+TYPED_TEST(TestReactor, waitsNoLongerThanToldTo) {
+	using Clock = std::chrono::steady_clock;
+
+	auto const start = Clock::now();
+	EXPECT_TRUE(this->_reactor->wait(0ms).empty());
+	EXPECT_GT(start + 1s, Clock::now());
+	EXPECT_FALSE(this->next(AMoment));
+	EXPECT_LE(start + AMoment, Clock::now());
+	EXPECT_GT(start + 5s, Clock::now());
 }
 
-TYPED_TEST(TestReactor, doesNotKeepTheContextWhenDisarmed) {
-	if (this->_reactor->arm()) {
-		this->_reactor->disarm();
+TYPED_TEST(TestReactor, canBeWoken) {
+	this->_reactor->wake();	 // Before it waits
+	this->_reactor->wake();
+	EXPECT_TRUE(this->_reactor->wait(-1ms).empty());
+	EXPECT_FALSE(this->next(AMoment));
+
+	for (int i = 0; i < 100; ++i) {
+		auto other = std::thread{[this, i]() {
+			if (i % 2 == 0) {
+				std::this_thread::sleep_for(1ms);
+			}
+			this->_reactor->wake();
+		}};
+		EXPECT_TRUE(this->_reactor->wait(-1ms).empty());  // It would never end otherwise
+		other.join();
 	}
-	EXPECT_LT(this->_iocontext.run_for(10s), 10U);
-	EXPECT_TRUE(this->_iocontext.stopped());
-	EXPECT_EQ(0, this->_calls);
 }
 
-TYPED_TEST(TestReactor, canBeArmedAgainAtOnce) {
+TYPED_TEST(TestReactor, tellsOfDataWhenWoken) {
 	auto pair = typename TestFixture::Pair{this->_iocontext};
 	ASSERT_FALSE(this->_reactor->add(pair.served.native(), Name, {.read = true}));
-	this->_reactor->arm();
-	this->_reactor->disarm();
-	this->_reactor->arm();
 	asio::write(pair.client, asio::buffer("abc", 3));
-	this->_iocontext.run_for(AMoment);
-	EXPECT_EQ(1, this->_calls);
+	this->_reactor->wake();
+	auto const event = this->next();
+	ASSERT_TRUE(event);
+	EXPECT_EQ(Name, event->handle);
 }
 
 TYPED_TEST(TestReactor, watchesManySockets) {
@@ -278,15 +273,9 @@ TYPED_TEST(TestReactor, watchesManySockets) {
 
 	auto isFound = std::array<bool, 2 * TypeParam::MaxEvents>{};
 	for (int i = 0; i < 1000 && !std::ranges::all_of(isFound, std::identity{}); ++i) {
-		this->_reactor->arm();
-		this->_iocontext.restart();
-		this->_iocontext.run_one_for(100ms);
-		for (auto const& event : this->_reactor->poll()) {
+		for (auto const& event : this->_reactor->wait(100ms)) {
 			isFound[event.handle.slot] = true;
 			this->_reactor->change(pairs[event.handle.slot]->served.native(), event.handle, {});
-		}
-		if (this->_last) {  // The listener was called
-			isFound[this->_last->handle.slot] = true;
 		}
 	}
 	EXPECT_TRUE(std::ranges::all_of(isFound, std::identity{}));

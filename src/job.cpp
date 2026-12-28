@@ -18,54 +18,33 @@
  ******************************************************************************/
 #include "job.hpp"
 
-#include <utility>  // std::exchange
+#include "session.hpp"
+#include "shard.hpp"
 
 
+using namespace Solace;
 using namespace apsio::impl;
 
 
-Inbox::~Inbox() { destroyAll(); }
-
-
 void
-Inbox::push(Job& job) noexcept {
-	job.nextDone = _last.load(std::memory_order_relaxed);
-	while (!_last.compare_exchange_weak(job.nextDone, &job)) {}
-
-	// Sequentially consistent with onPosted: either that finds the job, or this posts again
-	if (!_isPosted.exchange(true)) {
-		postWithin(_storage, _iocontext, [self = shared_from_this()]() { self->onPosted(); });
+Job::run() noexcept {
+	if (isReturning) {
+		shard->onJobDone(std::unique_ptr<Job>{this});
+		return;
 	}
-}
 
-
-Job*
-Inbox::takeAll() noexcept {
-	Job* first = nullptr;
-	for (auto* job = _last.exchange(nullptr); job != nullptr;) {
-		auto* const earlier = std::exchange(job->nextDone, first);
-		first = job;
-		job = earlier;
-	}
-	return first;
-}
-
-
-void
-Inbox::onPosted() {
-	_isPosted.store(false);
-	if (_owner) {
-		_owner->onTurn();
+	if (kind == Kind::Send) {
+		sendError = sender->sendFromThread(*this);
 	} else {
-		destroyAll();
+		if (timing.isMeasured) {
+			timing.begun = RequestTiming::Clock::now();
+		}
+		outcome = mv(*work).run(isAbandoned);
+		if (timing.isMeasured) {
+			timing.done = RequestTiming::Clock::now();
+		}
 	}
-}
 
-
-void
-Inbox::destroyAll() noexcept {
-	for (auto* job = takeAll(); job != nullptr;) {
-		auto const done = std::unique_ptr<Job>{job};
-		job = done->nextDone;
-	}
+	isReturning = true;
+	shard->post(*this);  // From now on it can be gone
 }

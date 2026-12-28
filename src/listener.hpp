@@ -22,38 +22,40 @@
 #define APSIO_SRC_LISTENER_HPP
 
 
-#include "asio_utils.hpp"
 #include "apsio/server.hpp"
-#include "handlerStorage.hpp"  // runsOutOfMemory
-#include "levels.hpp"
+
+#include "asio_utils.hpp"
+#include "log.hpp"
+#include "outOfMemory.hpp"
 #include "session.hpp"
+#include "sessionBase.hpp"
 #include "shard.hpp"
 #include "shardMember.hpp"
 #include "socket.hpp"
 #include "socketPeer.hpp"
 
 #include <algorithm>  // std::min
-#include <array>
 #include <chrono>
-#include <list>
 #include <memory>
-#include <span>
 #include <string>
-#include <vector>
 
 
-namespace apsio {
+namespace apsio::impl {
 
+/// Accepts connections in its turns. The shard owns it.
+class ListenerBase : public ShardMember {
+public:
+	virtual ~ListenerBase() = default;
 
-/// A listener that has not begun to listen.
-struct ListenerBase : public Server::ConnectionListener {
-	using Server::ConnectionListener::ConnectionListener;
+	virtual Result<void> listen(Solace::DialString endpoint) = 0;
 
-	virtual Result<void> listen(Solace::DialString ds) = 0;
+	/// Accept no more connections. This has no turns after that.
+	virtual void close() noexcept = 0;
+
+	/// Read the files of a TLS endpoint again, and end sessions whose client is not accepted any more.
+	virtual Result<void> reloadCredentials() = 0;
 };
 
-
-namespace impl {
 
 /// Tells the files of this host apart: two paths with the same id are the same file.
 struct FileId {
@@ -130,89 +132,6 @@ constexpr int KeepAliveCount = 6;
 void prepareRemoteConnection(NativeSocket connection) noexcept;
 
 
-/**
- * Sessions of a listener that have not ended. Each holds an entry, which it drops when it ends: that takes the same time
- * however many there are. Used by the thread of the server only.
- */
-template <typename SessionType>
-struct SessionList {
-	struct Entry {
-		/// @throws std::bad_alloc
-		explicit Entry(std::shared_ptr<SessionList> list)
-			: _list{Solace::mv(list)}
-			, _place{_list->_sessions.emplace(_list->_sessions.end())}
-		{
-			_list->_levels->sessions += 1;
-		}
-
-		~Entry() {
-			_list->_sessions.erase(_place);
-			_list->_levels->sessions -= 1;
-		}
-
-		Entry(Entry const&) = delete;
-		Entry& operator= (Entry const&) = delete;
-
-		void setSession(std::shared_ptr<SessionType> const& session) noexcept { *_place = session; }
-
-	private:
-		std::shared_ptr<SessionList>								_list;  //!< It can outlive the listener
-		typename std::list<std::weak_ptr<SessionType>>::iterator	_place;
-	};
-
-	/// @param levels Counts the sessions of all listeners of a server.
-	explicit SessionList(std::shared_ptr<Levels> levels) noexcept
-		: _levels{Solace::mv(levels)}
-	{}
-
-	size_t size() const noexcept { return _sessions.size(); }
-
-	/// Keep all sessions alive, so that they can end meanwhile. @throws std::bad_alloc
-	std::vector<std::shared_ptr<SessionType>>
-	hold() const {
-		std::vector<std::shared_ptr<SessionType>> sessions;
-		sessions.reserve(_sessions.size());
-		for (auto const& weakSession : _sessions) {
-			if (auto session = weakSession.lock()) {
-				sessions.push_back(Solace::mv(session));
-			}
-		}
-
-		return sessions;
-	}
-
-	/// End up to a number of sessions, the newest first. Each leaves the list when it ends. @return How many ended
-	size_t
-	endNewest(size_t count) noexcept {
-		std::array<std::shared_ptr<SessionType>, 64> newest;
-		size_t ended = 0;
-		while (ended < count) {
-			size_t found = 0;
-			auto const wanted = std::min(newest.size(), count - ended);
-			for (auto it = _sessions.rbegin(); it != _sessions.rend() && found < wanted; ++it) {
-				if (auto session = it->lock()) {
-					newest[found++] = Solace::mv(session);
-				}
-			}
-			for (auto& session : std::span{newest}.first(found)) {
-				session->shed();
-				session.reset();
-			}
-			ended += found;
-			if (found < wanted) {
-				break;
-			}
-		}
-
-		return ended;
-	}
-
-private:
-	std::list<std::weak_ptr<SessionType>>	_sessions;
-	std::shared_ptr<Levels>					_levels;
-};
-
-
 /// Unix sockets.
 struct LocalProtocol {
 	static constexpr bool IsLocal = true;
@@ -231,27 +150,23 @@ struct TcpProtocol {
 template <typename ProtocolType>
 struct Transport {
 	using SessionType = ClientSession;
-	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
 
 	Result<std::shared_ptr<SessionType>>
-	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+	spawn(Socket&& connection, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
 		constexpr auto IsRemote = !ProtocolType::IsLocal;
 		auto peer = Auth::Peer{};
 		if constexpr (IsRemote) {
 			prepareRemoteConnection(connection.native());
-			Log{server.log()}.info("Remote connection from: '{}'", PeerName{connection.native()}.view());
+			Log{shard.log()}.info("Remote connection from: '{}'", PeerName{connection.native()}.view());
 		} else {
-			logLocalConnection(Log{server.log()}, connection.native());
+			logLocalConnection(Log{shard.log()}, connection.native());
 			peer = localPeerOf(connection.native());
 		}
-		return ClientSession::make(Connection{Solace::mv(connection), IsRemote}, peer, server, Solace::mv(authPolicy),
-								   observer, Solace::mv(config), Solace::mv(connectionToken));
+		return ClientSession::make(Connection{Solace::mv(connection), IsRemote}, peer, shard, Solace::mv(endpoint));
 	}
 
 	/// Read the settings again and apply them to sessions.
-	template <typename Sessions>
-	Result<void> reload(Shard&, Sessions const&) { return Solace::Ok(); }
+	Result<void> reload(Shard&, Endpoint const&) { return Solace::Ok(); }
 };
 
 
@@ -260,19 +175,14 @@ struct Transport {
  * any more.
  */
 template<typename ProtocolType>
-class SocketListener final
-	: public ListenerBase
-	, public ShardMember {
+class SocketListener final : public ListenerBase {
 public:
 	using SessionType = typename Transport<ProtocolType>::SessionType;
 
-	SocketListener(Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-				   Server::BaseConfig config, Transport<ProtocolType>&& transport)
-		: ListenerBase{server, Solace::mv(authPolicy), observer}
-		, _shard{&server.shard()}
-		, _config{std::make_shared<Server::BaseConfig const>(Solace::mv(config))}
+	SocketListener(Shard& shard, std::shared_ptr<Endpoint> endpoint, Transport<ProtocolType>&& transport) noexcept
+		: _shard{shard}
+		, _endpoint{Solace::mv(endpoint)}
 		, _transport{Solace::mv(transport)}
-		, _sessions{std::make_shared<SessionList<SessionType>>(server.levels())}
 	{}
 
 	Result<void>
@@ -283,67 +193,37 @@ public:
 		}
 		_listening = maybeSocket.moveResult();
 
-		// The text of the endpoint is the caller's: keep a copy for the observer
-		_address.assign(ds.address.data(), ds.address.size());
-		_service.assign(ds.service.data(), ds.service.size());
-		_boundTo = Solace::DialString{ds.protocol, asView(_address), asView(_service)};
-
-		_shard->add(shared_from_this());
+		_shard.add(shared_from_this());
 		_isMember = true;
 		if (auto const ec = wait()) {
-			terminate();
+			close();
 			return fromAsioError(ec);
 		}
 
 		return Solace::Ok();
 	}
 
-	Result<void>
-	terminate() override {
-		auto const keeper = shared_from_this();
-		if (_shard && _isMember) {
+	void
+	close() noexcept override {
+		if (_isMember) {
 			stopWaiting();
-			_shard->remove(*this);
+			_shard.remove(*this);
 			_isMember = false;
 		}
 		_listening.file.remove();
 		_listening.socket.close();
-
-		return Solace::Ok();
 	}
 
-	size_t
-	shedClients(size_t count) noexcept override {
-		auto const sessions = _sessions;  // The observer can drop this listener
-		return sessions->endNewest(count);
-	}
-
-	Result<void>
-	reloadCredentials() override {
-		auto result = Result<void>{Solace::Ok()};
-		auto const isWithoutMemory = runsOutOfMemory([&]() {
-			result = _transport.reload(server().shard(), _sessions->hold());
-		});
-
-		if (isWithoutMemory) {
-			return makeError(Solace::GenericError::NOMEM, "credentials");
-		}
-
-		return result;
-	}
+	Result<void> reloadCredentials() override { return _transport.reload(_shard, *_endpoint); }
 
 	// For the shard:
 
 	void
 	advance(Event const& event) override {
-		if (!isListening()) {
-			return;
-		}
-
 		if constexpr (ProtocolType::ShakesHands) {
-			if (_shard->handshakes().isFull()) {	 // Those who are not accepted yet lose no time
+			if (_shard.handshakes().isFull()) {	 // Those who are not accepted yet lose no time
 				stopWaiting();
-				_shard->clock().set(*this, _shard->now() + PauseDelay);
+				_shard.clock().set(*this, _shard.now() + PauseDelay);
 				return;
 			}
 		}
@@ -373,9 +253,6 @@ public:
 
 	void
 	onClock(TimePoint) override {
-		if (!isListening()) {
-			return;
-		}
 		if (auto const ec = wait()) {
 			report(fromAsioError(ec));
 			acceptLater();
@@ -384,37 +261,28 @@ public:
 
 	void endWithoutMemory() noexcept override { acceptLater(); }
 
-	void
-	abandon() noexcept override {
-		Clock::drop(*this);
-		_shard = nullptr;
-	}
-
 private:
 	using Delay = std::chrono::milliseconds;
 	static constexpr Delay MinRetryDelay{10};
 	static constexpr Delay MaxRetryDelay{1000};
 	static constexpr Delay PauseDelay{10};
 
-	/// The observer can terminate this whenever it is called. The server and the observer may be gone after that.
-	bool isListening() const noexcept { return _shard && _listening.socket.isOpen(); }
-
 	Solace::Result<ListeningSocket, asio::error_code>
 	open(Solace::DialString const& ds) const {
 		if constexpr (ProtocolType::IsLocal) {
-			return _config->inheritedSocket ? adoptSocket(*_config->inheritedSocket)
-											: listenOnPath(ds, _config->backlog);
+			return _endpoint->config.inheritedSocket ? adoptSocket(*_endpoint->config.inheritedSocket)
+											: listenOnPath(ds, _endpoint->config.backlog);
 		} else {
-			if (_config->inheritedSocket) {
+			if (_endpoint->config.inheritedSocket) {
 				return asio::error_code{asio::error::operation_not_supported};
 			}
-			return listenOnPort(ds, _config->backlog);
+			return listenOnPort(ds, _endpoint->config.backlog);
 		}
 	}
 
 	asio::error_code
 	wait() noexcept {
-		auto const ec = _shard->reactor().add(_listening.socket.native(), handle, {.read = true});
+		auto const ec = _shard.reactor().add(_listening.socket.native(), handle, {.read = true});
 		_isWaiting = !ec;
 		return ec;
 	}
@@ -422,7 +290,7 @@ private:
 	void
 	stopWaiting() noexcept {
 		if (_isWaiting) {
-			_shard->reactor().remove(_listening.socket.native());
+			_shard.reactor().remove(_listening.socket.native());
 			_isWaiting = false;
 		}
 	}
@@ -430,97 +298,65 @@ private:
 	/// Accept again after a while: an error such as running out of file descriptors passes, but not at once.
 	void
 	acceptLater() noexcept {
-		if (!isListening()) {
-			return;
-		}
-
 		stopWaiting();
-		_shard->clock().set(*this, _shard->now() + _retryDelay);
+		_shard.clock().set(*this, _shard.now() + _retryDelay);
 		_retryDelay = std::min(_retryDelay * 2, MaxRetryDelay);
 	}
 
 	void
 	count(ClientEvent event) noexcept {
-		if (auto* const metrics = _server.metrics()) {
+		if (auto* const metrics = _shard.metrics()) {
 			metrics->onClient(event);
 		}
 	}
 
 	void
-	report(Error const& error) {
-		runsOutOfMemory([&]() { observer().onError(_boundTo, error); });
+	report(Error const& error) noexcept {
+		runsOutOfMemory([&]() {
+			Log{_shard.log()}.error("Can not accept connections on '{}': {}", _endpoint->name, error);
+		});
 	}
 
 	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
 	void
 	startSession(Socket&& peer) {
-		if (_server.refusesClients()) {  // Not logged: there can be very many, and the application knows
+		if (_shard.refusesClients()) {  // Not logged: there can be very many, and the application knows
 			count(ClientEvent::RefusedBusy);
 			peer.resetOnClose();
 			return;
 		}
 
-		if (_sessions->size() >= _config->maxConnections) {  // The peer is dropped: its connection closes
+		if (_endpoint->clientCount >= _endpoint->config.maxConnections) {  // The peer is dropped: its connection closes
 			count(ClientEvent::RefusedFull);
 			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
 			return;
 		}
 
-		auto entry = std::make_shared<typename SessionList<SessionType>::Entry>(_sessions);
-		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, entry);
-		if (!session) {
+		auto maybeSession = _transport.spawn(Solace::mv(peer), _shard, _endpoint);
+		if (!maybeSession) {
 			count(ClientEvent::NoMemory);
-			report(session.getError());
+			report(maybeSession.getError());
 			return;
 		}
 
-		entry->setSession(*session);
-		entry.reset();  // From now on it is the session's
 		count(ClientEvent::Connected);
-
-		// The observer comes first: a session can end as soon as it starts
-		_server.shard().guarded(**session, [&]() {
-			observer().onSessionAccepted(_boundTo, *session);
-			(*session)->start();
-		});
+		auto const& session = *maybeSession;
+		_shard.guarded(*session, [&]() { session->start(); });
 	}
 
-	static Solace::StringView
-	asView(std::string const& text) noexcept {
-		return {text.data(), static_cast<Solace::StringView::size_type>(text.size())};
-	}
-
-	Shard*										_shard;	 //!< Or nullptr, once the server is gone
-	std::shared_ptr<Server::BaseConfig const>	_config;  //!< Shared with the sessions
-	Transport<ProtocolType>						_transport;
-	ListeningSocket								_listening{};
-	bool										_isMember{false};
-	bool										_isWaiting{false};  //!< The Reactor knows the socket
-	Delay										_retryDelay{MinRetryDelay};
-	std::shared_ptr<SessionList<SessionType>>	_sessions;
-
-	std::string									_address{};
-	std::string									_service{};
-	Solace::DialString							_boundTo{};  //!< Views into the texts above
+	Shard&						_shard;
+	std::shared_ptr<Endpoint>	_endpoint;  //!< Shared with the sessions
+	Transport<ProtocolType>		_transport;
+	ListeningSocket				_listening{};
+	bool						_isMember{false};
+	bool						_isWaiting{false};  //!< The Reactor knows the socket
+	Delay						_retryDelay{MinRetryDelay};
 };
 
 
-}  // namespace impl
-
-
-/**
- * Create a new instance of a connection listener for a given protocol.
- * @param protocol Protocol to create a listener for.
- * @param server IO object
- * @param observer Session lifecycle observer
- * @param config Listener configuration
- * @return A resulting listener or an error.
- */
+/// Make the listener for an endpoint, whose protocol decides what kind it is. It does not listen yet.
 Result<std::shared_ptr<ListenerBase>>
-createListener(Solace::AtomValue protocol,
-			   Server& server,
-			   Observer& observer,
-			   Server::Config&& config);
+createListener(Shard& shard, Solace::DialString endpoint, Server::Config&& config);
 
-}  // namespace apsio
+}  // namespace apsio::impl
 #endif  // APSIO_SRC_LISTENER_HPP

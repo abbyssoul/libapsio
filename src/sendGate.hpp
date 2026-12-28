@@ -23,7 +23,7 @@
 
 #include "intrusiveList.hpp"
 #include "levels.hpp"
-#include "turnHost.hpp"  // Wakeable
+#include "wakeable.hpp"
 
 #include <solace/types.hpp>
 

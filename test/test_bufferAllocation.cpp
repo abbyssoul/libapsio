@@ -17,6 +17,7 @@
 #include "job.hpp"
 #include "failAllocation.hpp"
 #include "sendGate.hpp"
+#include "wakeable.hpp"
 
 #include <solace/utils.hpp>
 
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <memory>
 #include <type_traits>
+#include <utility>  // std::exchange
 #include <vector>
 
 
@@ -48,7 +50,7 @@ struct Content final : kasofs::SharedContent {
 	kasofs::Result<void> sync() override { return Solace::Ok(); }
 };
 
-/// Isolate the operation itself from driver creation and Asio's executor queue.
+/// Isolate the operation itself from driver creation and from the threads.
 bool
 runsWithoutAllocation(FileWork::Reply reply, bool abandon) {
 	auto	   content	= std::make_shared<Content>();
@@ -103,19 +105,11 @@ private:
 };
 
 
-/// Does what a shard does in each turn.
-template <typename Deliver>
-struct Turns final : apsio::impl::TurnHost::Runner {
-	Turns(apsio::impl::TurnHost& host, Deliver&& deliver) noexcept
-		: _deliver{Solace::mv(deliver)}
-	{
-		host.setRunner(this);
-	}
+/// Notes that there is something to do.
+struct Wakeup final : apsio::impl::Wakeable {
+	void wake() noexcept override { isWoken = true; }
 
-	void onTurn() override { _deliver(); }
-
-private:
-	Deliver _deliver;
+	bool isWoken{false};
 };
 
 
@@ -125,11 +119,9 @@ bool
 servesWithoutAllocation(bool isWarm) {
 	using apsio::impl::BufferPool;
 
-	asio::io_context	  io;
+	Wakeup				  wakeup;
 	Solace::MemoryManager memory{BufferPool::SizeStep};
-	apsio::impl::TurnHost host{io};
-	auto const			  pool = std::make_shared<BufferPool>(host, memory);
-	[[maybe_unused]] auto const turns = Turns{host, [&]() { pool->deliver(); }};
+	auto const			  pool = std::make_shared<BufferPool>(wakeup, memory);
 	std::size_t			  next = 0;
 
 	if (isWarm) {  // The pool has kept a buffer before, so it has space to do that again
@@ -152,7 +144,9 @@ servesWithoutAllocation(bool isWarm) {
 	}
 	auto const isEarly = (next != 1);
 	owner.held.giveBack();
-	io.run();
+	while (std::exchange(wakeup.isWoken, false)) {
+		pool->deliver();
+	}
 	failAllocation = false;
 
 	// Without space to keep the buffer it is freed, and there is no memory for another: then the answer is an error
@@ -187,15 +181,8 @@ bool
 sendsWithoutAllocation() {
 	using apsio::impl::SendGate;
 
-	asio::io_context	 io;
-	apsio::impl::TurnHost host{io};
-	SendGate			 gate{host};
-	[[maybe_unused]] auto const turns = Turns{host, [&]() {
-		gate.deliver();
-		if (auto const look = gate.nextLook()) {
-			host.wakeAt(*look);
-		}
-	}};
+	Wakeup	 wakeup;
+	SendGate gate{wakeup};
 	std::vector<std::shared_ptr<Sender>> senders;
 	for (std::size_t i = 0; i < 1000; ++i) {
 		senders.push_back(std::make_shared<Sender>(gate));
@@ -206,7 +193,9 @@ sendsWithoutAllocation() {
 		gate.enter(*sender);
 	}
 	gate.leave(*senders.front());
-	io.run();
+	while (std::exchange(wakeup.isWoken, false) || gate.nextLook()) {
+		gate.deliver();
+	}
 	failAllocation = false;
 
 	auto const hasTurnFrom = senders.begin() + static_cast<std::ptrdiff_t>(SendGate::MaxTurns);

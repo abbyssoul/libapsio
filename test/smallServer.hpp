@@ -23,7 +23,8 @@
 #ifndef APSIO_TEST_SMALLSERVER_HPP
 #define APSIO_TEST_SMALLSERVER_HPP
 
-#include <apsio/simpleServer.hpp>
+#include <apsio/server.hpp>
+#include <kasofs/vfs.hpp>
 
 #include <solace/utils.hpp>
 #include <styxe/styxe.hpp>

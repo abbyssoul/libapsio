@@ -13,19 +13,19 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
-#include <apsio/simpleServer.hpp>
+#include <apsio/server.hpp>
 
 #include "consoleLog.hpp"
 #include "regularFs.hpp"
+#include "signals.hpp"
 
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <solace/posixErrorDomain.hpp>
 #include <solace/output_utils.hpp>
 
-#include <asio/signal_set.hpp>
-
 #include <iostream>
 #include <filesystem>  // C++17 filesystem for file name handling
+#include <thread>
 
 #include <stdlib.h>
 #include <unistd.h>  // getuid
@@ -251,20 +251,6 @@ int main(int argc, char* const* argv) {
 		return logAndExit("Error parsing dial-string", maybeBind);
 	}
 
-	asio::io_context iocontext;
-
-	// Setup handlers of CTRL-C and kill signals
-	asio::signal_set stopSignals{iocontext, SIGINT, SIGTERM};
-	stopSignals.async_wait([&] (asio::error_code const& error, int signal_number) {
-		if (error) {
-			std::cerr << "Error waiting for a Signal: " << error.message() << std::endl;
-			return;
-		}
-
-		std::clog << "Terminate signal " << signal_number << " received. stopping" << std::endl;
-		iocontext.stop();
-	});
-
 	// Create a new vfs with mounted files
 	kasofs::VfsId ramFsId{};
 	auto maybeVfs = makeVFS(argc, argv, ramFsId);
@@ -273,36 +259,33 @@ int main(int argc, char* const* argv) {
 	}
 
 	auto log = ConsoleLog{};
-	auto mockServer = apsio::SimpleServer{iocontext, *maybeVfs, Solace::getSystemHeapMemoryManager(), {}, &log};
+	auto maybeServer = apsio::Server::make(*maybeVfs, Solace::getSystemHeapMemoryManager(), {}, &log);
+	if (!maybeServer) {
+		return logAndExit("Error making the server", maybeServer);
+	}
+	auto const server = maybeServer.moveResult();
 	auto maybeConfig = configure(ramFsId, *maybeBind);
 	if (!maybeConfig) {
 		return logAndExit("Error configuring the server", maybeConfig);
 	}
 
-	auto maybeListener = mockServer.listen(*maybeBind, maybeConfig.moveResult());
-	if (!maybeListener) {
-		return logAndExit("Error attempting to listen", maybeListener);
+	auto const listening = server->listen(*maybeBind, maybeConfig.moveResult());
+	if (!listening) {
+		return logAndExit("Error attempting to listen", listening);
 	}
 
-	// Setup signale handlers of SIGHUP - makes server stop accepting new connections.
-	asio::signal_set stopAcceptingSignals{iocontext, SIGHUP};
-	stopAcceptingSignals.async_wait([&] (asio::error_code const& error, int signal_number) {
-		if (error) {
-			std::cerr << "Error waiting for a Signal: " << error.message() << std::endl;
-			return;
-		}
-
-		std::clog << "Stop listening due to signal" << signal_number << std::endl;
-		if (auto& listener = *maybeListener) {
-			listener->terminate();
-			listener.reset();
-		}
-	});
+	// Another thread waits for CTRL-C and kill, as this one serves clients
+	auto const signals = Signals{SIGINT, SIGTERM};
+	auto stopper = std::thread{[&]() {
+		auto const number = signals.wait();
+		std::clog << "Terminate signal " << number << " received. stopping" << std::endl;
+		server->stop();
+	}};
 
 	std::clog << "Listening on: '" << *maybeBind << "'\n";
-	iocontext.run();
+	server->run();  // When it returns, the files that clients had open are closed
+	stopper.join();
 
-	mockServer.terminate();  // Closes the files that clients have open, while the VFS still exists
 	std::clog << "done\n";
 
 	return EXIT_SUCCESS;
