@@ -3163,6 +3163,34 @@ TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
 	runServer();
 }
 
+TEST_F(TestSlowDisk, requestsWaitForMemoryInTheKernel) {
+	static auto memory = MemoryManager{LargeMessageSize};
+	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	_config.maxConnections = 300;
+	listen(server, true);
+	auto const data = std::string(4000, 'x');
+	auto clients = std::vector<Client>{};
+	for (int i = 0; i < 200; ++i) {
+		clients.push_back(open());
+	}
+	for (auto& client : clients) {  // All of them together do not fit
+		client.post(styxe::Request::Write{{2, 1}, wrapMemory(data.data(), data.size())});
+	}
+	runServer();
+	EXPECT_LT(0U, server.buffers().takeWaiting().now);
+	EXPECT_LE(memory.size() + server.buffers().reservedSize(), memory.capacity());
+
+	_disk->release({1});
+	for (auto& client : clients) {
+		ASSERT_TRUE(is<styxe::Response::Write>(client.receive()));  // None was closed
+	}
+	runServer();
+	EXPECT_EQ(0U, server.buffers().takeWaiting().now);
+
+	server.terminate();
+	runServer();
+}
+
 TEST_F(TestSlowDisk, sessionsWaitForLargeBuffersInLine) {
 	static auto memory = MemoryManager{LargeMessageSize};
 	{

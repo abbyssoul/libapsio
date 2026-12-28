@@ -112,6 +112,13 @@ BufferPool::take(size_type size, Receiver& receiver) {
 
 
 void
+BufferPool::waitForRoom(Receiver& receiver) noexcept {
+	_waitingForRoom.push(receiver);
+	_waitingCount.add();
+}
+
+
+void
 BufferPool::leave(Receiver& receiver) noexcept {
 	if (isWaiting(receiver)) {
 		_waiting.remove(receiver);
@@ -143,7 +150,7 @@ BufferPool::makeRoom(size_type size) noexcept {
 bool
 BufferPool::allowsMoreWork(size_type size) noexcept {
 	auto const capacity = _memoryManager.capacity();
-	return ofSessions() + size <= capacity - 2 * (capacity / ShareOfOthers) && makeRoom(size);
+	return ofSessions() + size <= capacity - 2 * (capacity / ShareOfOthers) && makeRoom(size + roomForSmall());
 }
 
 
@@ -160,7 +167,17 @@ BufferPool::allocate(size_type size) noexcept {
 apsio::Result<ReservedMemory>
 BufferPool::reserve(size_type size) noexcept {
 	auto const capacity = _memoryManager.capacity();
-	if (ofSessions() + size > capacity - capacity / ShareOfOthers || !makeRoom(size)) {
+	if (ofSessions() + size > capacity - capacity / ShareOfOthers) {
+		return makeError(GenericError::NOMEM, "session");
+	}
+
+	return reserveForWork(size);
+}
+
+
+apsio::Result<ReservedMemory>
+BufferPool::reserveForWork(size_type size) noexcept {
+	if (!makeRoom(size)) {
 		return makeError(GenericError::NOMEM, "session");
 	}
 
@@ -238,11 +255,17 @@ BufferPool::deliver() {
 	while (auto* const receiver = _waiting.front()) {
 		auto maybeBuffer = tryTake(receiver->sizeWanted);
 		if (!maybeBuffer && _lentCount > 0) {  // The next one that is given back leads here again
-			return;
+			break;
 		}
 
 		_waiting.remove(*receiver);
 		_waitingCount.remove();
 		receiver->onBuffer(mv(maybeBuffer));
+	}
+
+	while (isRoomWanted()) {
+		auto* const receiver = _waitingForRoom.pop();
+		_waitingCount.remove();
+		receiver->onRoom();
 	}
 }

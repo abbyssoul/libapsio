@@ -413,7 +413,7 @@ ClientSession::advance(Event const& event) {
 	finishJobs();
 	sendQueue();
 	handleRequests(text);
-	if (hasArrived && canReceive()) {
+	if (hasArrived && canReceive() && hasRoomFor(text)) {
 		receive(text);
 		handleRequests(text);
 		if (_large.isActive() && canReceive()) {  // The rest of a large request has often arrived with its beginning
@@ -521,6 +521,15 @@ ClientSession::onBuffer(apsio::Result<LentBuffer>&& result) {
 
 
 void
+ClientSession::onRoom() noexcept {
+	if (_metrics) {
+		_memoryWait += RequestTiming::Clock::now() - _wantedAt;
+	}
+	markReady();
+}
+
+
+void
 ClientSession::onSendTurn() noexcept {
 	_hasSendTurn = true;
 	markReady();
@@ -599,6 +608,23 @@ ClientSession::load(Text& text) const noexcept {
 	if (_kept.size > _kept.textSize) {
 		text.records = _kept.records();
 	}
+}
+
+
+bool
+ClientSession::hasRoomFor(Text const& text) noexcept {
+	auto& buffers = _shard->buffers();
+	auto const isInRest = text.size() > 0 || !text.records.empty() || _large.isActive();
+	if (isInRest || buffers.hasRoom()) {  // The memory of a part is only free again when the rest has come
+		return true;
+	}
+
+	if (_metrics) {
+		_wantedAt = RequestTiming::Clock::now();
+	}
+	_waits = Waits::Room;
+	buffers.waitForRoom(*this);
+	return false;
 }
 
 
@@ -960,7 +986,7 @@ bool
 ClientSession::hasSpareJob() {
 	auto& spare = _shard->spareJob();
 	if (!spare) {
-		auto maybeMemory = _shard->buffers().reserve(sizeof(Job));
+		auto maybeMemory = _shard->buffers().reserveForWork(sizeof(Job));
 		if (!maybeMemory) {
 			return false;
 		}

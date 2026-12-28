@@ -154,6 +154,7 @@ public:
 
 	void onNews() noexcept override;
 	void onBuffer(Result<LentBuffer>&& result) override;
+	void onRoom() noexcept override;
 	void onSendTurn() noexcept override;
 	bool hasArrived() noexcept override;
 
@@ -176,7 +177,8 @@ private:
 		Names,	  //!< Work on names has to be done, for later requests to find what it left
 		Writes,	  //!< The request applies to a file as earlier writes leave it
 		AllWork,  //!< A new session begins: nothing of the old one may happen after that
-		Memory	  //!< It needs a large buffer
+		Memory,	  //!< It needs a large buffer
+		Room	  //!< There is no memory for what may arrive, so it stays in the kernel
 	};
 
 	/// What the client has to do before some time.
@@ -239,6 +241,10 @@ private:
 
 	/// Receive once.
 	void receive(Text& text);
+
+	/// Whether what arrives can be kept. If not, the session waits until it can.
+	bool hasRoomFor(Text const& text) noexcept;
+
 
 	/// Take note of what was received, and decrypt all records that are whole.
 	void takeReceived(Text& text, Received received, size_t wantedSize);

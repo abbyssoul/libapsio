@@ -234,7 +234,7 @@ Shard::settle() noexcept {
 		return;
 	}
 
-	if (!_ready.empty() || !_reactor->arm()) {
+	if (!_ready.empty() || _buffers.isRoomWanted() || !_reactor->arm()) {
 		_host.wake();
 	}
 	auto next = _clock.next();

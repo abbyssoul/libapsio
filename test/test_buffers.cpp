@@ -52,6 +52,8 @@ struct TestBuffers : public ::testing::Test, public TurnHost::Runner {
 			}
 		}
 
+		void onRoom() noexcept override { _test.events += _name; }
+
 		TestBuffers& _test;
 		char		 _name;
 	};
@@ -77,6 +79,29 @@ struct TestBuffers : public ::testing::Test, public TurnHost::Runner {
 };
 
 }  // anonymous namespace
+
+
+TEST_F(TestBuffers, roomIsWaitedFor) {
+	EXPECT_TRUE(_pool->hasRoom());
+	auto small = memory.allocate(15 * Step + 1);
+	ASSERT_TRUE(small.isOk());
+	EXPECT_FALSE(_pool->hasRoom());
+	for (auto const name : {'a', 'b', 'c'}) {
+		_pool->waitForRoom(requests.emplace_back(*this, name));
+	}
+	_pool->leave(requests[1]);
+	_pool->deliver();
+	EXPECT_EQ("", events);
+	EXPECT_FALSE(_pool->isRoomWanted());
+	EXPECT_EQ(2U, _pool->takeWaiting().now);
+
+	small = memory.allocate(Step);
+	EXPECT_TRUE(_pool->isRoomWanted());
+	_pool->deliver();
+	EXPECT_EQ("ac", events);
+	EXPECT_FALSE(_pool->isRoomWanted());
+	EXPECT_EQ(0U, _pool->takeWaiting().now);
+}
 
 
 TEST_F(TestBuffers, areUsedAgain) {

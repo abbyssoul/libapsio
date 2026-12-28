@@ -99,6 +99,9 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 		/// Called once for each time that it asks, but not if it has stopped waiting, @see leave
 		virtual void onBuffer(Result<LentBuffer>&& result) = 0;
 
+		/// Called once after waitForRoom.
+		virtual void onRoom() noexcept {}
+
 	protected:
 		~Receiver() = default;
 
@@ -140,8 +143,20 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	/// Stop to wait. This does nothing for one that does not.
 	void leave(Receiver& receiver) noexcept;
 
-	/// Give buffers to those who wait, in their order, as far as there is memory.
+	/// Give buffers to those who wait, in their order, as far as there is memory. Then tell those who wait for room.
 	void deliver();
+
+	/**
+	 * Whether there is memory for small messages that arrive, with some left for those that have arrived in part. Who
+	 * holds nothing yet should not receive without it: what stays in the kernel can wait, and what was received can not.
+	 */
+	bool hasRoom() noexcept { return makeRoom(roomForSmall()); }
+
+	/// Wait until there is room. Who does this must not hold memory that is not counted as lent, or all could wait.
+	void waitForRoom(Receiver& receiver) noexcept;
+
+	/// Whether somebody waits for room that is there now: memory for small messages is given back without a notice.
+	bool isRoomWanted() noexcept { return !_waitingForRoom.empty() && hasRoom(); }
 
 	/**
 	 * Whether a session can work on one more request besides others, which takes this much. Some memory has to be left for
@@ -161,6 +176,10 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	Result<ReservedMemory>
 	reserve(size_type size) noexcept;
 
+	/// Count memory for the work of a session that is here already. It may use what new sessions may not.
+	Result<ReservedMemory>
+	reserveForWork(size_type size) noexcept;
+
 	/// Memory that is counted, but not allocated here.
 	size_type reservedSize() const noexcept { return _reservedSize; }
 
@@ -179,6 +198,8 @@ private:
 
 	/// Part of the memory that is left to the others: to sessions by large messages, and the other way around.
 	static constexpr size_type ShareOfOthers = 8;
+
+	size_type roomForSmall() const noexcept { return _memoryManager.capacity() / (2 * ShareOfOthers); }
 
 	/// Memory of sessions, without what they have borrowed.
 	size_type ofSessions() const noexcept { return _memoryManager.size() - _lentSize - _idleSize + _reservedSize; }
@@ -202,6 +223,7 @@ private:
 	size_type												_reservedSize{0};
 	size_t													_lentCount{0};
 	IntrusiveList<Receiver, BufferPool>						_waiting{};
+	IntrusiveList<Receiver, BufferPool>						_waitingForRoom{};  //!< Each is in one of the two lists
 	LevelCounter											_waitingCount{};
 };
 
