@@ -27,6 +27,9 @@
 #include "levels.hpp"
 #include "pipes.hpp"
 #include "protocol.hpp"
+#if defined(APSIO_WITH_TLS)
+#include "tlsLink.hpp"
+#endif
 
 #include <styxe/styxe.hpp>
 
@@ -77,6 +80,9 @@ struct Job : public ListHook<ClientSession> {
 	LentBuffer						largeAnswer{};
 	Solace::MemoryView				response{};
 	size_t							sentSize{0};  //!< Of the response, if the library encrypts
+#if defined(APSIO_WITH_TLS)
+	std::unique_ptr<TlsSealer>		sealer{};  //!< Lent while a thread encrypts it
+#endif
 	PipedMessage					message{};  //!< What is left of the response otherwise
 
 	std::optional<FileWork>			work{};

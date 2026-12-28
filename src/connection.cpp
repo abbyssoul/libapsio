@@ -100,13 +100,10 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 			return Next::Done;
 		}
 		_link.emplace(maybeLink.moveResult());
-		if (secrets.usesKernel != 0) {
-			_link->useKernel(connection.native());
-		}
-		auto const* const sender = _link->sendsInKernel() ? "kernel" : "library";
+		_wantsKernel = secrets.usesKernel != 0;
 		ec = confirmHandOver(_socket.native());
 		if (!ec) {
-			log.info("The gateway has handed a connection over: the {} encrypts, and the library decrypts", sender);
+			log.info("The gateway has handed a connection over");
 			_gateway = mv(_socket);
 			_socket = mv(connection);
 			_isRemote = true;
@@ -116,11 +113,7 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 		return Next::Done;
 	}
 
-	auto const next = shakeHands(log, records, ec);
-	if (next == Next::Done && !ec) {
-		chooseSender(log);
-	}
-	return next;
+	return shakeHands(log, records, ec);
 }
 
 
@@ -144,17 +137,32 @@ Connection::shakeHands(Log const& log, MutableMemoryView& records, asio::error_c
 	_wantsKernel = _acceptance->usesKernel();
 	_acceptance.reset();
 	records = left;
+	log.info("TLS: connection of '{}'", user());
 	return Next::Done;
 }
 
 
-void
-Connection::chooseSender(Log const& log) noexcept {
-	if (_wantsKernel) {
-		_link->useKernel(_socket.native());
+asio::error_code
+Connection::sealAndSend(MemoryView text, size_t& sentSize, TlsSealer& sealer) noexcept {
+	while (sentSize < text.size()) {
+		auto const end = std::min<size_t>(sentSize + TlsWorkspace::MaxSealedText, text.size());
+		auto const maybeSealed = _link->seal(sealer.ciphers, text.slice(sentSize, end), sealer.sealed.view());
+		if (!maybeSealed) {
+			return std::make_error_code(std::errc::protocol_error);
+		}
+
+		sentSize = end;  // It must not be encrypted again
+		asio::error_code ec;
+		auto const size = _socket.send(*maybeSealed, ec);
+		if (ec && !isBusy(ec)) {
+			return ec;
+		}
+		if (size < (*maybeSealed).size()) {
+			sealer.left = (*maybeSealed).slice(size, (*maybeSealed).size());
+			return asio::error::would_block;
+		}
 	}
-	log.info("TLS: connection of '{}': the {} encrypts, and the library decrypts", user(),
-			 _link->sendsInKernel() ? "kernel" : "library");
+	return {};
 }
 
 
@@ -182,6 +190,23 @@ Connection::open(MutableMemoryView records, MutableMemoryView dest, Log const& l
 }
 
 #endif  // APSIO_WITH_TLS
+
+
+bool
+Connection::prepareForLarge([[maybe_unused]] Log const& log) noexcept {
+#if defined(APSIO_WITH_TLS)
+	if (_link && _wantsKernel && !_link->owesNewKeys()) {
+		_wantsKernel = false;  // It is asked once
+		_link->useKernel(_socket.native());
+		if (_link->sendsInKernel()) {
+			log.info("TLS: the kernel encrypts from now on");
+		} else {
+			log.info("TLS: the kernel can not encrypt, so the library goes on");
+		}
+	}
+#endif
+	return isDirect();
+}
 
 
 Received

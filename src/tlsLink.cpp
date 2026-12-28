@@ -160,6 +160,27 @@ TlsWorkspace::make(BufferPool& buffers) noexcept {
 }
 
 
+apsio::Result<std::unique_ptr<TlsSealer>>
+TlsSealer::make(BufferPool& buffers) noexcept {
+	auto maybeCiphers = TlsCiphers::make();
+	if (!maybeCiphers) {
+		return maybeCiphers.moveError();
+	}
+	auto maybeSealed = buffers.allocate(TlsWorkspace::SealedSize);
+	if (!maybeSealed) {
+		return maybeSealed.moveError();
+	}
+
+	std::unique_ptr<TlsSealer> sealer;
+	if (runsOutOfMemory([&]() {
+			sealer = std::make_unique<TlsSealer>(maybeCiphers.moveResult(), maybeSealed.moveResult());
+		})) {
+		return makeError(GenericError::NOMEM, "TLS sealer");
+	}
+	return apsio::Result<std::unique_ptr<TlsSealer>>{types::okTag, mv(sealer)};
+}
+
+
 TlsSecrets::~TlsSecrets() { OPENSSL_cleanse(this, sizeof(*this)); }
 
 

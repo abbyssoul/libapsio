@@ -62,6 +62,21 @@ struct TlsWorkspace {
 
 
 /**
+ * What a thread needs to encrypt a large answer, besides the server's own: two threads can not share it. It is lent for
+ * one answer at a time.
+ */
+struct TlsSealer {
+	/// @return An error if there is no memory.
+	[[nodiscard]]
+	static Result<std::unique_ptr<TlsSealer>> make(BufferPool& buffers) noexcept;
+
+	TlsCiphers					ciphers;
+	Solace::MemoryResource		sealed;
+	Solace::MemoryView			left{};  //!< Of that, what the socket did not take. It has to go before anything else
+};
+
+
+/**
  * All that another process on this host needs to go on with a connection, besides its socket and what has arrived.
  * Whoever has this can read and change everything that is sent. It is zeroed when it is destroyed.
  */
@@ -91,7 +106,7 @@ struct TlsSecrets {
  * kernel, if it is asked to and can do that. Then files can be sent without copying them, by any thread. Otherwise that
  * is done here too.
  *
- * One thread can send while another one receives, but only if the kernel encrypts.
+ * One thread can send while another one receives. It needs ciphers of its own.
  */
 class TlsLink {
 public:
@@ -106,8 +121,14 @@ public:
 	[[nodiscard]]
 	static Result<TlsLink> make(TlsSecrets const& secrets) noexcept;
 
-	/// Let the kernel encrypt what is sent from now on, if it can. Nothing may have been sent before.
+	/**
+	 * Let the kernel encrypt what is sent from now on, if it can. All that was encrypted here must have been given to the
+	 * socket already: the kernel would encrypt it once more. What the client has not received yet does not matter.
+	 */
 	void useKernel(NativeSocket socket) noexcept;
+
+	/// Whether the next thing to send is that the keys change. Only what is encrypted here does that on all systems.
+	bool owesNewKeys() const noexcept { return _owesNewKeys.isSet.load(); }
 
 	/// Whether the kernel encrypts what is sent to the socket.
 	bool sendsInKernel() const noexcept { return std::holds_alternative<TlsTrafficKeys>(_writer); }

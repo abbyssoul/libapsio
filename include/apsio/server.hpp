@@ -75,9 +75,10 @@ struct TlsConfig {
 	std::string pinnedKeysFile{};
 
 	/**
-	 * Let the kernel encrypt connections if it can, so that the content of files on a disk is sent without copying it.
-	 * This needs Linux with the module "tls", which a process without privileges can not load. Otherwise the library
-	 * encrypts, as it does without this: the log tells for each connection. The library always decrypts.
+	 * Let the kernel encrypt large answers if it can, so that the content of files on a disk is sent without copying it.
+	 * It begins with the first answer to a client of 128 KiB or more. This needs Linux with the module "tls", which a
+	 * process without privileges can not load. Otherwise the library encrypts, as it does without this and before that:
+	 * the log tells when the kernel begins. The library always decrypts.
 	 */
 	bool usesKernel{true};
 };
@@ -110,9 +111,9 @@ struct Workers {
 	asio::any_io_executor	files{};
 
 	/**
-	 * Send large responses, and encrypt them if the kernel does the TLS of the connection. They never wait for a client,
-	 * so there is no use for more of them than processors. Without these, the thread of the server sends everything,
-	 * and small requests of others wait meanwhile. Only used on Linux. If the library encrypts, the server's thread does it.
+	 * Send large responses, and encrypt them. They never wait for a client, so there is no use for more of them than
+	 * processors. Without these, the thread of the server sends everything, and small requests of others wait meanwhile.
+	 * Only used on Linux.
 	 */
 	asio::any_io_executor	sends{};
 };

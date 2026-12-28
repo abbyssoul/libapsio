@@ -117,7 +117,7 @@ public:
 	void onJobDone(Job& job) noexcept;
 
 	/// Send what the socket takes. For the thread that has a job of this session, which does nothing else meanwhile.
-	asio::error_code sendFromThread(PipedMessage& message) noexcept { return _connection.sendMessage(message); }
+	asio::error_code sendFromThread(Job& job) noexcept;
 
 	/// A thread has sent what it could.
 	void onThreadSent(std::unique_ptr<Job>&& job);
@@ -323,6 +323,9 @@ private:
 	bool sendAnswer(Job& job);
 	bool sendInParts(Job& job);
 	void sendOnThread(Job& job);
+
+	/// Have the kernel encrypt a large answer, if that is possible now. @return Whether the connection is direct.
+	bool prepareForLarge() noexcept;
 	void onAnswerSent();
 	void limitSending() noexcept;
 

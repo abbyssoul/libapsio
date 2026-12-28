@@ -80,6 +80,9 @@ namespace /*anonymous*/ {
 constexpr styxe::Fid RootFid = 1;
 constexpr styxe::size_type LargeMessage = 1024 * 1024;
 
+/// In the log.
+constexpr char const* KernelBegins = "TLS: the kernel encrypts from now on";
+
 StringView
 asView(std::string const& text) {
 	return {text.data(), static_cast<StringView::size_type>(text.size())};
@@ -260,6 +263,7 @@ struct TlsClient {
 		uint32 size = 0;
 		memcpy(&size, _buffer.data(), sizeof(size));
 		auto const type = _buffer[4];
+		memcpy(&_tag, _buffer.data() + 5, sizeof(_tag));
 		payloadSize = size - styxe::headerSize();
 
 		return receive(payloadSize) ? type : byte{0};
@@ -312,6 +316,7 @@ struct TlsClient {
 	SSL* ssl() { return _stream->native_handle(); }
 	auto& stream() { return *_stream; }
 	byte const* payload() const { return _buffer.data(); }
+	styxe::Tag tag() const { return _tag; }	 //!< Of the last response
 
 	styxe::size_type payloadSize{0};
 	MemoryView::size_type recordSize{16 * 1024};  //!< Of data in each TLS record of a request, without padding
@@ -329,6 +334,7 @@ private:
 	std::optional<asio::ssl::stream<asio::ip::tcp::socket>>	_stream;
 	std::vector<byte>										_buffer = std::vector<byte>(LargeMessage + 1024);
 	bool													_isOpen{false};
+	styxe::Tag												_tag{0};
 };
 
 
@@ -466,7 +472,7 @@ TEST_F(TestTls, certificateIsForItsUserOnly) {
 TEST_F(TestTls, logTellsWhyClientsAreRefused) {
 	listen();
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
-	EXPECT_TRUE(_log.has(LogLevel::Info, "TLS: connection of '" + std::string{_me} + "': the "));
+	EXPECT_TRUE(_log.has(LogLevel::Info, "TLS: connection of '" + std::string{_me} + "'"));
 	EXPECT_TRUE(_log.has(LogLevel::Info, "certificate of '" + std::string{_me} + "'"));
 
 	EXPECT_EQ(Outcome::Refused, attachWith(issueFor("nosuchuser"), _me));
@@ -1218,8 +1224,48 @@ TEST_P(TestTlsFiles, clientCanLeaveWhenItHasReadAll) {
 
 TEST_P(TestTlsFiles, kernelEncryptsIfItIsAskedTo) {
 	auto const client = openFile();
-	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, "the kernel encrypts, and the library decrypts"));
-	EXPECT_EQ(!GetParam().isKernel, _log.has(LogLevel::Info, "the library encrypts, and the library decrypts"));
+	EXPECT_TRUE(_log.has(LogLevel::Info, "TLS: connection of '"));
+	expectRead(*client, 0, impl::RequestContext::MinPipedSize - 100);  // Its answer is a bit larger
+	EXPECT_FALSE(_log.has(LogLevel::Info, KernelBegins));  // It takes memory, and more time for small answers
+
+	expectRead(*client, 0, impl::RequestContext::MinPipedSize);
+	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, KernelBegins));
+	expectRead(*client, 100, 10);
+}
+
+TEST_P(TestTlsFiles, threadsSendLargeAnswers) {
+	auto const client = openFile();
+	expectRead(*client, 0, 40000);
+	EXPECT_EQ(0U, _apsio.takeStats().sendWork.peak);
+	expectRead(*client, 100, LargeMessage);
+	EXPECT_EQ(GetParam().isThread ? 1U : 0U, _apsio.takeStats().sendWork.peak);
+	EXPECT_EQ(0U, _apsio.takeStats().sendWork.now);
+}
+
+/// The kernel can only begin when nothing waits that is encrypted already, or that would be encrypted once more.
+TEST_P(TestTlsFiles, senderCanChangeWhileDataWaits) {
+	constexpr uint32 Sizes[] = {100000, 100000, 100000, 100000, 100000, 100000, LargeMessage - 11, 10};
+	constexpr size_t RequestCount = 160;
+	auto client = openFile();
+	auto buffer = std::vector<byte>(RequestCount * 32);
+	auto writer = ByteWriter{wrapMemory(buffer.data(), buffer.size())};
+	auto const sizeOf = [&](size_t i) { return i < RequestCount / 2 ? Sizes[0] : Sizes[i % std::size(Sizes)]; };
+	for (size_t i = 0; i < RequestCount; ++i) {
+		auto request = styxe::RequestWriter{writer, static_cast<styxe::Tag>(i + 1)};
+		request << styxe::Request::Read{2, i * 1000, sizeOf(i)};
+		ASSERT_TRUE(request.finish().isOk());
+	}
+	ASSERT_TRUE(client->send(writer.viewWritten()));
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{200});  // The socket is full by then
+
+	for (size_t i = 0; i < RequestCount; ++i) {  // Some can overtake others
+		ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client->receiveResponse()) << i;
+		auto const tag = client->tag();
+		ASSERT_TRUE(tag >= 1 && tag <= RequestCount);
+		ASSERT_EQ(sizeOf(tag - 1u) + sizeof(uint32), client->payloadSize);
+		ASSERT_EQ(0, memcmp(_content.data() + (tag - 1u) * 1000, client->payload() + sizeof(uint32), sizeOf(tag - 1u)));
+	}
+	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, KernelBegins));
 }
 
 /// A client that decides which bytes of its records go together.
@@ -1508,11 +1554,6 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
 #if defined(__linux__)
 	EXPECT_EQ(GetParam().takesConnections, _log.has(LogLevel::Info, "was handed over"));
-	if (GetParam().takesConnections) {  // The gateway decides who encrypts, as the other server does not have its settings
-		auto const isKernel = GetParam().usesKernel && hasKernelTls();
-		EXPECT_EQ(isKernel, _log.has(LogLevel::Info, "handed a connection over: the kernel encrypts"));
-		EXPECT_EQ(!isKernel, _log.has(LogLevel::Info, "handed a connection over: the library encrypts"));
-	}
 #endif
 	// The server of the user only knows where a client is if it has the connection itself
 	EXPECT_EQ(_log.has(LogLevel::Info, "was handed over"), std::ranges::any_of(_log.lines, [](auto const& line) {
@@ -1552,6 +1593,11 @@ TEST_P(TestForwardingTo, largeMessagesAreForwarded) {
 	serve(_me);
 	listen();
 	expectLargeMessagesAreServed();
+#if defined(__linux__)
+	// The gateway decides who encrypts, as the other server does not have its settings. When it copies, it never pays off
+	auto const isKernel = GetParam().takesConnections && GetParam().usesKernel && hasKernelTls();
+	EXPECT_EQ(isKernel, _log.has(LogLevel::Info, KernelBegins));
+#endif
 }
 
 TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {

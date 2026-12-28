@@ -451,6 +451,17 @@ ClientSession::onJobDone(Job& job) noexcept {
 }
 
 
+asio::error_code
+ClientSession::sendFromThread(Job& job) noexcept {
+#if defined(APSIO_WITH_TLS)
+	if (job.sealer) {
+		return _connection.sealAndSend(job.response, job.sentSize, *job.sealer);
+	}
+#endif
+	return _connection.sendMessage(job.message);
+}
+
+
 void
 ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 	_isThreadSending = false;
@@ -459,7 +470,19 @@ ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 		return;
 	}
 
-	auto const ec = job.release()->sendError;  // It is in the lists still
+	auto const ec = job->sendError;
+#if defined(APSIO_WITH_TLS)
+	auto sealer = mv(job->sealer);
+#endif
+	job.release();	// It is in the lists still
+#if defined(APSIO_WITH_TLS)
+	if (sealer) {
+		if (!sealer->left.empty()) {
+			keepUnsent(sealer->left);
+		}
+		_shard->giveBack(mv(sealer));
+	}
+#endif
 	if (isBusy(ec)) {
 		_isFullSocket = true;
 	} else if (ec) {
@@ -1472,6 +1495,9 @@ ClientSession::sendAnswer(Job& job) {
 			_hasSendTurn = true;
 		}
 
+		if (job.response.size() >= MinPipedSize) {
+			prepareForLarge();
+		}
 		job.isBegun = true;
 		limitSending();
 		if (isPiped) {
@@ -1498,6 +1524,15 @@ ClientSession::sendAnswer(Job& job) {
 			return !ec;
 		}
 	}
+#if defined(APSIO_WITH_TLS)
+	if (!_connection.isDirect() && _shard->hasThreadsToSend() && job.response.size() - job.sentSize >= MinPipedSize) {
+		job.sealer = _shard->takeSealer();
+		if (job.sealer) {
+			sendOnThread(job);
+			return false;
+		}
+	}
+#endif
 	return sendInParts(job);
 }
 
@@ -1670,10 +1705,18 @@ ClientSession::awaitNews(styxe::Tag tag, uint32 count) noexcept {
 }
 
 
+bool
+ClientSession::prepareForLarge() noexcept {
+	// What is encrypted already has to go first, and an answer that has begun goes on as it is
+	auto const isInTheMiddle = _isThreadSending || !_unsent.empty() || (_firstToSend && _firstToSend->isBegun);
+	return isInTheMiddle ? _connection.isDirect() : _connection.prepareForLarge(log());
+}
+
+
 std::optional<PipedData>
 ClientSession::takePipe(size_t size) noexcept {
 	// If the library encrypts, it needs the data in memory
-	return size >= MinPipedSize && _connection.isDirect() ? _server.pipes().take() : std::nullopt;
+	return size >= MinPipedSize && prepareForLarge() ? _server.pipes().take() : std::nullopt;
 }
 
 

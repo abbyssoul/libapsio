@@ -117,6 +117,12 @@ public:
 	bool hasThreadsForFiles() const noexcept { return static_cast<bool>(_workers.files); }
 	bool hasThreadsToSend() const noexcept;
 
+#if defined(APSIO_WITH_TLS)
+	/// What a thread needs to encrypt, or nullptr if there is no memory. Give it back when that is done.
+	std::unique_ptr<TlsSealer> takeSealer() noexcept;
+	void giveBack(std::unique_ptr<TlsSealer>&& sealer) noexcept;
+#endif
+
 	/// Do something for a member that may need memory. Without it, a session ends, and not the server.
 	template <typename Step>
 	void
@@ -207,6 +213,11 @@ private:
 
 	size_t								_jobCount{0};  //!< Of those that threads have
 	std::unique_ptr<Job>				_spareJob{};
+#if defined(APSIO_WITH_TLS)
+	/// Few are used at a time: there is no more than one for each thread that sends, and those that wait for a thread.
+	static constexpr size_t MaxIdleSealers = 4;
+	Solace::InplaceVector<std::unique_ptr<TlsSealer>, MaxIdleSealers>	_sealers{};
+#endif
 	size_t								_handshakeCount{0};  //!< In this turn
 	bool								_isInTurn{false};
 

@@ -189,9 +189,22 @@ public:
 	/// Somebody else goes on. The socket stays open here, but only to end the connection.
 	void forgetKeys() noexcept { _link.reset(); }
 
-	/// This process goes on: decide whether the kernel encrypts. Nothing may have been sent before.
-	void chooseSender(Log const& log) noexcept;
+	/**
+	 * Encrypt a large text and send it, from any thread. Nobody else may send meanwhile.
+	 * @param sentSize What needs no further attention. The next call goes on there.
+	 * @param sealer What the socket did not take is left in it.
+	 * @return Nothing if all was sent, would_block if there is more to do, or an error.
+	 */
+	asio::error_code sealAndSend(Solace::MemoryView text, size_t& sentSize, TlsSealer& sealer) noexcept;
 #endif
+
+	/**
+	 * There is a large answer to send. Have the kernel encrypt from now on, if that is wanted, and it can. It takes more time
+	 * for small ones, and memory, so clients that never read a large file do without it. All that was sent before must have
+	 * been given to the socket.
+	 * @return Whether the connection is direct now.
+	 */
+	bool prepareForLarge(Log const& log) noexcept;
 
 	/// Whether text can be given to the socket as it is: pipes can be sent, and other threads can send.
 	bool isDirect() const noexcept {
@@ -250,7 +263,7 @@ private:
 	bool								_isRemote;
 #if defined(APSIO_WITH_TLS)
 	bool								_isOfGateway{false};
-	bool								_wantsKernel{false};  //!< To encrypt, if it can
+	bool								_wantsKernel{false};  //!< To encrypt large answers. Until it was asked to
 	std::unique_ptr<TlsAcceptance>		_acceptance{};  //!< Until the handshake is done
 	/// After that. What stays is part of this object: on the heap, it would lie between what OpenSSL gives back, and keep
 	/// whole pages of that in use.

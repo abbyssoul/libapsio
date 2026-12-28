@@ -457,7 +457,6 @@ GatewaySession::connect() {
 		return;
 	}
 
-	_connection.chooseSender(log());
 	log().info("Forwarding user '{}' to '{}'", _connection.user(), path);
 	startCopying();
 }

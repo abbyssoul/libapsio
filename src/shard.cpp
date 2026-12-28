@@ -266,7 +266,7 @@ Shard::run(asio::any_io_executor const& threads, std::unique_ptr<Job>&& job, Lev
 		}
 		asio::post(threads, [inbox = _inbox, job = mv(job)]() mutable {
 			if (job->task == Job::Task::Send) {
-				job->sendError = job->sender->sendFromThread(job->message);
+				job->sendError = job->sender->sendFromThread(*job);
 			} else {
 				auto const isMeasured = job->timing.isMeasured;
 				if (isMeasured) {
@@ -305,6 +305,33 @@ Shard::runSend(std::unique_ptr<Job>&& job) noexcept {
 	job->task = Job::Task::Send;
 	return run(_workers.sends, mv(job), _levels->sendWork);
 }
+
+
+#if defined(APSIO_WITH_TLS)
+
+std::unique_ptr<TlsSealer>
+Shard::takeSealer() noexcept {
+	if (!_sealers.empty()) {
+		auto sealer = mv(_sealers[_sealers.size() - 1]);
+		_sealers.pop_back();
+		return sealer;
+	}
+
+	auto maybeSealer = TlsSealer::make(_buffers);
+	return maybeSealer ? maybeSealer.moveResult() : nullptr;
+}
+
+
+void
+Shard::giveBack(std::unique_ptr<TlsSealer>&& sealer) noexcept {
+	auto idle = mv(sealer);
+	if (idle && !_sealers.full()) {
+		idle->left = {};
+		[[maybe_unused]] auto const added = _sealers.push_back(mv(idle));
+	}
+}
+
+#endif  // APSIO_WITH_TLS
 
 
 void
