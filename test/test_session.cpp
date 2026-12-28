@@ -187,6 +187,10 @@ struct Client {
 		, _responseBuffer(maxMessageSize)
 	{
 		_socket.connect(asio::local::stream_protocol::endpoint{socketPath});
+#if defined(__APPLE__)
+		// Otherwise 8 KiB, and a larger request waits for ever for the server, which runs on the same thread
+		_socket.set_option(asio::socket_base::send_buffer_size{1024 * 1024});
+#endif
 	}
 
 	/// Send a request and wait for the server to respond. Views in the response point into this client.

@@ -148,7 +148,7 @@ private:
 	OperationStorage						_requestsStorage;  //!< For what copies requests, and all that comes before
 	OperationStorage						_responsesStorage;
 	bool									_isRefused{false};  //!< Whether the other server did not take the connection
-	int										_handedOver{-1};  //!< The connection, once the other server has it too
+	[[maybe_unused]] int					_handedOver{-1};  //!< The connection, once the other server has it too
 	bool									_isTerminated{false};
 };
 

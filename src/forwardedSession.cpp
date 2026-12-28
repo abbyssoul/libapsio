@@ -37,6 +37,14 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
+/// Only Linux has what it takes to give a connection to another process. Elsewhere everything is copied.
+#if defined(__linux__)
+static constexpr bool CanHandOver = true;
+#else
+static constexpr bool CanHandOver = false;
+#endif
+
+
 bool
 impl::isSocketName(std::string const& user) noexcept {
 #ifdef _WIN32
@@ -160,7 +168,7 @@ ForwardedSession::connect() {
 			return;
 		}
 
-		if (!_isRefused && _client.canBeHandedOver()) {
+		if (CanHandOver && !_isRefused && _client.canBeHandedOver()) {
 			handOver();
 			return;
 		}
