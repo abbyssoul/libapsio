@@ -21,6 +21,7 @@
 #include "reactor.hpp"  // Being tested.
 
 #include <asio/ip/tcp.hpp>
+#include <asio/local/stream_protocol.hpp>
 #include <asio/write.hpp>
 
 #include <gtest/gtest.h>
@@ -28,9 +29,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>  // std::identity
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -197,6 +200,32 @@ TYPED_TEST(TestReactor, forgetsWhatIsRemoved) {
 
 	ASSERT_FALSE(this->_reactor->add(socket, Name, {.read = true}));
 	EXPECT_TRUE(this->next());
+}
+
+/// Windows does not treat them like those of TCP
+TYPED_TEST(TestReactor, watchesUnixSockets) {
+	using Local = asio::local::stream_protocol;
+	auto const place = std::random_device{}();
+	auto const path = (std::filesystem::temp_directory_path() / ("reactor-" + std::to_string(place))).string();
+	auto acceptor = Local::acceptor{this->_iocontext, Local::endpoint{path}};
+	auto client = Local::socket{this->_iocontext};
+	client.connect(acceptor.local_endpoint());
+	asio::error_code ec;
+	auto served = acceptConnection(acceptor.native_handle(), ec);
+	std::filesystem::remove(path);
+	ASSERT_FALSE(ec) << ec.message();
+
+	ASSERT_FALSE(this->_reactor->add(served.native(), Name, {.read = true}));
+	EXPECT_FALSE(this->next(AMoment));
+	asio::write(client, asio::buffer("abc", 3));
+	auto const event = this->next();
+	ASSERT_TRUE(event);
+	EXPECT_TRUE(event->isReadable);
+
+	this->_reactor->remove(served.native());
+	ASSERT_FALSE(this->_reactor->add(served.native(), Name, {.read = true}));
+	EXPECT_TRUE(this->next());
+	this->_reactor->remove(served.native());
 }
 
 TYPED_TEST(TestReactor, aSocketCanBeRemovedWithItsEvent) {

@@ -29,7 +29,7 @@
 
 #include <solace/types.hpp>
 
-#include <asio/generic/stream_protocol.hpp>
+#include <asio/generic/seq_packet_protocol.hpp>
 #include <asio/io_context.hpp>
 #if defined(__linux__)
 #include <asio/posix/stream_descriptor.hpp>
@@ -203,7 +203,9 @@ private:
 
 		void onReady(bool& isWaiting, bool& isReady, asio::error_code const& ec) noexcept;
 
-		asio::generic::stream_protocol::socket	socket;
+		/// Not as a stream, though it is one: on Windows, Asio would then wait with a receive of no bytes. That never ends
+		/// for a Unix socket, and a socket could not be added again while it is cancelled.
+		asio::generic::seq_packet_protocol::socket	socket;
 		AsioReactor*							reactor;  //!< Or nullptr, once it was removed
 		Event									event{};  //!< What has happened, and was not reported
 		Interest								interest{};

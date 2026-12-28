@@ -186,7 +186,7 @@ AsioReactor::add(NativeSocket socket, Handle handle, Interest interest) noexcept
 		watched->event.handle = handle;
 		watched->interest = interest;
 		// Asio does not look at the kind of address
-		watched->socket.assign(asio::generic::stream_protocol{AF_INET, 0}, socket, ec);
+		watched->socket.assign(asio::generic::seq_packet_protocol{AF_INET, 0}, socket, ec);
 		if (ec) {
 			return;
 		}
