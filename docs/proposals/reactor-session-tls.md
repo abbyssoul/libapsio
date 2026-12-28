@@ -1,6 +1,6 @@
 # Plan: Reactor, session and TLS anew
 
-**Status:** proposed on 27 December 2026. [Steps 1 to 3](#steps) are built.
+**Status:** proposed on 27 December 2026. [Steps 1 to 5](#steps) are built.
 
 This is the detailed plan for step 1 of apsiod's proposal for
 [a million clients](https://github.com/abbyssoul/apsiod/blob/main/docs/proposals/million-clients.md), which has the
@@ -574,6 +574,42 @@ What was found on the way:
 Tested as step 3, and with 400 clients that work through a gateway of each kind for 25 s while 1,000 others are killed and
 the gateway reads its certificates again five times: no request stays without an answer, and the sanitizers find nothing.
 **Not tested:** a gateway of an older version with a new server, and load on macOS and Windows.
+
+**Step 5 is done** (28 December 2026): `handshakeGate`, and `TlsSealer` in `tlsLink`. What it had to reach:
+
+| Storm of 100,000 clients at once, who give up after 30 s | Handshakes that began | Finished |
+| --- | --- | --- |
+| 1 GiB of memory, 910 places, three rounds | 15,868, 16,186, 15,277 | **97%, 100%, 100%** |
+| 256 MiB, 227 places, three rounds | 3,772, 4,263, 4,651 | **100%** each |
+
+These were on a laptop that ran on battery beside another load test, so only the shares mean something. With full power
+and 1 GiB, 38,000 of the 100,000 got in within 30 s and 26,600 before this step, with 102 MiB instead of 473 at most. The
+others have to try again: one processor can not do more. If they wait for two minutes, 83,670 get in. The rest never got
+past the queue of the kernel, which is full.
+
+| | Before | After | |
+| --- | --- | --- | --- |
+| Memory of 5,000 clients that stop half way, with 16 MiB allowed | 362 MiB | **16 MiB** | None of it was counted |
+| Cycles for a `getattr` with TLS | 31,400 | 27,400 | The library encrypts, until a client reads something large |
+| The same, reading 4 and 64 KiB | 68,600 and 258,000 | 60,700 and 185,000 | |
+| The same, reading and writing 256 KiB | 627,000 and the same | 628,000 and the same | |
+| A gateway that copies, reading 256 KiB | 804,000 | 579,000 | It never uses the kernel now |
+| `getattr` in a second, while 16 clients read 256 KiB, four threads, library | 34,200 | **87,200** | They read 2,240 MB/s instead of 1,200 |
+| The same if the kernel encrypts | 46,000 | 49,100 | 1,292 MB/s instead of 1,235 |
+
+What is different from the plan:
+
+- **The limit depends on the memory,** a sixteenth of it, and is counted. 256 places were 18 MiB, more than a small server
+  has in total, and few for a large one.
+- **How long a client can keep its place depends on how many finish.** With 3 s for everybody, silent clients kept honest
+  ones waiting for 15 s, and each shorter time that helped against them threw out honest ones in a storm.
+- **The kernel is not worth it for large reads here.** On loopback, with files in memory, the library takes fewer cycles
+  than the kernel on a small core (576,000 against 636,000 for 256 KiB) and as many on a large one. And with threads, it
+  is much faster, as above. The default is still the kernel. That should be measured again on a real network and on
+  a Pi before it is changed.
+
+Tested as step 4, with threads that send and with little memory, the library and the kernel. **Not tested:** the storm on
+a Pi or over a network, and load on macOS and Windows.
 
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.

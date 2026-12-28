@@ -93,21 +93,19 @@ public:
 	/// Part of the memory that all of them can take. That is the limit: 910 at the same time with 1 GiB.
 	static constexpr BufferPool::size_type ShareOfMemory = 16;
 
-	/// Whoever has begun longer ago can lose its place, if nothing of its client has arrived.
+	/// Whoever has begun longer ago can lose its place to somebody who waits, if nothing of its client has arrived.
 	static constexpr std::chrono::milliseconds MaxTime{3000};
 
-	/// The same while there is a crowd. A handshake needs one more round trip, so few clients take that long.
-	static constexpr std::chrono::milliseconds MaxTimeInCrowd{1000};
+	/// That time gets shorter by this with each client that loses its place, and longer by a third of it with each that
+	/// finishes. So it stays long when many honest clients come at once, and gets short when others stay silent on
+	/// purpose. Those can not pretend, as nobody finishes without a certificate. With few places the step is larger, so
+	/// that it is short once as many have been silent as there are places.
+	static constexpr std::chrono::milliseconds MinStep{45};
 
-	/// The time in a crowd gets shorter with each client that loses its place, and longer with each that finishes. So
-	/// it stays long when many honest clients come at once, and gets short when others stay silent on purpose. Those can
-	/// not pretend, as nobody finishes without a certificate. It is balanced when a quarter does not finish.
-	static constexpr std::chrono::milliseconds TimeForFinished{5};
-	static constexpr std::chrono::milliseconds TimeForLost{15};
-
-	/// It never gets shorter than this. With more places it is a millisecond for each: then a thousand can begin in each
-	/// second, and the processor is the limit, as without a gate.
+	/// It never gets shorter than this. With more places it is a millisecond for each, up to the second value: then
+	/// a thousand can begin in each second, and the processor is the limit, as without a gate.
 	static constexpr std::chrono::milliseconds MinTime{250};
+	static constexpr std::chrono::milliseconds MinTimeWithManyPlaces{1000};
 
 	/// After this, that is not looked at: a client can send its handshake byte by byte.
 	static constexpr std::chrono::seconds MaxTimeOfAnybody{10};
@@ -118,11 +116,7 @@ public:
 	/// How often to look for places that can be taken away, and for memory, while somebody waits.
 	static constexpr std::chrono::milliseconds PollInterval{50};
 
-	/// So many who wait are a crowd, or as many as there are places if those are fewer.
-	static constexpr size_t Crowd = 16;
-
-	/// With so many, listeners should not accept more: those who stay in the queue of the kernel lose no time. This has to
-	/// be much larger than a crowd, or each pause of a listener would end it.
+	/// With so many, listeners should not accept more: those who stay in the queue of the kernel lose no time.
 	static constexpr size_t MaxWaiting = 256;
 
 	/// @param buffers Count the memory.
@@ -152,7 +146,7 @@ public:
 					return;
 				}
 				lose(*late);
-				_timeInCrowd = std::max(_timeInCrowd - TimeForLost, _leastTime);
+				_time = std::max(_time - _step, _leastTime);
 				onChange(*late->_member);
 				if (!canBegin()) {
 					return;
@@ -175,7 +169,7 @@ public:
 	/// Whether so many wait that listeners should not accept more.
 	bool isFull() const noexcept { return _waitingCount >= MaxWaiting; }
 
-	std::chrono::milliseconds timeInCrowd() const noexcept { return _timeInCrowd; }
+	std::chrono::milliseconds time() const noexcept { return _time; }
 
 	size_t maxPlaces() const noexcept { return _maxPlaces; }
 	size_t takenCount() const noexcept { return _takenCount; }
@@ -199,7 +193,6 @@ private:
 
 	BufferPool&		_buffers;
 	size_t			_maxPlaces;
-	size_t			_crowd;
 	List			_taken{};  //!< In the order in which they have begun
 	List			_waiting{};
 	size_t			_takenCount{0};
@@ -208,7 +201,8 @@ private:
 	bool			_isPlaceFree{false};
 
 	std::chrono::milliseconds	_leastTime;
-	std::chrono::milliseconds	_timeInCrowd{MaxTimeInCrowd};
+	std::chrono::milliseconds	_step;  //!< See MinStep
+	std::chrono::milliseconds	_time{MaxTime};
 };
 
 }  // namespace apsio::impl

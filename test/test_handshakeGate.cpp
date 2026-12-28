@@ -148,22 +148,16 @@ TEST_F(TestHandshakeGate, silentClientLosesItsPlace) {
 	EXPECT_EQ(Places, gate->takenCount());
 }
 
-TEST_F(TestHandshakeGate, thereIsLessTimeInACrowd) {
-	fill(HandshakeGate::Crowd);
-	now += HandshakeGate::MaxTimeInCrowd;
-	EXPECT_LE(2U, deliver());
-}
-
 TEST_F(TestHandshakeGate, clientsThatNeverFinishGetLessTime) {
 	for (int i = 0; i < 100; ++i) {
-		while (gate->waitingCount() < HandshakeGate::Crowd) {
+		while (gate->waitingCount() < size_t{16}) {
 			ask(add());
 		}
-		EXPECT_LE(HandshakeGate::MinTime, gate->timeInCrowd());
-		now += gate->timeInCrowd();
+		EXPECT_LE(HandshakeGate::MinTime, gate->time());
+		now += gate->time();
 		EXPECT_LE(2U, deliver());
 	}
-	EXPECT_EQ(HandshakeGate::MinTime, gate->timeInCrowd());
+	EXPECT_EQ(HandshakeGate::MinTime, gate->time());
 
 	// Those who do finish get back all of it
 	for (auto& client : clients) {
@@ -173,21 +167,21 @@ TEST_F(TestHandshakeGate, clientsThatNeverFinishGetLessTime) {
 			}
 		}
 	}
-	EXPECT_EQ(HandshakeGate::MaxTimeInCrowd, gate->timeInCrowd());
+	EXPECT_EQ(HandshakeGate::MaxTime, gate->time());
 }
 
 TEST_F(TestHandshakeGate, fewWhoAreLostChangeNothing) {
-	fill(HandshakeGate::Crowd);
+	fill(size_t{16});
 	for (int i = 0; i < 20; ++i) {
 		clients[1].place->finish();
 	}
-	now += HandshakeGate::MaxTimeInCrowd;
+	now += HandshakeGate::MaxTime;
 	deliver();
-	EXPECT_LT(gate->timeInCrowd(), HandshakeGate::MaxTimeInCrowd);
+	EXPECT_LT(gate->time(), HandshakeGate::MaxTime);
 	for (int i = 0; i < 3 * int{HandshakeGate::MaxInTurn}; ++i) {
 		clients[Places + 1].place->finish();
 	}
-	EXPECT_EQ(HandshakeGate::MaxTimeInCrowd, gate->timeInCrowd());
+	EXPECT_EQ(HandshakeGate::MaxTime, gate->time());
 }
 
 TEST_F(TestHandshakeGate, clientThatHasSentSomethingWaitsForUs) {

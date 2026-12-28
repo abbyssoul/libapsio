@@ -36,9 +36,9 @@ HandshakePlace::~HandshakePlace() {
 void
 HandshakePlace::finish() noexcept {
 	if (_gate) {
-		constexpr auto Max = HandshakeGate::MaxTimeInCrowd;
-		auto& time = _gate->_timeInCrowd;
-		time = time < Max - HandshakeGate::TimeForFinished ? time + HandshakeGate::TimeForFinished : Max;
+		auto const gained = _gate->_step / 3;
+		auto& time = _gate->_time;
+		time = time < HandshakeGate::MaxTime - gained ? time + gained : HandshakeGate::MaxTime;
 	}
 }
 
@@ -46,8 +46,8 @@ HandshakePlace::finish() noexcept {
 HandshakeGate::HandshakeGate(BufferPool& buffers) noexcept
 	: _buffers{buffers}
 	, _maxPlaces{static_cast<size_t>(std::max<BufferPool::size_type>(buffers.capacity() / ShareOfMemory / MemoryOfOne, 1))}
-	, _crowd{std::min(_maxPlaces, Crowd)}
-	, _leastTime{std::clamp(std::chrono::milliseconds{std::min<size_t>(_maxPlaces, 1000)}, MinTime, MaxTimeInCrowd)}
+	, _leastTime{std::clamp(std::chrono::milliseconds{_maxPlaces}, MinTime, MinTimeWithManyPlaces)}
+	, _step{std::max(MaxTime / static_cast<std::chrono::milliseconds::rep>(_maxPlaces), MinStep)}
 {}
 
 
@@ -115,7 +115,7 @@ HandshakeGate::findLate(TimePoint now) noexcept {
 	auto* place = _taken.front();
 	for (size_t i = 0; place && i < MaxInTurn; ++i, place = _taken.after(*place)) {
 		auto const time = now - place->_since;
-		if (time < (_waitingCount >= _crowd ? _timeInCrowd : MaxTime)) {
+		if (time < _time) {
 			return nullptr;
 		}
 		if (time >= MaxTimeOfAnybody || !hasArrived(place->_socket)) {

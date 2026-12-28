@@ -68,13 +68,13 @@ its own thread, which is enough for files in memory.
 - **`sends`** send the responses of 128 KiB or more, on Linux. When the kernel encrypts, that is most of the work of a
   large read, and several processors can share it, while the server's thread goes on with small requests. They never
   wait for a client: when the socket is full, the server's thread waits for it, and then hands over the rest. When
-  OpenSSL encrypts, its state can not be shared, so the server's thread sends.
+  the library encrypts, they do that too: the thread borrows a `TlsSealer`, which has ciphers and 64 KiB for records.
 - **Two of them**, because threads that wait for a slow disk would leave none to send. They can still be the same.
 - **Order of a session:** one response is sent at a time, whichever thread sends it.
 - **When a session ends** while a thread sends for it, the socket is shut down at once, but closed only when that thread
   is done. Its descriptor could otherwise be that of another client by then, who would get the data.
-- **Changed keys:** with TLS 1.3 a client can ask for new keys at any time. OpenSSL answers that while it reads, so
-  reading and sending by a thread exclude each other.
+- **Changed keys:** with TLS 1.3 a client can ask for new keys at any time. The server's thread notices while it
+  receives, but the answer waits until no thread sends, as only one can use the keys for sending.
 - **Lifetime:** work refers to the session, the `io_context` and the memory manager. Join the threads, or destroy their
   pool, before those: declare the pool after them.
 
@@ -166,8 +166,8 @@ An error to accept, such as running out of file descriptors, is reported to `Obs
 again after a delay that grows from 10 ms to 1 s. It stops only when it is terminated.
 
 The listener is a member of the [shard](#processing-a-request), like a session, and accepts one connection in each turn.
-More at once would begin more TLS handshakes at the same time, and OpenSSL needs 70 KiB for each. With 16 at once, 4,000
-idle clients took twice as much memory, as most of it is not given back to the system.
+It pauses while 256 clients [wait for their handshake](#how-many-handshakes-at-once): the others wait in the queue of the
+system, where their time has not begun.
 
 TCP connections have `TCP_NODELAY` set. A response is written at once, so delaying it can not save a packet. It only
 makes the client wait.
@@ -216,16 +216,44 @@ nothing stays in there when a function returns. What a connection has to keep is
 
 A client can ask for new keys. The answer is sent before the next data, whoever sends that.
 
+### How many handshakes at once
+
+Anybody can begin a handshake, and each takes 72 KiB. Without a limit, 5,000 connections that stopped half way took 362
+MiB of a server that was allowed 16. So each handshake needs a place (`HandshakeGate`), and its memory is counted. All of
+them can take a sixteenth of the memory: 14 at once with 16 MiB, 227 with 256 MiB. Others wait in the order in which they
+came, without any of that memory.
+
+Clients that begin a handshake and then stay silent would keep others out. So while somebody waits, a client can lose
+its place, if nothing from it has arrived:
+
+- **After 3 s** at first.
+- **Sooner if few finish.** Each client that loses its place takes 45 ms off that time, or more if there are few places,
+  and each that finishes adds a third of that, between 250 ms (1 s with many places) and 3 s. So it is long when many
+  honest clients come at once, and short when somebody attacks. An attacker can not finish without a certificate. No
+  fixed time was good for both: with 250 ms, 17% of the clients of a storm lost their place, and with 500 ms and 64 MiB
+  no honest client got in beside 5,000 silent ones.
+- **After 10 s in any case,** as a client can send its handshake byte by byte.
+
+At most 8 handshakes begin in one round, so that those who are connected do not wait long. Clients that have gone away
+while they waited cost no handshake.
+
+**The limits of this:** with 16 MiB and 14 places, 5,000 silent connections do keep honest clients out, and 300 delay them
+by 6 s. Whoever expects that needs more memory, or a firewall that limits connections. And if clients need long to reply,
+the places limit how many come in: 227 with a reply after a second are 227 clients in each second.
+
 **Nobody but its author has reviewed this code yet. That has to be done before a release.**
 
 ### Encryption by the kernel
 
-On Linux, the kernel gets the keys for sending if `TlsConfig::usesKernel` is set, as by default, and the module `tls` is
-loaded. A process without privileges can not do that: `modprobe tls`, or let systemd do it. Otherwise the library
-encrypts, which the log says for each connection. It does not matter how OpenSSL was built.
+After the handshake, the library encrypts. On Linux, the kernel gets the keys for sending with the first answer of 128
+KiB or more, if `TlsConfig::usesKernel` is set, as by default, and the module `tls` is loaded. A process without
+privileges can not do that: `modprobe tls`, or let systemd do it. Otherwise the library goes on. The log tells both. The
+keys are only given away when nothing is left to be sent, and there is no way back. It does not matter how OpenSSL was
+built.
 
-The gain is in reads without copies, and in threads that can send. For small messages, the kernel takes a little more time
-than the library. Before Linux 6.14 the kernel can not take new keys: a client that asks for them is disconnected then.
+The gain is in reads without copies. For small messages, the kernel takes more time than the library: 13% for a
+`getattr`. So clients that never read large files do not use it, and a gateway that copies does not either. Before Linux
+6.14 the kernel can not take new keys: a client that asks for them is disconnected then.
 
 The kernel never decrypts. It would keep each record until it is whole. With some network cards, a packet that waits
 keeps 32 KiB in use, and nobody counts that: 100,000 clients that wrote at once took all memory of a computer with
@@ -452,12 +480,11 @@ thread sends, it keeps the session's connection, and the socket is closed after 
 - **Small requests wait in the kernel** when less than a sixteenth of the memory is free: a session that holds nothing yet
   then does not receive, and has no deadline meanwhile. One that has received a part of a message goes on, as nobody else
   could free the memory of that part. Only if even that sixteenth is used up, a session ends.
-- **A session counts its own size** too, about 1.9 KiB with a file open. OpenSSL has another 70 KiB during the handshake,
-  which is not counted. At most 8 clients do their handshake in one round, so others wait little for them. The
-  manager does not allocate all of that, so `BufferPool::reserve` only keeps account.
-  `TestTlsFiles.memoryOfSessionsIsCounted` compares it with what is really allocated. Sessions can take up to seven
-  eighths of the limit. Then new ones are refused, and those that exist work on fewer requests at once, so that there is
-  something left for large messages. Open files, and the data that waits in sockets, are not counted.
+- **A session counts its own size** too, about 1.9 KiB with a file open, and 72 KiB for OpenSSL during the
+  [handshake](#how-many-handshakes-at-once). The manager does not allocate all of that, so `BufferPool::reserve` only
+  keeps account. `TestTlsFiles.memoryOfSessionsIsCounted` compares it with what is really allocated. Sessions can take
+  up to seven eighths of the limit. Then new ones are refused, and those that exist work on fewer requests at once, so
+  that there is something left for large messages. Open files, and the data that waits in sockets, are not counted.
 - **Before a client has attached**, its requests can not be larger than an authentication exchange needs: a larger one
   ends the connection. So strangers can not take the memory of others.
 - **When the computer has too little memory,** the library does not notice, as only the application knows how much there
