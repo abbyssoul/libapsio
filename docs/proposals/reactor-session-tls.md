@@ -1,6 +1,6 @@
 # Plan: Reactor, session and TLS anew
 
-**Status:** proposed on 27 December 2026. [Steps 1 to 5](#steps) are built.
+**Status:** proposed on 27 December 2026. All [six steps](#steps) are built.
 
 This is the detailed plan for step 1 of apsiod's proposal for
 [a million clients](https://github.com/abbyssoul/apsiod/blob/main/docs/proposals/million-clients.md), which has the
@@ -126,7 +126,7 @@ time is read once for each turn, and more often only when there is a `MetricsSin
 
 ### Within Asio, for now
 
-Until the last step, the `Server` still gets an `io_context`, and Asio waits for the Reactor's `epoll`. The shard then
+*This was so in steps 3 to 5, and ended with step 6.* Until the last step, the `Server` still gets an `io_context`, and Asio waits for the Reactor's `epoll`. The shard then
 does one turn. That costs two or three more system calls for each turn, not for each request. It is what keeps apsiod
 and about 250 tests of 9P and TLS as they are, since their clients run on the same `io_context`. Asio must have
 something to wait for only as long as there are listeners, sessions or jobs, so that `run` still returns at the end.
@@ -426,8 +426,9 @@ and gives it more threads. Listeners have no number, as nobody would use it.
 On Linux, the shard waits in `epoll_wait`, and other threads wake it with an `eventfd`, but only if it sleeps. Elsewhere,
 the Reactor has an `io_context` of its own.
 
-apsiod then has a loop of its own on the main thread, with Asio, for signals, telemetry and `MemoryGuard`, and starts
-the server on another one. With several shards that part does not change again.
+apsiod runs the server on its main thread, and has a second one for signals and `MemoryGuard`, which passes what it wants
+of the server on with `post`. Telemetry has a thread of its own as before. None of them needs Asio. With several shards
+that part does not change again.
 
 ## What must not change
 
@@ -632,6 +633,48 @@ What is different from the plan:
 Tested as step 4, with threads that send and with little memory, the library and the kernel. **Not tested:** the storm on
 a Pi or over a network, and load on macOS and Windows.
 
+**Step 6 is done** (29 December 2026): `Server` with nothing of Asio in it, and apsiod on it. What it had to reach:
+
+- **More than 65,535 clients:** 88,116 were connected to one endpoint at a time. `max-clients` can be 16,777,216, and a
+  daemon that is not allowed to open as many files does not start. A million were not tried with it.
+- **A turn does not go through Asio:** a `getattr` of a client that is alone took six system calls, and takes four:
+  `epoll_wait`, `recvfrom`, `fstat` and `sendto`.
+
+| Thousand cycles for a request with TLS | Step 5 | Step 6 |
+| --- | --- | --- |
+| `getattr`, 1,024 clients, small core | 26.7 | 26.6 |
+| `getattr`, one client, large core | 16.0 | **14.9** |
+| Writing 4 KiB, small core | 60.2 | **56.3** |
+| Writing 256 KiB, small core | 458 | 453 |
+| Reading 256 KiB, small core | 625 | 628 |
+| Memory for an idle client, all included | 6.2 KiB | 6.3 KiB |
+
+Medians of three rounds, in turns with step 5, on the same laptop. In a storm of 100,000 clients on one core, three times
+in turns, 30,100 to 32,600 got in within 30 s, and 28,500 to 29,900 with step 5.
+
+What is different from the plan:
+
+- **The server runs on the main thread of apsiod,** and signals and `MemoryGuard` on a second one, not the other way round.
+  All that was measured about giving memory back was with the server on the main thread.
+- **`clientCount`** was added, as the `takeStats` of the memory guard would have reset the peaks for the metrics.
+
+Tested with all tests in six variants (both compilers, with Asio, without TLS, and both sanitizers), and with the daemon
+as in step 4, with both kinds of gateway, with 16 MiB, and with the library and the kernel. The sanitizers found nothing
+in the library. One showed that apsiod has to ignore `SIGPIPE`, which it does now.
+
+**Found on the way, and not caused by this step:**
+
+- **Healthy clients that are idle can be taken for dead.** The kernel sends the probes of TCP (after 60 s, then up to six,
+  10 s apart) in bursts of thousands, as its timers are only exact to some seconds. Over loopback, whose queue holds 1,000
+  packets, 1,012 of 30,000 idle clients were closed after two minutes. Nobody was closed on the Pi with 500,000, but a
+  queue on the way can be too short there too. The shard could send probes itself, evenly.
+- **`MemoryGuard` is too slow for a small service with `MemoryMax`:** 40,000 clients that all write 64 KiB over
+  loopback at once ended a daemon with 1 GiB, with step 5 as well. The test that apsiod asks for, 100,000 writers on a
+  real network, was not repeated.
+- **To read the certificates again ends connections in the middle of their handshake.** They have to try again.
+
+**Not tested:** steps 4 to 6 on a Pi or over a network, and load on macOS and Windows.
+
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.
 
@@ -651,7 +694,7 @@ shards, as news has to be passed between them then anyway.
 | | Proposed | Why, and what else |
 | --- | --- | --- |
 | Break the public interface | Yes, in step 6 | libapsio exists for apsiod. Two interfaces would keep the old session's objects alive |
-| macOS and Windows | Keep them until step 6, then decide | It costs about 100 lines with Asio. apsiod itself only runs on Linux, so to drop them would be fair too |
+| macOS and Windows | Kept in step 6 too | It costs about 100 lines with Asio, in one file, and the tests run there. apsiod itself only runs on Linux, so to drop them would be fair too |
 | Give keys to the user's server when a connection is handed over | Yes | That server can read all of the connection already. Otherwise there have to be two ways to receive |
 | Keep facts of a certificate, not the certificate | Yes | To keep it would take some 500 bytes more, and to verify a million again takes minutes |
 | Who reviews the TLS code | Open | Not needed to begin, but needed before a release |
