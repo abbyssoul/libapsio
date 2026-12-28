@@ -65,7 +65,7 @@ cppcheck: build-config
 		--enable=warning,performance,portability,missingInclude --check-level=exhaustive \
 		--suppress=missingIncludeSystem -i test/ci \
 		--suppress=duplInheritedMember:src/protocol.cpp \
-		--suppress=duplInheritedMember:src/asyncConnectionListener.cpp  # Visitors and transports hide base members on purpose
+		--suppress=duplInheritedMember:src/listener.cpp  # Visitors and transports hide base members on purpose
 
 
 .PHONY: cpplint
