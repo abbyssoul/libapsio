@@ -540,8 +540,9 @@ The first version did not have rule 1. A test with 16 MiB for 900 busy clients s
 that had done nothing wrong were closed. Now none is. The old session had refused or closed 347 of them.
 
 All tests pass with `epoll` and with Asio as the Reactor, with GCC and Clang, without TLS, and with the sanitizers for
-addresses and threads, also under load with clients that vanish. **Not tested:** macOS and Windows on real computers, and a
-gateway of an older version with a new server. The review by somebody else that step 2 needs is needed for `tlsLink` and
+addresses and threads, also under load with clients that vanish. They also pass on macOS and Windows in
+CI, which found that a server on Windows accepted nobody, and that gateways off Linux waited for a hand-over that never
+came. **Not tested:** load on macOS and Windows, and a gateway of an older version with a new server. The review by somebody else that step 2 needs is needed for `tlsLink` and
 `tlsAcceptance` too.
 
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,

@@ -37,6 +37,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   ready, and `ClientSession::advance` does the rest. Before it receives, there must be memory to keep what may come, or it
   waits: `hasRoomFor`. A test with too little memory found sessions that were closed instead.
 - Test changes of the session with both Reactors: `-DAPSIO_ASIO_REACTOR=ON` is what macOS and Windows use.
+- That does not replace CI on macOS and Windows: look at it after each push. On Windows, Asio's `wait_read` on a stream
+  socket is a receive of no bytes: it fails for a socket that listens, and one that is watched can not be added again.
+  Unix sockets on macOS hold 8 KiB, so a test on one thread must not send more than that without its own buffer size.
 - Nothing done for one session may take longer the more sessions there are. A search through all of them when one
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
