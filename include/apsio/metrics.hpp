@@ -41,7 +41,7 @@ enum class ClientEvent : Solace::byte {
 	TimedOut,		  //!< It did not send or receive in time, and its session ended
 	Failed,			  //!< Its session ended by another error, such as an ill-formed request or a lost connection
 	RefusedBusy,	  //!< The application wanted no more clients, @see Server::refuseClients
-	Shed,			  //!< The application had its session ended, @see Server::ConnectionListener::shedClients
+	Shed,			  //!< The application had its session ended, @see Server::shedClients
 };
 
 /// Number of different events.

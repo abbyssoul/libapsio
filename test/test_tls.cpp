@@ -1232,7 +1232,8 @@ TEST_P(TestTlsFiles, threadsSendLargeAnswers) {
 	EXPECT_EQ(0U, _apsio.takeStats().sendWork.peak);
 	expectRead(*client, 100, LargeMessage);
 	EXPECT_EQ(GetParam().isThread ? 1U : 0U, _apsio.takeStats().sendWork.peak);
-	EXPECT_EQ(0U, _apsio.takeStats().sendWork.now);
+	// The client can have the answer before the thread has told the server that it is done
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sendWork.now == 0; }));
 }
 
 /// The kernel can only begin when nothing waits that is encrypted already, or that would be encrypted once more.

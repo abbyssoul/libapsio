@@ -154,7 +154,7 @@ the same way.
 - **News about changes** for which there was no memory was only told together with the next change, or not at all if the
   kernel had reported it. Now the client is told at once to forget everything.
 - **An observer** is now told of a session before it starts. A session that ended at once was reported as ended first, and
-  then as accepted, so `SimpleServer` and apsiod kept it for ever.
+  then as accepted, so `SimpleServer` and apsiod kept it for ever. There are no observers any more.
 
 ### What it still costs
 

@@ -1,6 +1,6 @@
 # Working on libapsio
 
-libapsio is the reference 9P file server: libstyxe for the protocol, libkasofs for the file tree, Asio for I/O.
+libapsio is the reference 9P file server: libstyxe for the protocol, libkasofs for the file tree, epoll or Asio for I/O.
 
 Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
 They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
@@ -27,7 +27,7 @@ Apply them to library code, examples and tests. Keep changes local and require C
   before attach) closes the connection without a reply. This is the maintainer's security decision: do not turn
   it into `Rerror` replies.
 - Nothing on the server's thread may let `std::bad_alloc` leave a handler: that ends the server for all clients. Run
-  what is done for a session in `Shard::guarded`, and handlers of Asio in `completion`, see `src/handlerStorage.hpp`.
+  what is done for a session in `Shard::guarded`, and anything else in `runsOutOfMemory`, see `src/outOfMemory.hpp`.
   `noexcept` functions must not allocate, not even for the text of a log message. `test_serverAllocation` checks it:
   extend it with new operations.
 - Memory that a session keeps must be counted: take it from `buffers()`, or add it to what `ClientSession` reserves
@@ -36,6 +36,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - A session keeps nothing that it only needs while it works: that belongs to the `Shard`. What happens only marks it as
   ready, and `ClientSession::advance` does the rest. Before it receives, there must be memory to keep what may come, or it
   waits: `hasRoomFor`. A test with too little memory found sessions that were closed instead.
+- The public headers do not include Asio, and `Server` only passes calls to its `Shard`. Only `stop` and `post` may be called
+  by other threads: they, and jobs that return, use nothing but `TaskList` and `Reactor::wake`. A server ends only when no
+  thread works for it, so a test that holds up a thread has to end the server on another one: `terminateMeanwhile`.
 - Whatever works on the server's thread is a `ShardMember`. What `epoll` reports whether it is wanted or not, a hang-up,
   has to end in something: remove the socket from the Reactor if nothing is to be done, or the thread never rests.
 - How many TLS handshakes overlap decides how much memory all clients take afterwards: OpenSSL's 70 KiB for each are not

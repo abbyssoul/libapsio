@@ -119,6 +119,7 @@ public:
 	size_t shedClients(size_t count) noexcept;
 	void refuseClients(bool isRefusing) noexcept { _refusesClients = isRefusing; }
 	bool refusesClients() const noexcept { return _refusesClients; }
+	size_t clientCount() const noexcept { return _levels.sessions; }
 	ServerStats takeStats() noexcept;
 
 	// What the server has, for its sessions:

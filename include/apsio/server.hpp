@@ -317,6 +317,9 @@ public:
 	 */
 	ServerStats takeStats() noexcept;
 
+	/// Connections now, also those that have not attached yet. This does not begin the peaks of takeStats anew.
+	size_t clientCount() const noexcept;
+
 	/// What it is made of, for the tests of the library.
 	impl::Shard& shard() noexcept { return *_shard; }
 

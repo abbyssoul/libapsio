@@ -101,6 +101,12 @@ Server::refuseClients(bool isRefusing) noexcept {
 }
 
 
+size_t
+Server::clientCount() const noexcept {
+	return _shard->clientCount();
+}
+
+
 ServerStats
 Server::takeStats() noexcept {
 	return _shard->takeStats();

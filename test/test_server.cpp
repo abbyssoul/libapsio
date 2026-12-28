@@ -362,6 +362,7 @@ TEST_F(TestEndpoints, endedSessionsAreForgotten) {
 			clients.emplace_back(_iocontext).connect({_path});
 			_iocontext.run_for(std::chrono::milliseconds{20});
 			EXPECT_EQ(count, server.takeStats().sessions) << i;
+			EXPECT_EQ(count, server->clientCount());
 		}
 
 		clients.clear();

@@ -78,7 +78,7 @@ struct Claim {
  * begun in.
  *
  * An error ends an exchange for good, and is not shown to the client. The session bounds the time an exchange takes and
- * the amount of data, @see Server::BaseConfig. Methods run on the IO context's thread: they must not block.
+ * the amount of data, @see Server::BaseConfig. Methods run on the thread of the server: they must not block.
  *
  * Implementations should
  * - challenge the client with a fresh random value, so that messages recorded earlier are of no use,

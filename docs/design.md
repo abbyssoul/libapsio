@@ -1,13 +1,20 @@
 # Server design
 
-libapsio connects three parts: libstyxe parses and writes 9P messages, libkasofs holds the file tree, and Asio does the
-I/O. This document follows a connection from the configuration of the server to its end.
+libapsio connects three parts: libstyxe parses and writes 9P messages, libkasofs holds the file tree, and an event loop
+does the I/O. This document follows a connection from the configuration of the server to its end.
 
 ## Execution model
 
-A `Server` runs on one `asio::io_context`, which must be run by **one thread**. The server, its VFS, listeners,
-sessions and observer share state without locks, so use them only from that thread. Drivers and account lookups run
+A `Server` does its work on **one thread**, the one that calls `run`. The server, its VFS, listeners and sessions
+share state without locks, so use them only from that thread. Drivers, account lookups and the sinks for the log and metrics run
 on it too, except for the content and the names of files: a slow one delays every session.
+
+- **Another thread** can call two functions at any time: `stop`, and `post`, which has the thread of the server run a
+  `Task` soon. An application changes something with such a task, such as reading the certificates again. A task is an
+  object of the application, so to post one can not fail. Tasks run in the order in which they came.
+- **An application with a loop of its own** calls `turn` instead of `run`: it serves those who want something, waits for
+  others no longer than it is told to, and returns.
+- **No Asio in the interface.** Whoever uses the library needs neither its headers nor its version of it.
 
 A session reads a request, handles it, sends the response and reads the next one. If a read, write or `fsync` has to wait
 for a disk, a thread of the application does that, if it gave the server any, and the session reads the next request at
@@ -49,19 +56,19 @@ one link per slot, regardless of how many writes are outstanding.
 
 While a session waits for a large buffer, the pool holds a reference to that session. The session
 keeps the header and the receiving slot. The change feed borrows its owning session for synchronous
-notifications. The file operation and these callbacks need no separate heap storage. To give
-a job to a thread of the application, Asio can still allocate. If that fails, the session ends. To tell that the job is
-done can not fail: the handler for that has its storage in the request slot, or in the session for a large response.
+notifications. The file operation and these callbacks need no separate heap storage. Neither
+does a job: it is a `Task`, with the link for the list that it waits in. So to give it to a thread of the application, and
+to tell that it is done, can not fail.
 
-Sessions that wait for a buffer form a queue through links of their own, as each waits for one at a time. The handler
-that delivers has its storage in advance, and there is only one: it serves the first session, then posts itself for the
-next. So neither to wait nor to be served can fail because the system has no memory left.
+Sessions that wait for a buffer form a queue through links of their own, as each waits for one at a time. A buffer that is
+given back wakes the shard, which serves the first of them. So neither to wait nor to be served can fail because the system has no memory left.
 [Allocations](investigation.md) has the measurements.
 
 ### Threads of the application
 
-The library starts no threads. The application decides how many there are, and passes them to the constructor of the
-server as `Workers`: two executors, such as those of an `asio::thread_pool`. Without them, the server does everything on
+The library starts no threads. The application decides how many there are, and passes them to `Server::make` as
+`Workers`: two implementations of `Executor`, whose only function is to run a `Task` on another thread. The examples
+have [a simple one](../examples/threadPool.hpp). Without them, the server does everything on
 its own thread, which is enough for files in memory.
 
 - **`files`** wait for disks, so there can be more of them than processors. apsiod has 16 unless it is told otherwise.
@@ -75,8 +82,9 @@ its own thread, which is enough for files in memory.
   is done. Its descriptor could otherwise be that of another client by then, who would get the data.
 - **Changed keys:** with TLS 1.3 a client can ask for new keys at any time. The server's thread notices while it
   receives, but the answer waits until no thread sends, as only one can use the keys for sending.
-- **Lifetime:** work refers to the session, the `io_context` and the memory manager. Join the threads, or destroy their
-  pool, before those: declare the pool after them.
+- **Lifetime:** the threads have to work until the server has ended, which waits for what they do for it. So `run`
+  returns, and a server is destroyed, only when no thread uses anything of it. Declare the pool before the server. When
+  a disk does not answer, the server does not end either.
 
 Everything else that touches a disk still runs on the server's thread: lookups, listings, and changes of attributes,
 which include the size. So do `wstat`, the short requests of 9P2000.e, and the removal of a file that was opened with
@@ -151,7 +159,7 @@ who come, are refused or fail. Without one, nothing is measured, and the clock i
 
 `Server::listen` validates the endpoint, binds it and starts to accept connections. A TCP port is a decimal number up
 to 65535, and 0 lets the OS choose. The path of a Unix socket must not exist. The listener removes the socket when it
-ends, after checking that the path still names the socket it made.
+ends with the server, after checking that the path still names the socket it made.
 
 A Unix endpoint can use a socket that exists already, such as one that systemd passes to a service, with
 `inheritedSocket`. Then the listener leaves its file alone.
@@ -162,8 +170,8 @@ quiet answers without noticing.
 
 A TCP port can be used again at once after a server has stopped (`SO_REUSEADDR`), but not while one listens on it.
 
-An error to accept, such as running out of file descriptors, is reported to `Observer::onError`. The listener tries
-again after a delay that grows from 10 ms to 1 s. It stops only when it is terminated.
+An error to accept, such as running out of file descriptors, is logged as `LogLevel::Failure`. The listener
+tries again after a delay that grows from 10 ms to 1 s. It stops only when the server does.
 
 The listener is a member of the [shard](#processing-a-request), like a session, and accepts one connection in each turn.
 It pauses while 256 clients [wait for their handshake](#how-many-handshakes-at-once): the others wait in the queue of the
@@ -175,8 +183,7 @@ makes the client wait.
 ## TLS
 
 A `tls:` endpoint speaks TLS 1.3 and requires a certificate of the client. The handshake is part of the session: it
-counts towards `maxConnections`, has `requestTimeout` and `authTimeout`, and happens after
-`Observer::onSessionAccepted`. No 9P is read before it succeeds. A client is accepted in one of two ways:
+counts towards `maxConnections`, and has `requestTimeout` and `authTimeout`. No 9P is read before it succeeds. A client is accepted in one of two ways:
 
 - **Its key is listed** in `TlsConfig::pinnedKeysFile`, with the name of its user. Nothing else in the certificate
   matters.
@@ -186,7 +193,7 @@ counts towards `maxConnections`, has `requestTimeout` and `authTimeout`, and hap
 
 The strategy `CertificateUsers` then compares that user with the name in the `attach`.
 
-`ConnectionListener::reloadCredentials` reads all files again and applies them to new connections. It also decides
+`Server::reloadCredentials` reads the files of all endpoints again and applies them to new connections. It also decides
 again on the clients that are connected, and ends the sessions of those that would now be refused or belong to another
 user. If a file can not be used, nothing changes. Expired certificates do not end a session by themselves.
 
@@ -409,15 +416,15 @@ can not reach any other file.
 
 ## Processing a request
 
-A server has one `Shard` (`src/shard.hpp`), which runs on the thread of the application's `io_context`. It has everything
+A server has one `Shard` (`src/shard.hpp`), which is all that `Server` owns. It has everything
 that sessions only need while they work: the `Reactor` that waits for sockets, a buffer for what is received and one for
 answers, jobs for file threads, the clock and the large buffers. In each round, the shard takes finished jobs, asks the
 Reactor for events, and lets each session that has something to do go on as far as it can (`ClientSession::advance`).
 Whatever else happens only marks a session as ready. So an idle session has no buffer and no handler, and takes about 2 KiB.
 
-On Linux the Reactor uses `epoll`, and Asio only waits for that one descriptor. Elsewhere it uses Asio
-(`APSIO_ASIO_REACTOR` does so on Linux too, for tests). Small answers to requests that arrived together go out together,
-at the end of the session's turn. Threads never touch a session: they get a `Job`, and give it back through the `Inbox`.
+On Linux the Reactor uses `epoll`. Elsewhere it uses Asio (`APSIO_ASIO_REACTOR` does so on Linux too, for tests). The
+thread waits in the Reactor only, and other threads can wake it there. Small answers to requests that arrived together go out together,
+at the end of the session's turn. Threads never touch a session: they get a `Job`, and give it back through a `TaskList`.
 
 The session (`src/session.hpp`) receives requests, keeps their order and sends the answers. What a request
 means is in `src/protocol.cpp`: its handlers change the state of the session (fids, files, locks, the user) and write the
@@ -451,19 +458,17 @@ reasons, and what it costs.
 
 ## Terminating a session
 
-A session ends when the client disconnects, sends an ill-formed request or exceeds a deadline, or when `terminate` is
-called. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
-with `ORCLOSE`, unless there is no memory to look up its name. Then `Observer::onSessionTerminated` is called and the socket is closed.
+A session ends when the client disconnects, sends an ill-formed request or exceeds a deadline, or when the server
+ends. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
+with `ORCLOSE`, unless there is no memory to look up its name. Then the socket is closed.
 
 A thread may still work for it. Its job is then given back to the shard, which finds that nobody waits for it. While a
 thread sends, it keeps the session's connection, and the socket is closed after that.
 
 ## Resource management
 
-- **Order of destruction.** Listeners and sessions refer to the server, the VFS and the observer. Terminate them before
-  any of those is destroyed: `SimpleServer::terminate` does it, and so does its destructor. Declare the VFS first.
-  Threads of the application come after the `io_context` and the memory manager, see
-  [Threads of the application](#threads-of-the-application).
+- **Order of destruction.** Whatever is given to `Server::make` has to outlive the server: the VFS, the memory manager,
+  the threads, and the sinks. Declare them first. The server owns the rest, and ends it in `run` or when it is destroyed.
 - **Message buffers** come from the server's `MemoryManager`. A session has some only while it works: a
   copy of the request and room for the answer if a file thread works on it, what the socket did not take, and what has
   arrived of an incomplete message or TLS record. For a larger message it borrows one from the server: for a write until the data is
@@ -489,11 +494,10 @@ thread sends, it keeps the session's connection, and the socket is closed after 
   ends the connection. So strangers can not take the memory of others.
 - **When the computer has too little memory,** the library does not notice, as only the application knows how much there
   should be. It can call `Server::refuseClients`, which closes new connections before anything is allocated for them, and
-  `ConnectionListener::shedClients`, which ends the newest sessions. Their connections are reset, so the system frees at
+  `Server::shedClients`, which ends the newest sessions. Their connections are reset, so the system frees at
   once what it keeps for them. Neither allocates. Metrics count both, as `RefusedBusy` and `Shed`.
-- **The limit:** the default manager of `SimpleServer` allows 16 MiB together. Give it a larger one to serve many clients
-  that move large files at once. The manager must outlive the `io_context`, as a cancelled operation keeps its buffers
-  until its handler is run or destroyed. The C library may keep freed memory for the process, to use it again.
+- **The limit:** `Solace::getSystemHeapMemoryManager()` allows 16 MiB together. Use a larger one to serve many clients
+  that move large files at once. The C library may keep freed memory for the process, to use it again.
 - **Standard containers** hold fids, open files and locks. They allocate as a client uses more of them, up to the
   configured limits. The size of the served files is limited by their driver, and the number of files and directories
   by the `maxNodes` of the VFS. The number of names is not limited: 9P2000.L clients can make many links to one file.

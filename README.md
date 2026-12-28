@@ -15,8 +15,9 @@ The reference [9P](http://9p.io/sys/man/5/intro) file server.
 
 libapsio puts the family together: [libstyxe](https://github.com/abbyssoul/libstyxe) parses and writes 9P messages,
 [libkasofs](https://github.com/abbyssoul/libkasofs) provides the file tree that is served, and
-[Asio](https://think-async.com/Asio/) does the asynchronous network I/O. An application builds a `kasofs::Vfs`, hands it
-to an `apsio::SimpleServer` and listens on a dial string such as `tcp:127.0.0.1:5640`. See [Quickstart](#quickstart) for
+its own event loop does the network I/O, with epoll on Linux and
+[Asio](https://think-async.com/Asio/) elsewhere. An application builds a `kasofs::Vfs`, makes an `apsio::Server` for it
+and listens on a dial string such as `tcp:127.0.0.1:5640`. See [Quickstart](#quickstart) for
 a complete program, and [docs/design.md](docs/design.md) for how the server works.
 [apsiod](https://github.com/abbyssoul/apsiod) is a daemon built with it, to share files with other computers.
 
@@ -102,15 +103,16 @@ with a configuration file, several users on one connection and full IPv6 support
 This is [examples/quickstart.cpp](examples/quickstart.cpp), a server for one in-memory file:
 
 ```cpp
-#include <apsio/simpleServer.hpp>
+#include "consoleLog.hpp"
+#include "signals.hpp"
+
+#include <apsio/server.hpp>
 #include <kasofs/extras/ramfsDriver.hpp>
 #include <solace/output_utils.hpp>
 
-#include <asio/signal_set.hpp>
-
-#include <csignal>
 #include <iostream>
 #include <memory>
+#include <thread>
 
 #include <unistd.h>  // getuid
 
@@ -147,17 +149,23 @@ serve(Solace::StringView address) {
 	config.newFileKind = apsio::Server::NodeKind{*ramFs, kasofs::RamFS::kNodeType};  // Clients can create files
 
 	// The server is declared after the VFS, so it is destroyed, and closes the files in use, before the VFS is
-	asio::io_context iocontext;
-	auto server = apsio::SimpleServer{iocontext, vfs};
-	auto listener = server.listen(*endpoint, Solace::mv(config));
-	if (!listener)
-		return listener.moveError();
+	auto log = ConsoleLog{};
+	auto maybeServer = apsio::Server::make(vfs, Solace::getSystemHeapMemoryManager(), {}, &log);
+	if (!maybeServer)
+		return maybeServer.moveError();
+	auto const server = maybeServer.moveResult();
+	if (auto listening = server->listen(*endpoint, Solace::mv(config)); !listening)
+		return listening;
 
-	asio::signal_set stopSignals{iocontext, SIGINT, SIGTERM};
-	stopSignals.async_wait([&server](asio::error_code const&, int) { server.terminate(); });
+	auto const signals = Signals{SIGINT, SIGTERM};
+	auto stopper = std::thread{[&]() {
+		signals.wait();
+		server->stop();
+	}};
 
 	std::cout << "Serving " << address << std::endl;
-	iocontext.run();  // Returns when the server is terminated
+	server->run();  // Returns when the server was stopped
+	stopper.join();
 
 	return Solace::Ok();
 }
@@ -192,17 +200,17 @@ Then use any 9P client, such as `9p` of [plan9port](https://9fans.github.io/plan
 ```
 Stop the server with Ctrl-C: it closes its sessions and removes the socket.
 
-A server, its VFS, listeners and sessions are not synchronized: run the `io_context` on one thread, and use them only
-from that thread.
+One thread serves all clients: the one that calls `run`. The server and its VFS are not synchronized, so use them only
+from that thread. `stop` can be called by any, and `post` has the thread of the server run a task for another one. An
+application whose thread has other things to do calls `turn` again and again instead of `run`.
 
 The library starts no threads. A server of files on a disk should be given some, or a slow disk delays every client. The
-application makes the pools, and decides how many threads there are:
+application makes the pools, and decides how many threads there are. It implements `apsio::Executor` for them, which
+is one function. The examples have [a simple pool](examples/threadPool.hpp):
 ```c++
-asio::io_context iocontext;
-asio::thread_pool fileThreads{16};  // Wait for the disk
-asio::thread_pool sendThreads{4};   // Send large responses, and encrypt them if the kernel does the TLS
-auto server = apsio::SimpleServer{iocontext, vfs, memory,
-		apsio::Workers{fileThreads.get_executor(), sendThreads.get_executor()}};
+auto fileThreads = ThreadPool{16};  // Wait for the disk
+auto sendThreads = ThreadPool{4};   // Send large responses, and encrypt them
+auto server = apsio::Server::make(vfs, memory, apsio::Workers{.files = &fileThreads, .sends = &sendThreads});
 ```
 Both are optional, see [Execution model](docs/design.md#execution-model).
 
