@@ -381,32 +381,53 @@ Until step 5, only `crowdSize` goes, in step 2, when it has no effect any more. 
 for each client in the application is what a million of them can not afford:
 
 ```cpp
-struct Shard {  // In place of Server(asio::io_context&, ...)
-	static Result<Shard> make(ShardConfig const& config, kasofs::Vfs& vfs, MemoryManager& memory, Workers workers,
-							  LogSink* log, MetricsSink* metrics);
+class Server {
+public:
+	static Result<std::unique_ptr<Server>> make(kasofs::Vfs& vfs, MemoryManager& memory, Workers workers = {},
+												LogSink* log = nullptr, MetricsSink* metrics = nullptr);
 
-	Result<ListenerId> listen(DialString endpoint, Config&& config);
+	Result<void> listen(DialString endpoint, Config&& config);
 
-	void run();  //!< On a thread of the application, until stop
-	void post(Job& job) noexcept;  //!< Any thread: do this on the thread of the shard
-	void stop() noexcept;  //!< Any thread
+	void run();								  //!< On a thread of the application, until stop
+	bool turn(std::chrono::milliseconds wait);  //!< The same for one that has more to do: once, and return
 
-	size_t		shedClients(size_t count) noexcept;
-	void		refuseClients(bool isRefusing) noexcept;
-	ServerStats takeStats() noexcept;
-	...
+	void post(Task& task) noexcept;			  //!< Any thread: do this on the thread of the server
+	void stop() noexcept;					  //!< Any thread
+
+	Result<void> reloadCredentials();
+	size_t		 shedClients(size_t count) noexcept;
+	void		 refuseClients(bool isRefusing) noexcept;
+	ServerStats	 takeStats() noexcept;
+};
+
+struct Task {  //!< Has its own link, so nobody needs memory to pass it on, and that can not fail
+	virtual void run() noexcept = 0;
+};
+
+struct Executor {  //!< Threads of the application
+	virtual void execute(Task& task) noexcept = 0;
 };
 ```
 
-| | Today | New |
+| | Until step 5 | New |
 | --- | --- | --- |
-| Sessions | `shared_ptr<Session>`, which apsiod keeps in a set | A number. The shard has the list, and ends all of them |
-| `Observer` | Told of each session | Errors of listeners only. Clients are counted by `MetricsSink` and `takeStats` |
-| `Workers` | Executors of Asio, which allocate for each job | An interface that takes a `Job` with its own link, and can not fail |
+| Loop | An `io_context` of the application, and Asio in all headers | Its own. Nothing of Asio in the interface |
+| Sessions | `shared_ptr<Session>`, which apsiod keeps in a set | Unknown outside. The shard has the list, and ends all of them |
+| Listeners | An object for each, which the application keeps | Belong to the server, until it ends. All functions apply to all of them |
+| `Observer` | Told of each session, and of errors | Gone. Errors are logged, and clients are counted by `MetricsSink` and `takeStats` |
+| `Workers` | Executors of Asio, which allocate for each job | `Executor`, which gets a `Task`. The library still starts no threads |
 | `maxConnections` | 16 bits | 32 bits |
+| `SimpleServer` | Keeps sessions and listeners | Gone, as the server does that |
+| The end | Handlers and jobs can outlive the server | `run` ends all sessions, and waits for the threads that still work for them. After that nobody uses the VFS |
+
+It is still called `Server`, and not `Shard` as proposed first: with several shards, an application still has one server,
+and gives it more threads. Listeners have no number, as nobody would use it.
+
+On Linux, the shard waits in `epoll_wait`, and other threads wake it with an `eventfd`, but only if it sleeps. Elsewhere,
+the Reactor has an `io_context` of its own.
 
 apsiod then has a loop of its own on the main thread, with Asio, for signals, telemetry and `MemoryGuard`, and starts
-the shard on another one. With several shards that part does not change again.
+the server on another one. With several shards that part does not change again.
 
 ## What must not change
 
