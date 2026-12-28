@@ -36,6 +36,10 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - A session keeps nothing that it only needs while it works: that belongs to the `Shard`. What happens only marks it as
   ready, and `ClientSession::advance` does the rest. Before it receives, there must be memory to keep what may come, or it
   waits: `hasRoomFor`. A test with too little memory found sessions that were closed instead.
+- Whatever works on the server's thread is a `ShardMember`. What `epoll` reports whether it is wanted or not, a hang-up,
+  has to end in something: remove the socket from the Reactor if nothing is to be done, or the thread never rests.
+- How many TLS handshakes overlap decides how much memory all clients take afterwards: OpenSSL's 70 KiB for each are not
+  given back. Accepting 16 at once instead of one doubled it. Measure memory after changes to the listener.
 - Test changes of the session with both Reactors: `-DAPSIO_ASIO_REACTOR=ON` is what macOS and Windows use.
 - That does not replace CI on macOS and Windows: look at it after each push. On Windows, Asio's `wait_read` on a stream
   socket is a receive of no bytes: it fails for a socket that listens, and one that is watched can not be added again.

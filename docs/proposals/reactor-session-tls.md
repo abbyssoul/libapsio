@@ -67,8 +67,8 @@ Each layer knows only the one below it, and gives results by value. Two cuts mat
 | `protocol.{hpp,cpp}` | Moved out of `asyncServerSession` | 2,300, not new |
 | `listener.{hpp,cpp}`, `gatewaySession.{hpp,cpp}` | As now, without Asio | 700 |
 
-They replace `asyncServerSession`, `asyncConnectionListener`, `forwardedSession`, `handOver`, `tlsStream`,
-`handlerStorage` and `waitQueue`. The numbers of lines are guesses.
+They replace `asyncServerSession`, `asyncConnectionListener`, `forwardedSession`, `tlsStream` and `waitQueue`. The numbers
+of lines are guesses.
 
 ## The Reactor
 
@@ -544,6 +544,36 @@ addresses and threads, also under load with clients that vanish. They also pass 
 CI, which found that a server on Windows accepted nobody, and that gateways off Linux waited for a hand-over that never
 came. **Not tested:** load on macOS and Windows, and a gateway of an older version with a new server. The review by somebody else that step 2 needs is needed for `tlsLink` and
 `tlsAcceptance` too.
+
+**Step 4 is done** (28 December 2026): `listener` and `gatewaySession`. Both are members of the shard (`shardMember`), like a
+session: they get events, the clock and memory in the same way. `tlsSocket`, `tlsConnection` and `whenReady` are gone, and
+no socket belongs to Asio any more, except within `AsioReactor`.
+
+| | Before | After | |
+| --- | --- | --- | --- |
+| Speed and memory of clients that are served directly | | the same | Six kinds of requests, at most 2% apart. 2.3 KiB on the heap for an idle client |
+| Memory of the gateway for a client that it copies for | 18 KiB, 146 counted | **2 KiB** | Idle after it has worked, 2,000 clients |
+| The same for one that was handed over | 5.4 KiB | **1.8 KiB** | |
+| Cycles of a gateway that copies, `getattr` and writing 4 KiB | 44,600 and 55,600 | 34,700 and 44,500 | 20% less |
+| The same, writing and reading 256 KiB | 540,000 and 814,000 | 521,000 and 793,000 | 3% less |
+| 400 clients at work through a gateway with 16 MiB | 59 served | **all served** | Buffers were counted for each client, idle or not |
+
+Medians of two or three rounds on one small core of an i7-1370P. The goal was only that nothing changes.
+
+What was found on the way:
+
+- **The kernel never encrypted a connection that was handed over.** The offer has a field for that, but since `TLS2` no
+  gateway set it. So all users behind a gateway missed files that are sent without copying, and threads that send. A
+  test looks at it now.
+- **Accepting 16 clients in a turn doubled the memory** of all clients, as many more handshakes overlap. One in a turn, as
+  before, is as fast: the handshakes take the time. The limit for those is step 5.
+- **A Unix socket that another process has shut down** is reported by `epoll` for ever, although `accept` only says that
+  nobody is there. The listener would have used all of the processor. It is an error now, tried again with pauses.
+- **A server that has too many who wait** was taken for connected, and then the connection failed. It is tried again now.
+
+Tested as step 3, and with 400 clients that work through a gateway of each kind for 25 s while 1,000 others are killed and
+the gateway reads its certificates again five times: no request stays without an answer, and the sanitizers find nothing.
+**Not tested:** a gateway of an older version with a new server, and load on macOS and Windows.
 
 What comes after this plan: several shards with one thread for files, for which nothing here has to be changed again,
 and io_uring, which replaces `Reactor` and the `recv` of the shard.

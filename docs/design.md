@@ -165,6 +165,10 @@ A TCP port can be used again at once after a server has stopped (`SO_REUSEADDR`)
 An error to accept, such as running out of file descriptors, is reported to `Observer::onError`. The listener tries
 again after a delay that grows from 10 ms to 1 s. It stops only when it is terminated.
 
+The listener is a member of the [shard](#processing-a-request), like a session, and accepts one connection in each turn.
+More at once would begin more TLS handshakes at the same time, and OpenSSL needs 70 KiB for each. With 16 at once, 4,000
+idle clients took twice as much memory, as most of it is not given back to the system.
+
 TCP connections have `TCP_NODELAY` set. A response is written at once, so delaying it can not save a packet. It only
 makes the client wait.
 
@@ -230,28 +234,33 @@ keeps 32 KiB in use, and nobody counts that: 100,000 clients that wrote at once 
 ### Forwarding
 
 A server can only use the files of a disk as the user it runs as. With `Config::forwardTo`, one port can still serve
-many users: the listener does the handshake, and then a `ForwardedSession` connects to the Unix socket that has the name
+many users: the listener does the handshake, and then a `GatewaySession` connects to the Unix socket that has the name
 of the certificate's user, in the given directory. The server of that user listens there. There are two ways to go on:
 
 - **Handing over.** If that server has `gatewayUid`, it gets the TCP connection itself over the Unix socket, together
   with its keys and what has arrived already. Then the forwarding process has nothing to do until the end, and zeroes
   its own copy of the keys when it ends. The Unix socket stays open: either side ends the connection by closing it. No
-  support of the kernel is needed. The server of the user could see all of this data anyway, so it learns nothing new.
+  support of the kernel is needed, but the offer tells whether it may encrypt. The server of the user could see all of
+  this data anyway, so it learns nothing new.
 - **Copying.** Otherwise it copies bytes, and does not read the 9P, and the server of the user does everything else as
-  if the client was local. This always works: a server that does not know the offer closes the socket, and is
-  connected to once more. The offer has a version, `TLS2`. The first one needed the kernel to have the keys, so a
-  gateway and a server of different versions copy.
+  if the client was local. What one side does not take at once is kept, and nothing more is received from the other side
+  until that is gone. An idle client takes no buffer. This always works: a server that does not know the offer closes
+  the socket, and is connected to once more. The offer has a version, `TLS2`. The first one needed the kernel to have the
+  keys, so a gateway and a server of different versions copy.
 
 In both cases:
 
 - **Trust.** That server sees the forwarding process as its peer. It has to accept that account, for its own user only.
   Whoever controls the forwarding process can act as any user with a socket, so it should have no other rights.
+- **Waiting.** If too many wait to be accepted by the server of the user, the connection is tried again every 50 ms,
+  for `requestTimeout`.
 - **Names.** A user whose name is not that of a single visible file, or who has no socket, gets no session.
 - **Limits.** `requestTimeout` applies to the handshake, to connecting, and to a client that does not take its
   responses. Everything else, such as the time to attach, is limited by the server of the user.
 - **Reload** ends connections of certificates that are not accepted any more, as for other TLS sessions.
 - **Stopping** the forwarding process ends the connections, also those that it handed over.
-- **Cost.** Handing over costs nothing after the start. Copying takes about as much processor time again as the server.
+- **Cost.** After the start, a client that was handed over costs the gateway 2 KiB. Copying also takes 2 KiB for a client
+  that is idle, and about as much processor time again as the server.
 
 ## Session states
 
