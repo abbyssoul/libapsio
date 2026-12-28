@@ -20,9 +20,11 @@
  ******************************************************************************/
 #include <apsio/simpleServer.hpp>    // Class being tested.
 
-#include "asyncConnectionListener.hpp"
+#include "listener.hpp"
 #include "tempDirectory.hpp"
 
+#include <asio/ip/tcp.hpp>
+#include <asio/local/stream_protocol.hpp>
 #include <asio/local/datagram_protocol.hpp>
 #include <asio/read.hpp>
 
@@ -219,6 +221,36 @@ TEST_F(TestServer, inheritedSocketIsUsed) {
 	asio::local::stream_protocol::socket{_iocontext}.connect({path}, ec);
 	EXPECT_FALSE(ec) << ec.message();
 }
+
+#if defined(__linux__) && !defined(APSIO_ASIO_REACTOR)  // Asio does not tell of the end
+
+TEST_F(TestServer, inheritedSocketThatEndsIsNotTriedAllTheTime) {
+	struct ErrorCounter final : public Observer {
+		void onError(DialString, Error) override { errors += 1; }
+		void onSessionAccepted(DialString, std::shared_ptr<Session>) override {}
+		void onSessionTerminated(std::shared_ptr<Session>) override {}
+
+		int errors{0};
+	};
+
+	auto inherited = asio::local::stream_protocol::acceptor{_iocontext, {_directory.file("inherited")}};
+	auto observer = ErrorCounter{};
+	auto server = Server{_iocontext, _vfs, _memManager};
+	Server::Config config;
+	config.inheritedSocket = inherited.native_handle();
+	auto maybeListener = server.listen(unixEndpoint("inherited"), mv(config), observer);
+	ASSERT_TRUE(maybeListener.isOk());
+
+	// Whoever else has the socket can do this. The system reports it for as long as anybody asks
+	ASSERT_EQ(0, ::shutdown(inherited.native_handle(), SHUT_RDWR));
+	_iocontext.restart();
+	_iocontext.run_for(std::chrono::milliseconds{300});
+	EXPECT_LE(1, observer.errors);
+	EXPECT_GE(6, observer.errors);	// After 10 ms, then 20 ms, and so on
+	EXPECT_TRUE((*maybeListener)->terminate().isOk());
+}
+
+#endif
 
 TEST_F(TestServer, inheritedSocketHasToListen) {
 	auto server = SimpleServer{_iocontext, _vfs, _memManager};

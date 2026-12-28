@@ -21,10 +21,10 @@
 #ifndef APSIO_SRC_TLSACCEPTANCE_HPP
 #define APSIO_SRC_TLSACCEPTANCE_HPP
 
+#include "next.hpp"
 #include "socket.hpp"
 #include "tls.hpp"
 #include "tlsHandshake.hpp"
-#include "whenReady.hpp"  // Next
 
 #include <memory>
 

@@ -15,7 +15,7 @@
 */
 #include "apsio/server.hpp"
 
-#include "asyncConnectionListener.hpp"
+#include "listener.hpp"
 #include "buffers.hpp"
 #include "changeFeed.hpp"
 #include "sendGate.hpp"
@@ -97,7 +97,7 @@ Server::listen(DialString endpoint, Config&& config, Observer& sessionObserver) 
 		return opened.moveError();
 	}
 
-	auto maybeServer = createServer(endpoint.protocol, *this, sessionObserver, mv(config));
+	auto maybeServer = createListener(endpoint.protocol, *this, sessionObserver, mv(config));
 	if (!maybeServer) {
 		return maybeServer.moveError();
 	}

@@ -2,13 +2,13 @@ set(SOURCE_FILES
     systemErrorDomain.cpp
     auth.cpp
     authFile.cpp
-    asyncConnectionListener.cpp
     changeFeed.cpp
     clock.cpp
     connection.cpp
     handOver.cpp
     hostAccounts.cpp
     job.cpp
+    listener.cpp
     lockTable.cpp
     log.cpp
     metrics.cpp
@@ -28,8 +28,7 @@ set(SOURCE_FILES
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsAcceptance.cpp tlsConnection.cpp tlsHandshake.cpp
-       tlsLink.cpp tlsRecords.cpp tlsSocket.cpp)
+  list(APPEND SOURCE_FILES gatewaySession.cpp tls.cpp tlsAcceptance.cpp tlsHandshake.cpp tlsLink.cpp tlsRecords.cpp)
 endif()
 
 # Asio waits for sockets where there is no epoll. Tests can use it on Linux too, as a second opinion.

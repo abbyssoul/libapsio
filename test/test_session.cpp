@@ -2639,7 +2639,10 @@ TEST_F(TestSession, listenerRecoversFromAcceptErrors) {
 	ASSERT_TRUE(maybeListener.isOk());
 	auto client = std::make_unique<Client>(_iocontext, _socketPath);
 	observer.exhaust();
-	_iocontext.run_one_for(std::chrono::seconds{1});
+	auto const giveUpAt = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+	while (observer.errors == 0 && std::chrono::steady_clock::now() < giveUpAt) {
+		_iocontext.run_one_for(std::chrono::seconds{1});
+	}
 	EXPECT_EQ(1, observer.errors);
 
 	// macOS and Valgrind can drop a connection on descriptor exhaustion. Linux normally leaves it queued.

@@ -84,6 +84,43 @@ callSystem(Call&& call, asio::error_code& ec) noexcept {
 	}
 }
 
+/// What every new socket needs. Linux does most of it when it makes one.
+void
+prepare([[maybe_unused]] Socket& socket, [[maybe_unused]] asio::error_code& ec) noexcept {
+#if !defined(__linux__)
+#if !defined(_WIN32)
+	::fcntl(socket.native(), F_SETFD, FD_CLOEXEC);
+#endif
+#if defined(SO_NOSIGPIPE)
+	int const isWithoutSignal = 1;
+	::setsockopt(socket.native(), SOL_SOCKET, SO_NOSIGPIPE, &isWithoutSignal, sizeof(isWithoutSignal));
+#endif
+	ec = setNonBlocking(socket.native());
+	if (ec) {
+		socket.close();
+	}
+#endif
+}
+
+
+Socket
+openSocket(int family, asio::error_code& ec) noexcept {
+#if defined(_WIN32)
+	auto socket = Socket{::WSASocketW(family, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED)};
+	ec = socket.isOpen() ? asio::error_code{} : asio::error_code{lastError(), asio::error::get_system_category()};
+#elif defined(__linux__)
+	auto socket = Socket{callSystem([&]() {
+		return ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	}, ec)};
+#else
+	auto socket = Socket{callSystem([&]() { return ::socket(family, SOCK_STREAM, 0); }, ec)};
+#endif
+	if (!ec) {
+		prepare(socket, ec);
+	}
+	return socket;
+}
+
 }  // anonymous namespace
 
 
@@ -109,6 +146,68 @@ apsio::impl::sendSome(NativeSocket socket, MemoryView data, asio::error_code& ec
 
 
 Socket
+apsio::impl::bindSocket(asio::detail::socket_addr_type const& address, size_t size, asio::error_code& ec) noexcept {
+	auto const family = int{address.sa_family};
+	auto socket = openSocket(family, ec);
+	if (ec) {
+		return {};
+	}
+
+#ifdef _WIN32
+	if (family == AF_INET6) {  // Other systems accept IPv4 there too, unless they are told not to
+		DWORD const isForOneOnly = 0;
+		::setsockopt(socket.native(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&isForOneOnly),
+					 sizeof(isForOneOnly));
+	}
+#else
+	// A server that was stopped can start again at once, while the system still remembers its connections. A port that
+	// somebody listens on stays in use. On Windows it would be taken over, and there is no need for this option.
+	if (family != AF_UNIX) {
+		int const isReused = 1;
+		callSystem([&]() {
+			return ::setsockopt(socket.native(), SOL_SOCKET, SO_REUSEADDR, &isReused, sizeof(isReused));
+		}, ec);
+	}
+#endif
+	if (!ec) {
+		callSystem([&]() { return ::bind(socket.native(), &address, static_cast<socklen_t>(size)); }, ec);
+	}
+	return ec ? Socket{} : mv(socket);
+}
+
+
+Socket
+apsio::impl::connectSocket(asio::detail::socket_addr_type const& address, size_t size, asio::error_code& ec) noexcept {
+	auto socket = openSocket(int{address.sa_family}, ec);
+	if (ec) {
+		return {};
+	}
+
+#ifdef _WIN32  // There, a socket that does not wait only begins to connect
+	u_long isNonBlocking = 0;
+	callSystem([&]() { return ::ioctlsocket(socket.native(), FIONBIO, &isNonBlocking); }, ec);
+#endif
+	if (!ec) {
+		callSystem([&]() { return ::connect(socket.native(), &address, static_cast<socklen_t>(size)); }, ec);
+	}
+#ifdef _WIN32
+	if (!ec) {
+		ec = setNonBlocking(socket.native());
+	}
+#endif
+	return ec ? Socket{} : mv(socket);
+}
+
+
+asio::error_code
+apsio::impl::startListening(NativeSocket socket, int backlog) noexcept {
+	asio::error_code ec;
+	callSystem([&]() { return ::listen(socket, backlog); }, ec);
+	return ec;
+}
+
+
+Socket
 apsio::impl::acceptConnection(NativeSocket listener, asio::error_code& ec) noexcept {
 #if defined(__linux__)
 	return Socket{callSystem([&]() { return ::accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC); }, ec)};
@@ -118,20 +217,11 @@ apsio::impl::acceptConnection(NativeSocket listener, asio::error_code& ec) noexc
 	ec = connection.isOpen() ? asio::error_code{} : asio::error_code{lastError(), asio::error::get_system_category()};
 #else
 	auto connection = Socket{callSystem([&]() { return ::accept(listener, nullptr, nullptr); }, ec)};
-	if (!ec) {
-		::fcntl(connection.native(), F_SETFD, FD_CLOEXEC);
-	}
-#endif
-#if defined(SO_NOSIGPIPE)
-	int const isWithoutSignal = 1;
-	if (!ec) {
-		::setsockopt(connection.native(), SOL_SOCKET, SO_NOSIGPIPE, &isWithoutSignal, sizeof(isWithoutSignal));
-	}
 #endif
 	if (!ec) {
-		ec = setNonBlocking(connection.native());
+		prepare(connection, ec);
 	}
-	return ec ? Socket{} : mv(connection);
+	return connection;
 #endif
 }
 
@@ -165,6 +255,7 @@ Socket::shutdown() const noexcept {
 #ifdef _WIN32
 	::shutdown(_socket, SD_BOTH);
 #else
+	auto const guard = NoSigPipe{};	 // As in close
 	::shutdown(_socket, SHUT_RDWR);
 #endif
 }

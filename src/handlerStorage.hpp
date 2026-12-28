@@ -129,21 +129,6 @@ runsOutOfMemory(Step&& step) {
 	return false;
 }
 
-
-/// A handler that keeps a session alive. If there is no memory for what it does, that ends the session, not the server.
-template <typename SessionType, typename Handler>
-auto
-guarded(std::shared_ptr<SessionType> session, Handler&& handler) noexcept {
-	static_assert(std::is_nothrow_move_constructible_v<std::decay_t<Handler>>);
-	static_assert(!std::is_lvalue_reference_v<Handler>, "move the handler");
-
-	return [session = Solace::mv(session), handler = Solace::fwd<Handler>(handler)](auto&&... results) mutable {
-		if (runsOutOfMemory([&]() { handler(results...); })) {
-			session->endWithoutMemory();
-		}
-	};
-}
-
 }  // namespace impl
 }  // namespace apsio
 #endif  // APSIO_SRC_HANDLERSTORAGE_HPP

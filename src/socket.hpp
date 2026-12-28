@@ -44,7 +44,7 @@ isBusy(asio::error_code const& ec) noexcept {
 }
 
 
-/// Owns a connected socket in non-blocking mode.
+/// Owns a socket in non-blocking mode, which is connected or listens.
 struct Socket {
 	static constexpr NativeSocket None = asio::detail::invalid_socket;
 
@@ -97,6 +97,18 @@ size_t receiveSome(NativeSocket socket, Solace::MutableMemoryView dest, asio::er
 
 /// Send what is possible without waiting. @see Socket::send
 size_t sendSome(NativeSocket socket, Solace::MemoryView data, asio::error_code& ec) noexcept;
+
+/**
+ * Make a stream socket with an address of its own, in non-blocking mode.
+ * @param address Of a Unix socket, or for TCP.
+ */
+Socket bindSocket(asio::detail::socket_addr_type const& address, size_t size, asio::error_code& ec) noexcept;
+
+/// Connect to a socket of this host. The error is a busy one if too many wait there to be accepted: try again later.
+Socket connectSocket(asio::detail::socket_addr_type const& address, size_t size, asio::error_code& ec) noexcept;
+
+/// Accept connections from now on.
+asio::error_code startListening(NativeSocket socket, int backlog) noexcept;
 
 /// Take a connection from a socket that listens. It is in non-blocking mode. The error is a busy one if there is none.
 Socket acceptConnection(NativeSocket listener, asio::error_code& ec) noexcept;

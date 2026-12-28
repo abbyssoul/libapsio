@@ -83,9 +83,9 @@ Connection::isAcceptedBy(TlsContext& context) {
 
 Next
 Connection::establish(Log const& log, MutableMemoryView& records, asio::error_code& ec) {
-	auto left = _workspace->memory.view();
 	if (_isOfGateway) {
 #if defined(__linux__)
+		auto left = _workspace->memory.view();
 		_isOfGateway = false;
 		auto secrets = TlsSecrets{};
 		auto connection = Socket{};
@@ -103,9 +103,10 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 		if (secrets.usesKernel != 0) {
 			_link->useKernel(connection.native());
 		}
+		auto const* const sender = _link->sendsInKernel() ? "kernel" : "library";
 		ec = confirmHandOver(_socket.native());
 		if (!ec) {
-			log.info("The gateway has handed a connection over");
+			log.info("The gateway has handed a connection over: the {} encrypts, and the library decrypts", sender);
 			_gateway = mv(_socket);
 			_socket = mv(connection);
 			_isRemote = true;
@@ -115,6 +116,17 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 		return Next::Done;
 	}
 
+	auto const next = shakeHands(log, records, ec);
+	if (next == Next::Done && !ec) {
+		chooseSender(log);
+	}
+	return next;
+}
+
+
+Next
+Connection::shakeHands(Log const& log, MutableMemoryView& records, asio::error_code& ec) {
+	auto left = _workspace->memory.view();
 	auto const next = _acceptance->advance(_socket.native(), left, ec);
 	if (next != Next::Done || ec) {
 		return next;
@@ -129,14 +141,27 @@ Connection::establish(Log const& log, MutableMemoryView& records, asio::error_co
 	auto established = maybeEstablished.moveResult();
 	_link = std::make_unique<TlsLink>(mv(established.received), mv(established.sent));
 	_identity = std::make_unique<TlsIdentity>(mv(established.identity));
-	if (_acceptance->usesKernel()) {
-		_link->useKernel(_socket.native());
-	}
+	_wantsKernel = _acceptance->usesKernel();
 	_acceptance.reset();
-	log.info("TLS: connection of '{}': the {} encrypts, and the library decrypts", user(),
-			 _link->sendsInKernel() ? "kernel" : "library");
 	records = left;
 	return Next::Done;
+}
+
+
+void
+Connection::chooseSender(Log const& log) noexcept {
+	if (_wantsKernel) {
+		_link->useKernel(_socket.native());
+	}
+	log.info("TLS: connection of '{}': the {} encrypts, and the library decrypts", user(),
+			 _link->sendsInKernel() ? "kernel" : "library");
+}
+
+
+void
+Connection::describe(TlsSecrets& dest) const noexcept {
+	_link->describe(dest);
+	dest.usesKernel = _wantsKernel ? 1 : 0;
 }
 
 

@@ -22,13 +22,13 @@
 #define APSIO_SRC_CONNECTION_HPP
 
 #include "log.hpp"
+#include "next.hpp"
 #include "pipes.hpp"
 #include "socket.hpp"
 #if defined(APSIO_WITH_TLS)
 #include "tlsAcceptance.hpp"
 #include "tlsLink.hpp"
 #endif
-#include "whenReady.hpp"  // Next
 
 #include <solace/memoryView.hpp>
 #include <solace/mutableMemoryView.hpp>
@@ -143,6 +143,23 @@ public:
 #if defined(APSIO_WITH_TLS)
 	/// Whether the client would still be the same user with other settings. False before the handshake.
 	bool isAcceptedBy(TlsContext& context);
+
+	// For a gateway, instead of establish:
+
+	/// Only agree with the client on keys. Somebody else can still go on with the connection. @see establish
+	Next shakeHands(Log const& log, Solace::MutableMemoryView& records, asio::error_code& ec);
+
+	/// Whether that is possible: nothing was decrypted or encrypted yet.
+	bool canBeHandedOver() const noexcept { return _link && _link->canBeHandedOver(); }
+
+	/// What somebody else needs for that, besides the socket and what has arrived.
+	void describe(TlsSecrets& dest) const noexcept;
+
+	/// Somebody else goes on. The socket stays open here, but only to end the connection.
+	void forgetKeys() noexcept { _link.reset(); }
+
+	/// This process goes on: decide whether the kernel encrypts. Nothing may have been sent before.
+	void chooseSender(Log const& log) noexcept;
 #endif
 
 	/// Whether text can be given to the socket as it is: pipes can be sent, and other threads can send.
@@ -202,6 +219,7 @@ private:
 	bool								_isRemote;
 #if defined(APSIO_WITH_TLS)
 	bool								_isOfGateway{false};
+	bool								_wantsKernel{false};  //!< To encrypt, if it can
 	std::unique_ptr<TlsAcceptance>		_acceptance{};  //!< Until the handshake is done
 	std::unique_ptr<TlsLink>			_link{};  //!< After that
 	std::shared_ptr<TlsWorkspace>		_workspace{};

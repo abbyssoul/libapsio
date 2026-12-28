@@ -22,7 +22,7 @@
 
 #include "asio_utils.hpp"
 #include "buffers.hpp"
-#include "forwardedSession.hpp"
+#include "gatewaySession.hpp"
 #include "handOver.hpp"
 #include "pipes.hpp"
 #include "hostUser.hpp"
@@ -40,6 +40,7 @@
 #include <styxe/styxe.hpp>
 
 #include <asio/ip/tcp.hpp>
+#include <asio/local/stream_protocol.hpp>
 #include <asio/read.hpp>
 #include <asio/ssl.hpp>
 #include <asio/thread_pool.hpp>
@@ -308,6 +309,7 @@ struct TlsClient {
 	}
 
 	SSL* ssl() { return _stream->native_handle(); }
+	auto& stream() { return *_stream; }
 	byte const* payload() const { return _buffer.data(); }
 
 	styxe::size_type payloadSize{0};
@@ -1432,6 +1434,11 @@ TEST_P(TestForwardingTo, userReachesTheirServerOnly) {
 	EXPECT_EQ(0, _metrics.count(ClientEvent::HandshakeFailed));
 #if defined(__linux__)
 	EXPECT_EQ(GetParam().takesConnections, _log.has(LogLevel::Info, "was handed over"));
+	if (GetParam().takesConnections) {	// The gateway decides who encrypts, as the other server does not have its settings
+		auto const isKernel = GetParam().usesKernel && hasKernelTls();
+		EXPECT_EQ(isKernel, _log.has(LogLevel::Info, "handed a connection over: the kernel encrypts"));
+		EXPECT_EQ(!isKernel, _log.has(LogLevel::Info, "handed a connection over: the library encrypts"));
+	}
 #endif
 	// The server of the user only knows where a client is if it has the connection itself
 	EXPECT_EQ(_log.has(LogLevel::Info, "was handed over"), std::ranges::any_of(_log.lines, [](auto const& line) {
@@ -1566,6 +1573,89 @@ TEST_F(TestForwarding, clientThatReceivesNothingIsEnded) {
 	EXPECT_TRUE(*end);
 }
 
+TEST_F(TestForwarding, neitherSideHasToReceiveAtOnce) {
+	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}, false};
+	listen();
+	auto const mine = issueFor(_me);
+	auto const& memory = getSystemHeapMemoryManager();
+	auto const before = memory.size();
+	auto client = connect(&mine);
+	auto connection = asio::local::stream_protocol::socket{_iocontext};
+#if defined(__linux__)
+	ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
+	connection.close();	 // It was offered the connection
+#endif
+	ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
+
+	// More in both directions than the system keeps, with sizes that fit neither records nor buffers
+	auto const makeContent = [](size_t step) {
+		auto content = std::vector<char>(16 * 1024 * 1024 + 77);
+		for (size_t i = 0; i < content.size(); ++i) {
+			content[i] = static_cast<char>(i * step + i / 251);
+		}
+		return content;
+	};
+	auto const requests = makeContent(7);
+	auto const responses = makeContent(13);
+	auto areSent = 0;
+	auto const onSent = [&](asio::error_code const& ec, size_t) { areSent += !ec; };
+	asio::async_write(client.stream(), asio::buffer(requests), onSent);
+	asio::async_write(connection, asio::buffer(responses), onSent);
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{300});
+	EXPECT_EQ(0, areSent);
+	EXPECT_GT(before + 2 * (impl::GatewaySession::CopySize + 2 * impl::TlsRecord::MaxSize), memory.size());
+
+	auto areReceived = 0;
+	auto const onReceived = [&](asio::error_code const& ec, size_t) { areReceived += !ec; };
+	auto atBackend = std::vector<char>(requests.size());
+	auto atClient = std::vector<char>(responses.size());
+	asio::async_read(connection, asio::buffer(atBackend), onReceived);
+	asio::async_read(client.stream(), asio::buffer(atClient), onReceived);
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return areSent == 2 && areReceived == 2; }, std::chrono::seconds{30}));
+	EXPECT_TRUE(requests == atBackend);
+	EXPECT_TRUE(responses == atClient);
+	EXPECT_GT(before + impl::GatewaySession::CopySize, memory.size());  // Nothing is kept for an idle client
+}
+
+TEST_F(TestForwarding, lastWordsOfEachSideArrive) {
+	auto backend = asio::local::stream_protocol::acceptor{_iocontext, {_forwardTo + '/' + _me}, false};
+	listen();
+	auto const mine = issueFor(_me);
+	auto const content = std::vector<char>(3 * 1024 * 1024 + 77, 'x');
+	for (auto const isClientFirst : {true, false}) {
+		auto client = connect(&mine);
+		auto connection = asio::local::stream_protocol::socket{_iocontext};
+#if defined(__linux__)
+		ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
+		connection.close();	 // It was offered the connection
+#endif
+		ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); }));
+
+		// Whoever sends leaves at once, before the other one begins to receive
+		auto received = std::vector<char>{};
+		auto end = std::optional<asio::error_code>{};
+		auto const onEnd = [&](asio::error_code const& ec, size_t) { end = ec; };
+		if (isClientFirst) {
+			asio::async_write(client.stream(), asio::buffer(content), [&](asio::error_code const&, size_t) {
+				client.disconnect();
+			});
+		} else {
+			asio::async_write(connection, asio::buffer(content), [&](asio::error_code const&, size_t) {
+				connection.close();
+			});
+		}
+		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{50});
+		if (isClientFirst) {
+			asio::async_read(connection, asio::dynamic_buffer(received), onEnd);
+		} else {
+			asio::async_read(client.stream(), asio::dynamic_buffer(received), onEnd);
+		}
+		EXPECT_TRUE(runUntil(_iocontext, [&] { return end.has_value(); }));
+		EXPECT_EQ(content.size(), received.size()) << isClientFirst;
+	}
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == 0; }));
+}
+
 TEST_F(TestForwarding, needsTls) {
 	auto config = Server::Config{};
 	config.forwardTo = _forwardTo;
@@ -1645,7 +1735,38 @@ TEST_F(TestTls, listOfKeysMustBeWellFormed) {
 // Connections that a gateway hands over
 //----------------------------------------------------------------------------------------------------------------------
 
-TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
+TEST_F(TestForwarding, serverWithTooManyClientsIsTriedAgain) {
+	auto backend = asio::local::stream_protocol::acceptor{_iocontext, asio::local::stream_protocol{}};
+	auto const address = asio::local::stream_protocol::endpoint{_forwardTo + '/' + _me};
+	backend.bind(address);
+	backend.listen(1);
+	std::vector<asio::local::stream_protocol::socket> others;
+	for (asio::error_code ec; !ec && others.size() < 10;) {
+		auto& other = others.emplace_back(_iocontext, asio::local::stream_protocol{});
+		other.non_blocking(true);
+		ec.assign(::connect(other.native_handle(), address.data(), static_cast<socklen_t>(address.size())) ? errno : 0,
+				  asio::error::get_system_category());
+	}
+	ASSERT_GT(10U, others.size());
+
+	listen();
+	auto const mine = issueFor(_me);
+	auto client = connect(&mine);
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{200});
+	EXPECT_EQ(1U, _apsio.takeStats().sessions);
+
+	auto connection = asio::local::stream_protocol::socket{_iocontext};
+	for (size_t i = 0; i < others.size(); ++i) {  // The last one of the others did not get in, but the gateway does
+		connection = asio::local::stream_protocol::socket{_iocontext};
+		ASSERT_TRUE(succeeds(_iocontext, [&](auto handler) { backend.async_accept(connection, handler); })) << i;
+	}
+	auto offer = impl::HandOverMessage;
+	offer.fill('x');
+	EXPECT_TRUE(succeeds(_iocontext, [&](auto handler) { asio::async_read(connection, asio::buffer(offer), handler); }));
+	EXPECT_EQ(impl::HandOverMessage, offer);
+}
+
+TEST_F(TestForwarding, gatewayKeepsNothingWhileAClientIsIdle) {
 	listen();
 	auto const mine = issueFor(_me);
 	auto const& memory = getSystemHeapMemoryManager();
@@ -1656,7 +1777,8 @@ TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
 		{
 			auto client = connect(&mine);
 			ASSERT_EQ(Outcome::Attached, client.attach(_me));
-			EXPECT_EQ(isTaken, memory.size() < before + 2 * impl::ForwardedSession::BufferSize);
+			EXPECT_GT(before + impl::GatewaySession::CopySize, memory.size());
+			EXPECT_TRUE(client.isAlive());
 		}
 		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
 		ASSERT_TRUE(_backend->terminate().isOk());

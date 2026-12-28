@@ -13,12 +13,15 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
-#include "asyncConnectionListener.hpp"
+/*******************************************************************************
+ *	@file		src/listener.cpp
+ ******************************************************************************/
+#include "listener.hpp"
 
 #if defined(APSIO_WITH_TLS)
-#include "forwardedSession.hpp"
+#include "gatewaySession.hpp"
 #include "tls.hpp"
-#include "tlsSocket.hpp"
+#include "tlsAcceptance.hpp"
 #endif
 
 #include "handOver.hpp"
@@ -50,9 +53,6 @@
 
 using namespace Solace;
 using namespace styxe;
-
-
-apsio::Result<void> apsio::AsyncServerBase::terminate() { return Ok(); }
 
 
 namespace /*anonymous*/ {
@@ -167,32 +167,8 @@ apsio::impl::parsePort(StringView text) noexcept {
 }
 
 
-namespace /*anonymous*/ {
-
-template <typename Acceptor, typename Endpoint>
-asio::error_code
-bindAcceptor(Acceptor& acceptor, Endpoint const& endpoint) {
-	asio::error_code ec;
-	acceptor.open(endpoint.protocol(), ec);
-#ifndef _WIN32
-	// A server that was stopped can start again at once, while the system still remembers its connections. A port that
-	// somebody listens on stays in use. On Windows it would be taken over, and there is no need for this option.
-	if (!ec && endpoint.protocol().family() != AF_UNIX) {
-		acceptor.set_option(typename Acceptor::reuse_address{true}, ec);
-	}
-#endif
-	if (!ec) {
-		acceptor.bind(endpoint, ec);
-	}
-
-	return ec;
-}
-
-}  // anonymous namespace
-
-
-Solace::Result<apsio::impl::SocketFile, asio::error_code>
-apsio::impl::startAcceptor(asio::local::stream_protocol::acceptor& acceptor, DialString const& ds, int backlog) {
+Solace::Result<apsio::impl::ListeningSocket, asio::error_code>
+apsio::impl::listenOnPath(DialString const& ds, int backlog) {
 	auto const path = as_string(ds.address);
 	if (path.empty() || path.contains('\0')) {
 		return asio::error_code{asio::error::invalid_argument};
@@ -202,23 +178,25 @@ apsio::impl::startAcceptor(asio::local::stream_protocol::acceptor& acceptor, Dia
 	}
 
 	// Binding fails if the path exists, whether or not another server still listens there
-	auto ec = bindAcceptor(acceptor, asio::local::stream_protocol::endpoint{path});
+	asio::error_code ec;
+	auto const address = asio::local::stream_protocol::endpoint{path};
+	auto socket = bindSocket(*address.data(), address.size(), ec);
 	if (ec) {
 		return ec;
 	}
 
-	auto socketFile = SocketFile{std::string{path}};
-	acceptor.listen(backlog, ec);
+	auto file = SocketFile{std::string{path}};
+	ec = startListening(socket.native(), backlog);
 	if (ec) {
 		return ec;
 	}
 
-	return Ok(mv(socketFile));
+	return Ok(ListeningSocket{mv(socket), mv(file)});
 }
 
 
-Solace::Result<apsio::impl::SocketFile, asio::error_code>
-apsio::impl::startAcceptor(asio::ip::tcp::acceptor& acceptor, DialString const& ds, int backlog) {
+Solace::Result<apsio::impl::ListeningSocket, asio::error_code>
+apsio::impl::listenOnPort(DialString const& ds, int backlog) {
 	auto address = as_string(ds.address);
 	auto const isBracketed = address.size() > 2 && address.front() == '[' && address.back() == ']';
 	if (isBracketed) {
@@ -235,31 +213,32 @@ apsio::impl::startAcceptor(asio::ip::tcp::acceptor& acceptor, DialString const& 
 		return asio::error_code{asio::error::invalid_argument};
 	}
 
-	ec = bindAcceptor(acceptor, asio::ip::tcp::endpoint{localAddress, *maybePort});
+	auto const endpoint = asio::ip::tcp::endpoint{localAddress, *maybePort};
+	auto socket = bindSocket(*endpoint.data(), endpoint.size(), ec);
 	if (ec) {
 		return ec;
 	}
 
-	acceptor.listen(backlog, ec);
+	ec = startListening(socket.native(), backlog);
 	if (ec) {
 		return ec;
 	}
 
-	return Ok(SocketFile{});
+	return Ok(ListeningSocket{mv(socket), {}});
 }
 
 
 #ifdef _WIN32
 
-asio::error_code
-apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor&, int) {
+Solace::Result<apsio::impl::ListeningSocket, asio::error_code>
+apsio::impl::adoptSocket(int) noexcept {
 	return asio::error_code{asio::error::operation_not_supported};
 }
 
 #else
 
-asio::error_code
-apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int descriptor) {
+Solace::Result<apsio::impl::ListeningSocket, asio::error_code>
+apsio::impl::adoptSocket(int descriptor) noexcept {
 	sockaddr_un address{};
 	socklen_t addressSize = sizeof(address);
 	int type = 0;
@@ -277,27 +256,18 @@ apsio::impl::adoptSocket(asio::local::stream_protocol::acceptor& acceptor, int d
 				: asio::error_code{asio::error::invalid_argument};
 	}
 
-	auto const duplicate = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
-	if (duplicate < 0) {
+	auto socket = Socket{fcntl(descriptor, F_DUPFD_CLOEXEC, 0)};
+	if (!socket.isOpen()) {
 		return asio::error_code{errno, asio::error::get_system_category()};
 	}
-
-	asio::error_code ec;
-	acceptor.assign(asio::local::stream_protocol{}, duplicate, ec);
-	if (ec) {
-		::close(duplicate);
+	if (auto ec = setNonBlocking(socket.native())) {  // A peer can be gone by the time that it is accepted
+		return ec;
 	}
 
-	return ec;
+	return Ok(ListeningSocket{mv(socket), {}});
 }
 
 #endif  // _WIN32
-
-
-asio::error_code
-apsio::impl::adoptSocket(asio::ip::tcp::acceptor&, int) {
-	return asio::error_code{asio::error::operation_not_supported};
-}
 
 
 namespace /*anonymous*/ {
@@ -352,7 +322,7 @@ namespace apsio::impl {
 
 /// Unix sockets, where a gateway can hand over connections of clients.
 struct GatewayProtocol {
-	using acceptor = asio::local::stream_protocol::acceptor;
+	static constexpr bool IsLocal = true;
 };
 
 
@@ -377,7 +347,7 @@ struct Transport<GatewayProtocol> {
 	}
 
 	template <typename Sessions>
-	apsio::Result<void> reload(Sessions const&) { return Ok(); }
+	apsio::Result<void> reload(Shard&, Sessions const&) { return Ok(); }
 
 #if defined(APSIO_WITH_TLS)
 	std::shared_ptr<TlsWorkspace>	workspace{};  //!< For connections that are handed over
@@ -392,7 +362,7 @@ struct Transport<GatewayProtocol> {
 namespace apsio::impl {
 
 struct TlsProtocol {
-	using acceptor = asio::ip::tcp::acceptor;
+	static constexpr bool IsLocal = false;
 };
 
 
@@ -425,7 +395,7 @@ struct Transport<TlsProtocol> {
 
 	template <typename Sessions>
 	apsio::Result<void>
-	reload(Sessions const& sessions) {
+	reload(Shard& shard, Sessions const& sessions) {
 		auto maybeContext = TlsContext::make(tls, log);
 		if (!maybeContext) {
 			return maybeContext.moveError();
@@ -433,7 +403,7 @@ struct Transport<TlsProtocol> {
 
 		context = maybeContext.moveResult();
 		for (auto const& session : sessions) {  // One whose client can not be checked has to end
-			guarded(session, [&]() { session->recheckPeer(*context); })();
+			shard.guarded(*session, [&]() { session->recheckPeer(*context); });
 		}
 
 		return Ok();
@@ -448,17 +418,17 @@ struct Transport<TlsProtocol> {
 
 /// Stands for TLS connections that are passed to other servers.
 struct ForwardedTlsProtocol {
-	using acceptor = asio::ip::tcp::acceptor;
+	static constexpr bool IsLocal = false;
 };
 
 
 template <>
 struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
-	using SessionType = ForwardedSession;
+	using SessionType = GatewaySession;
 
 	Transport(Transport<TlsProtocol>&& base, std::string sockets)
 		: Transport<TlsProtocol>{mv(base)}
-		, directory{mv(sockets)}
+		, directory{std::make_shared<std::string const>(mv(sockets))}
 	{}
 
 	apsio::Result<std::shared_ptr<SessionType>>
@@ -466,18 +436,12 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
 		prepareRemoteConnection(connection.native());
 		logConnection(connection.native());
-		asio::error_code ec;
-		auto client = asio::ip::tcp::socket{server.iocontext()};
-		client.assign(asio::ip::tcp::v4(), connection.native(), ec);  // Nothing asks which of both kinds it is
-		if (ec) {
-			return fromAsioError(ec);
-		}
-		connection.release();
-		return ForwardedSession::make(TlsSocket{mv(client), context, workspace}, directory, server, mv(authPolicy),
-									  observer, *config, mv(connectionToken));
+		auto acceptance = std::make_unique<TlsAcceptance>(context);
+		return GatewaySession::make(Connection{mv(connection), mv(acceptance), workspace}, directory, server,
+									mv(authPolicy), observer, *config, mv(connectionToken));
 	}
 
-	std::string	directory;
+	std::shared_ptr<std::string const>	directory;	//!< Shared with the sessions
 };
 
 }  // namespace apsio::impl
@@ -486,9 +450,19 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 
 namespace /*anonymous*/ {
 
+template<typename Protocol>
+std::shared_ptr<apsio::ListenerBase>
+makeListener(apsio::Server& server, std::shared_ptr<apsio::Auth::Policy> authPolicy, apsio::Observer& observer,
+			 apsio::Server::BaseConfig config, apsio::impl::Transport<Protocol>&& transport = {}) {
+	// TODO(abbyssoul): Should we use memory manager to allocate listener too?
+	return std::make_shared<apsio::impl::SocketListener<Protocol>>(server, mv(authPolicy), observer, mv(config),
+																   mv(transport));
+}
+
+
 /// Make a listener for TLS connections, if the library was built with support for them.
-apsio::Result<std::shared_ptr<apsio::AsyncServerBase>>
-createTlsServer([[maybe_unused]] apsio::Server& server,
+apsio::Result<std::shared_ptr<apsio::ListenerBase>>
+createTlsListener([[maybe_unused]] apsio::Server& server,
 				[[maybe_unused]] apsio::Observer& observer,
 				[[maybe_unused]] apsio::Server::Config&& config) {
 #if defined(APSIO_WITH_TLS)
@@ -512,11 +486,11 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 																	  maybeWorkspace.moveResult()};
 	if (!config.forwardTo.empty()) {
 		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
-		return apsio::makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,
+		return makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,
 																	  mv(forwarding));
 	}
 
-	return apsio::makeListener<apsio::impl::TlsProtocol>(server, mv(policy), observer, config, mv(transport));
+	return makeListener<apsio::impl::TlsProtocol>(server, mv(policy), observer, config, mv(transport));
 #else
 	return makeError(SystemErrors::OPNOTSUPP, "listen: built without tls");
 #endif
@@ -525,10 +499,10 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 }  // anonymous namespace
 
 
-apsio::Result<std::shared_ptr<apsio::AsyncServerBase>>
-apsio::createServer(AtomValue protocol, Server& server, Observer& observer, Server::Config&& config) {
+apsio::Result<std::shared_ptr<apsio::ListenerBase>>
+apsio::createListener(AtomValue protocol, Server& server, Observer& observer, Server::Config&& config) {
 	if (kProtocolTLS == protocol) {
-		return createTlsServer(server, observer, mv(config));
+		return createTlsListener(server, observer, mv(config));
 	}
 	if (config.tls) {  // Someone expects this endpoint to be protected
 		return makeError(GenericError::INVAL, "listen: tls is configured for an endpoint without it");
@@ -557,14 +531,14 @@ apsio::createServer(AtomValue protocol, Server& server, Observer& observer, Serv
 #endif
 #ifdef ASIO_HAS_LOCAL_SOCKETS
 	if (kProtocolUnix == protocol) {
-		return makeListener<asio::local::stream_protocol>(server,
+		return makeListener<impl::LocalProtocol>(server,
 														  std::make_shared<Auth::Policy>(mv(config.authPolicy)),
 														  observer,
 														  config);
 	}
 #endif
 	if (kProtocolTCP == protocol) {
-		return makeListener<asio::ip::tcp>(server,
+		return makeListener<impl::TcpProtocol>(server,
 										   std::make_shared<Auth::Policy>(mv(config.authPolicy)),
 										   observer,
 										   config);
