@@ -135,6 +135,7 @@ Connection::shakeHands(Log const& log, MutableMemoryView& records, asio::error_c
 	_link.emplace(mv(established.received), mv(established.sent));
 	_identity = mv(established.identity);
 	_wantsKernel = _acceptance->usesKernel();
+	_acceptance->place().finish();
 	_acceptance.reset();
 	records = left;
 	log.info("TLS: connection of '{}'", user());

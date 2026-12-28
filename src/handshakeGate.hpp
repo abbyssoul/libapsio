@@ -28,6 +28,7 @@
 
 #include <solace/types.hpp>
 
+#include <algorithm>  // std::max, std::min
 #include <chrono>
 #include <optional>
 
@@ -51,6 +52,9 @@ public:
 	bool isNew() const noexcept { return _state == State::New; }
 
 	bool isWaiting() const noexcept { return _state == State::Waiting; }
+
+	/// The handshake was successful. This does not leave the place.
+	void finish() noexcept;
 
 private:
 	friend class HandshakeGate;
@@ -92,10 +96,17 @@ public:
 	/// Whoever has begun longer ago can lose its place, if nothing of its client has arrived.
 	static constexpr std::chrono::milliseconds MaxTime{3000};
 
-	/// The same while there is a crowd. A handshake needs one more round trip, so few clients take that long. If the
-	/// others stay silent on purpose, a thousand can begin in each second: the processor is the limit then, as without
-	/// a gate, and not the number of places. With few places it is less, but never less than the second value.
+	/// The same while there is a crowd. A handshake needs one more round trip, so few clients take that long.
 	static constexpr std::chrono::milliseconds MaxTimeInCrowd{1000};
+
+	/// The time in a crowd gets shorter with each client that loses its place, and longer with each that finishes. So
+	/// it stays long when many honest clients come at once, and gets short when others stay silent on purpose. Those can
+	/// not pretend, as nobody finishes without a certificate. It is balanced when a quarter does not finish.
+	static constexpr std::chrono::milliseconds TimeForFinished{5};
+	static constexpr std::chrono::milliseconds TimeForLost{15};
+
+	/// It never gets shorter than this. With more places it is a millisecond for each: then a thousand can begin in each
+	/// second, and the processor is the limit, as without a gate.
 	static constexpr std::chrono::milliseconds MinTime{250};
 
 	/// After this, that is not looked at: a client can send its handshake byte by byte.
@@ -141,6 +152,7 @@ public:
 					return;
 				}
 				lose(*late);
+				_timeInCrowd = std::max(_timeInCrowd - TimeForLost, _leastTime);
 				onChange(*late->_member);
 				if (!canBegin()) {
 					return;
@@ -162,6 +174,8 @@ public:
 
 	/// Whether so many wait that listeners should not accept more.
 	bool isFull() const noexcept { return _waitingCount >= MaxWaiting; }
+
+	std::chrono::milliseconds timeInCrowd() const noexcept { return _timeInCrowd; }
 
 	size_t maxPlaces() const noexcept { return _maxPlaces; }
 	size_t takenCount() const noexcept { return _takenCount; }
@@ -191,8 +205,10 @@ private:
 	size_t			_takenCount{0};
 	size_t			_waitingCount{0};
 	ReservedMemory	_nextMemory{};
-	std::chrono::milliseconds	_timeInCrowd;
 	bool			_isPlaceFree{false};
+
+	std::chrono::milliseconds	_leastTime;
+	std::chrono::milliseconds	_timeInCrowd{MaxTimeInCrowd};
 };
 
 }  // namespace apsio::impl

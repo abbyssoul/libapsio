@@ -83,7 +83,7 @@ struct TestHandshakeGate : public ::testing::Test {
 	std::shared_ptr<BufferPool>			buffers{std::make_shared<BufferPool>(host, memory)};
 	std::unique_ptr<HandshakeGate>		gate{std::make_unique<HandshakeGate>(*buffers)};
 	asio::ip::tcp::socket				peer{iocontext};
-	asio::ip::tcp::socket				socket{iocontext};	//!< Nothing has arrived there
+	asio::ip::tcp::socket				socket{iocontext};  //!< Nothing has arrived there
 	Clock::TimePoint					now{Clock::Source::now()};
 	std::deque<Client>					clients;
 };
@@ -150,8 +150,44 @@ TEST_F(TestHandshakeGate, silentClientLosesItsPlace) {
 
 TEST_F(TestHandshakeGate, thereIsLessTimeInACrowd) {
 	fill(HandshakeGate::Crowd);
-	now += HandshakeGate::MinTime;
+	now += HandshakeGate::MaxTimeInCrowd;
 	EXPECT_LE(2U, deliver());
+}
+
+TEST_F(TestHandshakeGate, clientsThatNeverFinishGetLessTime) {
+	for (int i = 0; i < 100; ++i) {
+		while (gate->waitingCount() < HandshakeGate::Crowd) {
+			ask(add());
+		}
+		EXPECT_LE(HandshakeGate::MinTime, gate->timeInCrowd());
+		now += gate->timeInCrowd();
+		EXPECT_LE(2U, deliver());
+	}
+	EXPECT_EQ(HandshakeGate::MinTime, gate->timeInCrowd());
+
+	// Those who do finish get back all of it
+	for (auto& client : clients) {
+		if (ask(client) == Answer::Go) {
+			for (int i = 0; i < 100; ++i) {
+				client.place->finish();
+			}
+		}
+	}
+	EXPECT_EQ(HandshakeGate::MaxTimeInCrowd, gate->timeInCrowd());
+}
+
+TEST_F(TestHandshakeGate, fewWhoAreLostChangeNothing) {
+	fill(HandshakeGate::Crowd);
+	for (int i = 0; i < 20; ++i) {
+		clients[1].place->finish();
+	}
+	now += HandshakeGate::MaxTimeInCrowd;
+	deliver();
+	EXPECT_LT(gate->timeInCrowd(), HandshakeGate::MaxTimeInCrowd);
+	for (int i = 0; i < 3 * int{HandshakeGate::MaxInTurn}; ++i) {
+		clients[Places + 1].place->finish();
+	}
+	EXPECT_EQ(HandshakeGate::MaxTimeInCrowd, gate->timeInCrowd());
 }
 
 TEST_F(TestHandshakeGate, clientThatHasSentSomethingWaitsForUs) {

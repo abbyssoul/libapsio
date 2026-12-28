@@ -474,7 +474,7 @@ ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 #if defined(APSIO_WITH_TLS)
 	auto sealer = mv(job->sealer);
 #endif
-	job.release();	// It is in the lists still
+	static_cast<void>(job.release());  // It is in the lists still
 #if defined(APSIO_WITH_TLS)
 	if (sealer) {
 		if (!sealer->left.empty()) {

@@ -127,7 +127,8 @@ public:
 	 * Whether the handshake can go on now, if it is one. Ask this before establish, or shakeHands.
 	 * @param member Whose connection it is. It is marked as ready when the answer changes.
 	 */
-	HandshakeGate::Answer askForPlace(HandshakeGate& gate, ShardMember& member, Clock::TimePoint now) noexcept {
+	HandshakeGate::Answer askForPlace([[maybe_unused]] HandshakeGate& gate, [[maybe_unused]] ShardMember& member,
+									  [[maybe_unused]] Clock::TimePoint now) noexcept {
 #if defined(APSIO_WITH_TLS)
 		if (_acceptance) {
 			return gate.ask(_acceptance->place(), member, native(), now);

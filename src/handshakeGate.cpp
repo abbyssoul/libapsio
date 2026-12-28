@@ -33,11 +33,21 @@ HandshakePlace::~HandshakePlace() {
 }
 
 
+void
+HandshakePlace::finish() noexcept {
+	if (_gate) {
+		constexpr auto Max = HandshakeGate::MaxTimeInCrowd;
+		auto& time = _gate->_timeInCrowd;
+		time = time < Max - HandshakeGate::TimeForFinished ? time + HandshakeGate::TimeForFinished : Max;
+	}
+}
+
+
 HandshakeGate::HandshakeGate(BufferPool& buffers) noexcept
 	: _buffers{buffers}
 	, _maxPlaces{static_cast<size_t>(std::max<BufferPool::size_type>(buffers.capacity() / ShareOfMemory / MemoryOfOne, 1))}
 	, _crowd{std::min(_maxPlaces, Crowd)}
-	, _timeInCrowd{std::clamp(std::chrono::milliseconds{std::min<size_t>(_maxPlaces, 1000)}, MinTime, MaxTimeInCrowd)}
+	, _leastTime{std::clamp(std::chrono::milliseconds{std::min<size_t>(_maxPlaces, 1000)}, MinTime, MaxTimeInCrowd)}
 {}
 
 
