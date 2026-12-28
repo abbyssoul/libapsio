@@ -1108,7 +1108,7 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 /// The limit of memory means little if sessions take more than is counted
 TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
 	constexpr auto ClientCount = size_t{30};
-	constexpr auto HeapOverhead = 128.0;  // The heap rounds up what it gives: 34 to 57 bytes per client were measured
+	constexpr auto HeapOverhead = 128.0;  // The heap rounds up what it gives: 36 to 58 bytes per client were measured
 	auto const inUse = [] { return mallinfo2().uordblks + mallinfo2().hblkhd; };
 	auto const counted = [&] { return getSystemHeapMemoryManager().size() + _apsio.buffers().reservedSize(); };
 	auto clients = std::vector<std::unique_ptr<TlsClient>>{};

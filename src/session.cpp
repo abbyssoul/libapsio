@@ -51,7 +51,7 @@ constexpr size_t MostForSmallRequest = sizeof(Job) + 2 * ClientSession::SmallMes
 
 /// What a session takes besides its own size: its state with a few fids, its places in lists, and what the heap adds.
 #if defined(__linux__) && !defined(APSIO_ASIO_REACTOR)
-constexpr size_t TypicalStateSize = 450;
+constexpr size_t TypicalStateSize = 520;
 #else
 constexpr size_t TypicalStateSize = 550;  // Asio has memory of its own for each socket
 #endif
