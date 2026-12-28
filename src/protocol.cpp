@@ -1235,7 +1235,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		kasofs::INode::Id	dirId;
 		StringView			name;
 		kasofs::Permissions	op;
-		bool				removesOnClunk;
+		bool				removesOnClunk{false};
 	};
 
 	template <typename Response>

@@ -158,9 +158,9 @@ struct TlsOpened {
 		End,  //!< The peer sends no more
 	};
 
-	Kind					  kind;
-	size_t					  size;  //!< Of the whole record: what follows it is the next one
-	size_t					  written;  //!< Size of the text in the buffer for it
+	Kind					  kind{};
+	size_t					  size{0};  //!< Of the whole record: what follows it is the next one
+	size_t					  written{0};  //!< Size of the text in the buffer for it
 	Solace::MutableMemoryView rest;  //!< Text that did not fit there. It is where the record was
 };
 

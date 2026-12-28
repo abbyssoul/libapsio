@@ -71,12 +71,14 @@ jobs:
         run: conan profile detect --force
 
       # Before the export: restoring replaces the index of the cache, so newer recipes in it would be lost
+      # Change the letter in the key if a dependency was released, and what is developed since then must be used: Conan
+      # prefers 0.5.2 to 0.5.2-7.g9707b4d, and would take it from an old cache
       - name: Cache Conan packages
         uses: actions/cache@v6
         with:
           path: ~/.conan2/p
-          key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-${{ matrix.shared }}-${{ hashFiles('conanfile.py', 'ci/export-*.sh', 'ci/*.patch') }}
-          restore-keys: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-
+          key: conan-2.34-b-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-${{ matrix.shared }}-${{ hashFiles('conanfile.py', 'ci/export-*.sh', 'ci/*.patch') }}
+          restore-keys: conan-2.34-b-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-
 
       - name: Export unreleased dependencies
         shell: bash

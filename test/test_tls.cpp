@@ -1395,8 +1395,8 @@ struct TestForwarding : public TestTls {
 
 /// The server of a user, and whether it uses other threads to send.
 struct Backend {
-	bool	takesConnections;
-	bool	sendsOnThreads;
+	bool	takesConnections{false};
+	bool	sendsOnThreads{false};
 	bool	usesKernel{true};  //!< If it can
 };
 
