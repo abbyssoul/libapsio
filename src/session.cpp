@@ -211,7 +211,7 @@ ClientSession::terminate() {
 	}
 	_isTerminated = true;
 
-	auto const keeper = shared_from_this();
+	auto const keeper = self();
 	_shard->gate().leave(*this);
 	_shard->buffers().leave(*this);
 	abandonWork(true);
@@ -472,7 +472,7 @@ ClientSession::onThreadSent(std::unique_ptr<Job>&& job) {
 
 
 void
-ClientSession::onGatewayGone() noexcept {
+ClientSession::onGatewayEvent([[maybe_unused]] Event const& event) noexcept {
 	if (!_isTerminated && _connection.gateway().isOpen()) {
 		_shard->reactor().remove(_connection.gateway().native());
 		_connection.gateway().close();
@@ -1520,7 +1520,7 @@ ClientSession::sendInParts(Job& job) {
 
 void
 ClientSession::sendOnThread(Job& job) {
-	job.sender = shared_from_this();
+	job.sender = self();
 	_isThreadSending = true;
 	if (!_shard->runSend(std::unique_ptr<Job>{&job})) {
 		_isThreadSending = false;

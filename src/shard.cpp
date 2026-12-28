@@ -18,6 +18,8 @@
  ******************************************************************************/
 #include "shard.hpp"
 
+#include "session.hpp"
+
 #include <asio/post.hpp>
 
 #include <algorithm>  // std::min
@@ -53,8 +55,8 @@ Shard::~Shard() {
 	_inbox->setOwner(nullptr);
 	for (auto const& chunk : _chunks) {
 		for (auto& slot : *chunk) {
-			if (auto const session = mv(slot.session)) {
-				session->abandon();
+			if (auto const member = mv(slot.member)) {
+				member->abandon();
 			}
 		}
 	}
@@ -87,7 +89,7 @@ Shard::hasThreadsToSend() const noexcept {
 
 
 void
-Shard::add(std::shared_ptr<ClientSession> const& session) {
+Shard::add(std::shared_ptr<ShardMember> const& member) {
 	if (_firstFree == NoSlot) {
 		auto const begin = static_cast<uint32>(_chunks.size() * ChunkSize);
 		auto& chunk = *_chunks.emplace_back(std::make_unique<Chunk>());
@@ -99,44 +101,44 @@ Shard::add(std::shared_ptr<ClientSession> const& session) {
 	auto const index = _firstFree;
 	auto& slot = slotAt(index);
 	_firstFree = slot.nextFree;
-	slot.session = session;
-	session->handle = {Handle::Kind::Session, slot.generation, index};
-	_sessionCount += 1;
+	slot.member = member;
+	member->handle = {Handle::Kind::Member, slot.generation, index};
+	_memberCount += 1;
 	_host.wake();  // To begin to wait for it
 }
 
 
 void
-Shard::remove(ClientSession& session) noexcept {
-	_clock.drop(session);
-	_ready.remove(session);
+Shard::remove(ShardMember& member) noexcept {
+	_clock.drop(member);
+	_ready.remove(member);
 
-	auto& slot = slotAt(session.handle.slot);
-	auto const released = mv(slot.session);
+	auto& slot = slotAt(member.handle.slot);
+	auto const released = mv(slot.member);
 	slot.generation = (slot.generation + 1) & Handle::GenerationMask;
-	slot.nextFree = std::exchange(_firstFree, session.handle.slot);
-	_sessionCount -= 1;
-	if (_sessionCount == 0) {  // Then there is nothing to wait for
+	slot.nextFree = std::exchange(_firstFree, member.handle.slot);
+	_memberCount -= 1;
+	if (_memberCount == 0) {  // Then there is nothing to wait for
 		_host.wake();
 	}
 }
 
 
-ClientSession*
+ShardMember*
 Shard::find(Handle handle) noexcept {
 	if (handle.slot >= _chunks.size() * ChunkSize) {
 		return nullptr;
 	}
 
 	auto const& slot = slotAt(handle.slot);
-	return slot.generation == handle.generation ? slot.session.get() : nullptr;
+	return slot.generation == handle.generation ? slot.member.get() : nullptr;
 }
 
 
 void
-Shard::markReady(ClientSession& session) noexcept {
-	if (!_ready.contains(session)) {
-		_ready.push(session);
+Shard::markReady(ShardMember& member) noexcept {
+	if (!_ready.contains(member)) {
+		_ready.push(member);
 		if (!_isInTurn) {
 			_host.wake();
 		}
@@ -184,41 +186,41 @@ Shard::round() {
 	_gate.deliver();
 	advanceReady();
 	_clock.expire(_now, [this](Clock::Entry& entry) {
-		auto& session = static_cast<ClientSession&>(entry);
-		guarded(session, [&]() { session.onClock(_now); });
+		auto& member = static_cast<ShardMember&>(entry);
+		guarded(member, [&]() { member.onClock(_now); });
 	});
 }
 
 
 void
 Shard::onEvent(Event const& event) {
-	auto* const session = find(event.handle);
-	if (!session) {
+	auto* const member = find(event.handle);
+	if (!member) {
 		return;
 	}
 	if (event.handle.kind == Handle::Kind::Gateway) {
-		session->onGatewayGone();
+		guarded(*member, [&]() { member->onGatewayEvent(event); });
 		return;
 	}
-	if (session->isInHandshake()) {
+	if (member->isInHandshake()) {
 		if (_handshakeCount >= MaxHandshakes) {	 // It is reported again
 			return;
 		}
 		_handshakeCount += 1;
 	}
 
-	_ready.remove(*session);
-	guarded(*session, [&]() { session->advance(event); });
+	_ready.remove(*member);
+	guarded(*member, [&]() { member->advance(event); });
 }
 
 
 void
 Shard::advanceReady() {
 	// Those that become ready meanwhile have their turn in the next round
-	auto ready = IntrusiveList<ClientSession, ReadySessions>{};
+	auto ready = IntrusiveList<ShardMember, ReadyMembers>{};
 	ready.take(_ready);
-	while (auto* const session = ready.pop()) {
-		guarded(*session, [&]() { session->advance({}); });
+	while (auto* const member = ready.pop()) {
+		guarded(*member, [&]() { member->advance({}); });
 	}
 }
 
@@ -228,7 +230,7 @@ Shard::settle() noexcept {
 	if (_jobCount == 0) {
 		_workGuard.reset();
 	}
-	if (_sessionCount == 0) {
+	if (_memberCount == 0) {
 		_reactor->disarm();
 		_host.forgetTime();
 		return;

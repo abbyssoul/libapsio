@@ -14,7 +14,7 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libapsio: all sessions that one thread serves, and what they share
+ * libapsio: all that one thread works for, and what they share
  *	@file		src/shard.hpp
  ******************************************************************************/
 #pragma once
@@ -29,7 +29,7 @@
 #include "job.hpp"
 #include "reactor.hpp"
 #include "sendGate.hpp"
-#include "session.hpp"
+#include "shardMember.hpp"
 #include "turnHost.hpp"
 
 #include <solace/inplaceVector.hpp>
@@ -47,7 +47,8 @@ namespace apsio::impl {
 
 /**
  * Serves clients in turns. In each, it takes what threads have finished, receives once from each client that has sent
- * something, and lets each session go as far as it can. Nobody else calls sessions in the middle of anything.
+ * something, and lets each session go as far as it can. Nobody else calls sessions in the middle of anything. Listeners
+ * and forwarded connections are members too, and have their turns in the same way.
  */
 class Shard final
 	: public TurnHost::Runner
@@ -81,7 +82,7 @@ public:
 			reports.clear();
 		}
 
-		ClientSession const*							owner{nullptr};  //!< A session can end another one meanwhile
+		ShardMember const*								owner{nullptr};  //!< A session can end another one meanwhile
 		size_t											size{0};
 		Solace::InplaceVector<Answered, MaxReports>		reports{};
 		Solace::byte									memory[Connection::SendSize];
@@ -97,13 +98,13 @@ public:
 	/// Prepare to wait for clients. @return An error if the system does not allow that.
 	Result<void> open() noexcept;
 
-	/// Serve a client from now on. @throws std::bad_alloc
-	void add(std::shared_ptr<ClientSession> const& session);
+	/// Give a member its turns from now on. @throws std::bad_alloc
+	void add(std::shared_ptr<ShardMember> const& member);
 
-	/// The session has ended. It is released, so somebody else has to keep it as long as it is used.
-	void remove(ClientSession& session) noexcept;
+	/// The member has ended. It is released, so somebody else has to keep it as long as it is used.
+	void remove(ShardMember& member) noexcept;
 
-	void markReady(ClientSession& session) noexcept;
+	void markReady(ShardMember& member) noexcept;
 
 	/// Have another thread do a job. If there is none, the job is destroyed. @return False then.
 	bool runFileWork(std::unique_ptr<Job>&& job) noexcept;
@@ -115,17 +116,17 @@ public:
 	bool hasThreadsForFiles() const noexcept { return static_cast<bool>(_workers.files); }
 	bool hasThreadsToSend() const noexcept;
 
-	/// Do something for a session that may need memory. Without it, the session ends, and not the server.
+	/// Do something for a member that may need memory. Without it, a session ends, and not the server.
 	template <typename Step>
 	void
-	guarded(ClientSession& session, Step&& step) {
-		auto const keeper = session.shared_from_this();
+	guarded(ShardMember& member, Step&& step) {
+		auto const keeper = member.shared_from_this();
 		auto const isOuter = (_batch.owner == nullptr);
 		if (isOuter) {
-			_batch.owner = &session;
+			_batch.owner = &member;
 		}
 		if (runsOutOfMemory(step)) {
-			session.endWithoutMemory();
+			member.endWithoutMemory();
 		}
 		if (isOuter) {
 			_batch.clear();
@@ -158,12 +159,12 @@ public:
 
 private:
 	struct Slot {
-		std::shared_ptr<ClientSession>	session{};
+		std::shared_ptr<ShardMember>	member{};
 		Solace::uint32					generation{0};
 		Solace::uint32					nextFree{0};
 	};
 
-	/// Slots do not move, and their number grows with that of clients.
+	/// Slots do not move, and their number grows with that of members.
 	static constexpr size_t ChunkSize = 1024;
 	using Chunk = std::array<Slot, ChunkSize>;
 
@@ -171,8 +172,8 @@ private:
 
 	Slot& slotAt(Solace::uint32 index) noexcept { return (*_chunks[index / ChunkSize])[index % ChunkSize]; }
 
-	/// The session that a handle is for, or nullptr if it has ended.
-	ClientSession* find(Handle handle) noexcept;
+	/// The member that a handle is for, or nullptr if it has ended.
+	ShardMember* find(Handle handle) noexcept;
 
 	void round();
 	bool run(asio::any_io_executor const& threads, std::unique_ptr<Job>&& job, LevelCounter& level) noexcept;
@@ -198,8 +199,8 @@ private:
 
 	std::vector<std::unique_ptr<Chunk>>	_chunks{};
 	Solace::uint32						_firstFree{NoSlot};
-	size_t								_sessionCount{0};
-	IntrusiveList<ClientSession, ReadySessions>	_ready{};
+	size_t								_memberCount{0};
+	IntrusiveList<ShardMember, ReadyMembers>	_ready{};
 
 	size_t								_jobCount{0};  //!< Of those that threads have
 	std::unique_ptr<Job>				_spareJob{};

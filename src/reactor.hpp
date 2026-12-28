@@ -48,8 +48,8 @@ namespace apsio::impl {
 /// What an event is about. The kernel keeps only this, never a pointer.
 struct Handle {
 	enum class Kind : Solace::byte {
-		Session,
-		Gateway  //!< The Unix socket of a gateway that has handed the connection of a session over
+		Member,  //!< The socket of a member of the shard
+		Gateway  //!< The Unix socket between a gateway and the server of a user, at either end
 	};
 
 	static constexpr Solace::uint32 GenerationMask = 0xFFFFFF;
@@ -67,7 +67,7 @@ struct Handle {
 
 	constexpr bool operator== (Handle const&) const noexcept = default;
 
-	Kind			kind{Kind::Session};
+	Kind			kind{Kind::Member};
 	Solace::uint32	generation{0};  //!< 24 bits. A slot that is used again has another one
 	Solace::uint32	slot{0};
 };

@@ -25,13 +25,12 @@
 
 #include "buffers.hpp"
 #include "changeFeed.hpp"
-#include "clock.hpp"
 #include "connection.hpp"
 #include "job.hpp"
 #include "log.hpp"
 #include "protocol.hpp"
-#include "reactor.hpp"
 #include "sendGate.hpp"
+#include "shardMember.hpp"
 
 #include <styxe/styxe.hpp>
 
@@ -45,10 +44,6 @@
 namespace apsio::impl {
 
 class Shard;
-
-/// Tag of the list of sessions that have something to do.
-struct ReadySessions;
-
 
 /**
  * A client. All that happens to it only takes note of that, and marks it as ready. Then its shard calls advance, which is
@@ -64,12 +59,8 @@ class ClientSession final
 	, public BufferPool::Receiver
 	, public SendGate::Sender
 	, public RequestContext
-	, public Clock::Entry
-	, public ListHook<ReadySessions>
-	, public std::enable_shared_from_this<ClientSession> {
+	, public ShardMember {
 public:
-	using TimePoint = Clock::TimePoint;
-
 	/// Messages up to this size use memory of the shard. For others, a session borrows a buffer.
 	static constexpr styxe::size_type SmallMessageSize = Server::BaseConfig::InitialMessageSize;
 
@@ -107,7 +98,7 @@ public:
 	void shed() noexcept;
 
 	/// End the session, as there was no memory to go on.
-	void endWithoutMemory() noexcept;
+	void endWithoutMemory() noexcept override;
 
 #if defined(APSIO_WITH_TLS)
 	/// End the session unless its client is accepted with new settings of the listener.
@@ -120,7 +111,7 @@ public:
 	 * Go as far as possible: send what waits, handle whole messages, and find out what to wait for next.
 	 * @param event What the socket is ready for. More may be possible.
 	 */
-	void advance(Event const& event);
+	void advance(Event const& event) override;
 
 	/// A thread has finished a job of this session, which gets it back.
 	void onJobDone(Job& job) noexcept;
@@ -132,23 +123,21 @@ public:
 	void onThreadSent(std::unique_ptr<Job>&& job);
 
 	/// The gateway has closed the Unix socket through which it has handed the connection over.
-	void onGatewayGone() noexcept;
+	void onGatewayEvent(Event const& event) noexcept override;
 
 	/// The clock has found this session.
-	void onClock(TimePoint now);
+	void onClock(TimePoint now) override;
 
 	bool isTerminated() const noexcept { return _isTerminated; }
 
 	/// Whether to advance it can take as long as a handshake.
-	bool isInHandshake() const noexcept { return _connection.isInHandshake(); }
+	bool isInHandshake() const noexcept override { return _connection.isInHandshake(); }
 
 	/// News for the client, or nullptr if it did not ask for any.
 	ChangeFeed* changeFeed() const noexcept;
 
 	/// The server is gone. Whoever still has this can do nothing with it.
-	void abandon() noexcept;
-
-	Handle handle{};  //!< Of this session in its shard
+	void abandon() noexcept override;
 
 	// Of what this waits for:
 
@@ -169,6 +158,8 @@ public:
 
 private:
 	using Timeout = std::chrono::milliseconds;
+
+	std::shared_ptr<ClientSession> self() { return std::static_pointer_cast<ClientSession>(shared_from_this()); }
 
 	/// Why the next request is not handled, although it is there. It stays in the text, and is looked at again later.
 	enum class Waits : Solace::byte {

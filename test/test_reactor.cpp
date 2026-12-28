@@ -49,7 +49,7 @@ TEST(TestHandle, isOneNumber) {
 	auto const handle = Handle{Handle::Kind::Gateway, 0xabcdef, 0x12345678};
 	EXPECT_EQ(0x01abcdef12345678U, handle.pack());
 	EXPECT_EQ(handle, Handle::unpack(handle.pack()));
-	EXPECT_EQ((Handle{Handle::Kind::Session, 0, 7}), Handle::unpack((Handle{Handle::Kind::Session, 1 << 24, 7}).pack()));
+	EXPECT_EQ((Handle{Handle::Kind::Member, 0, 7}), Handle::unpack((Handle{Handle::Kind::Member, 1 << 24, 7}).pack()));
 }
 
 
@@ -128,7 +128,7 @@ using Reactors = ::testing::Types<AsioReactor>;
 TYPED_TEST_SUITE(TestReactor, Reactors, Names);
 
 constexpr auto AMoment = 30ms;
-constexpr auto Name = Handle{Handle::Kind::Session, 3, 5};
+constexpr auto Name = Handle{Handle::Kind::Member, 3, 5};
 
 }  // anonymous namespace
 
@@ -272,7 +272,7 @@ TYPED_TEST(TestReactor, watchesManySockets) {
 	std::vector<std::unique_ptr<typename TestFixture::Pair>> pairs;
 	for (Solace::uint32 i = 0; i < 2 * TypeParam::MaxEvents; ++i) {
 		auto& pair = *pairs.emplace_back(std::make_unique<typename TestFixture::Pair>(this->_iocontext));
-		ASSERT_FALSE(this->_reactor->add(pair.served.native(), {Handle::Kind::Session, 0, i}, {.read = true}));
+		ASSERT_FALSE(this->_reactor->add(pair.served.native(), {Handle::Kind::Member, 0, i}, {.read = true}));
 		asio::write(pair.client, asio::buffer("abc", 3));
 	}
 
