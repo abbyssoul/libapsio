@@ -90,6 +90,8 @@ struct LockTable;
 struct OwnerNames;
 struct PipePool;
 struct SendGate;
+class Shard;
+class TurnHost;
 }  // namespace impl
 
 /**
@@ -442,9 +444,11 @@ public:
 	impl::BufferPool& buffers() noexcept { return *_buffers; }
 
 	/// Limits how many large responses are on their way to the network.
-	std::shared_ptr<impl::SendGate> const& sendGate() const noexcept { return _sendGate; }
+	impl::SendGate& sendGate() noexcept { return *_sendGate; }
 
 	/// Pipes that carry the content of files to clients without copying it.
+	impl::Shard& shard() noexcept { return *_shard; }
+
 	impl::PipePool& pipes() noexcept { return *_pipes; }
 
 	/// What sessions need to tell their clients of changes that others make.
@@ -477,6 +481,7 @@ private:
 	std::shared_ptr<impl::LockTable>	_locks;
 	std::shared_ptr<impl::ChangeHub>	_changes;
 	std::shared_ptr<impl::PipePool>		_pipes;
+	std::shared_ptr<impl::TurnHost>		_host;
 	std::shared_ptr<impl::BufferPool>	_buffers;
 	std::shared_ptr<impl::SendGate>		_sendGate;
 	std::shared_ptr<impl::OwnerNames>	_ownerNames;
@@ -484,6 +489,7 @@ private:
 	LogSink*							_log;
 	MetricsSink*						_metrics;
 	std::shared_ptr<impl::Levels>		_levels;
+	std::shared_ptr<impl::Shard>		_shard;  //!< It uses the others, so it goes first
 	bool								_refusesClients{false};
 };
 

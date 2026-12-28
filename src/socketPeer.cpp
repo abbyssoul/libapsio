@@ -15,6 +15,8 @@
 */
 #include "socketPeer.hpp"
 
+#include <asio/local/stream_protocol.hpp>
+
 #ifndef _WIN32
 #include <arpa/inet.h>  // inet_ntop
 #include <netinet/in.h>
@@ -36,45 +38,32 @@ using namespace apsio::impl;
 
 
 void
-apsio::logConnection(Log log, asio::local::stream_protocol::socket const& channel) {
-	asio::error_code ec;  // The peer may be gone already
-	auto const peer = channel.remote_endpoint(ec);
-	log.info("Local connection from: '{}'", peer.path());
-}
-
-
-void
-apsio::logConnection(Log log, asio::ip::tcp::socket const& channel) {
-	asio::error_code ec;  // The peer may be gone already
-	auto const peer = channel.remote_endpoint(ec);
-	log.info("Remote connection from: '{}:{}'", peer.address().to_string(), peer.port());
+apsio::impl::logLocalConnection(Log const& log, asio::detail::socket_type socket) {
+	auto address = asio::local::stream_protocol::endpoint{};
+	auto size = static_cast<socklen_t>(address.capacity());
+	if (::getpeername(socket, address.data(), &size) == 0 && size <= address.capacity()) {	// It may be gone already
+		address.resize(size);
+	}
+	log.info("Local connection from: '{}'", address.path());
 }
 
 
 Auth::Peer
-apsio::peerOf(asio::local::stream_protocol::socket& channel) noexcept {
+apsio::impl::localPeerOf([[maybe_unused]] asio::detail::socket_type socket) noexcept {
 #if defined(__linux__)
 	ucred credentials{};
 	socklen_t size = sizeof(credentials);
-	if (getsockopt(channel.native_handle(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
-		size == sizeof(credentials)) {
+	if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 &&
+		size == sizeof(credentials) && credentials.uid != static_cast<uid_t>(-1)) {
 		return {kasofs::User{credentials.uid, credentials.gid}};
 	}
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 	uid_t uid = 0;
 	gid_t gid = 0;
-	if (getpeereid(channel.native_handle(), &uid, &gid) == 0) {
+	if (getpeereid(socket, &uid, &gid) == 0) {
 		return {kasofs::User{uid, gid}};
 	}
-#else
-	(void)channel;
 #endif
-	return {};
-}
-
-
-Auth::Peer
-apsio::peerOf(asio::ip::tcp::socket&) noexcept {
 	return {};
 }
 

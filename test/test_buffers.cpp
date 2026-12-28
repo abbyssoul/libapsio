@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,7 +37,7 @@ namespace {
 
 constexpr BufferPool::size_type Step = BufferPool::SizeStep;
 
-struct TestBuffers : public ::testing::Test {
+struct TestBuffers : public ::testing::Test, public TurnHost::Runner {
 	struct Request final : BufferPool::Receiver {
 		Request(TestBuffers& test, char name) noexcept
 			: _test{test}
@@ -55,12 +56,22 @@ struct TestBuffers : public ::testing::Test {
 		char		 _name;
 	};
 
+	TestBuffers() { _host.setRunner(this); }
+
 	/// Ask for a buffer. What comes of it is added to 'events'.
-	void take(BufferPool::size_type size, char name) { _pool->take(size, std::make_shared<Request>(*this, name)); }
+	void take(BufferPool::size_type size, char name) { _pool->take(size, requests.emplace_back(*this, name)); }
+
+	void onTurn() override {
+		if (_pool) {
+			_pool->deliver();
+		}
+	}
 
 	MemoryManager				memory{16 * Step};  // 14 of them can be lent
 	asio::io_context			iocontext;
-	std::shared_ptr<BufferPool>	_pool{std::make_shared<BufferPool>(iocontext, memory)};
+	TurnHost					_host{iocontext};
+	std::shared_ptr<BufferPool>	_pool{std::make_shared<BufferPool>(_host, memory)};
+	std::deque<Request>			requests;  //!< They leave the line when they are destroyed
 	std::vector<LentBuffer>		buffers;
 	std::string					events;
 };
@@ -123,7 +134,7 @@ TEST_F(TestBuffers, whoAsksLaterDoesNotOvertake) {
 }
 
 TEST_F(TestBuffers, aReceiverWaitsForOneAtATime) {
-	auto const receiver = std::make_shared<Request>(*this, 'b');
+	auto receiver = Request{*this, 'b'};
 	take(14 * Step, 'a');
 	_pool->take(Step, receiver);
 	EXPECT_ANY_THROW(_pool->take(Step, receiver));
@@ -136,7 +147,7 @@ TEST_F(TestBuffers, aReceiverWaitsForOneAtATime) {
 }
 
 TEST_F(TestBuffers, aReceiverCanWaitAgainWhenItIsCalled) {
-	struct Again final : BufferPool::Receiver, std::enable_shared_from_this<Again> {
+	struct Again final : BufferPool::Receiver {
 		explicit Again(TestBuffers& test) noexcept
 			: _test{test} {}
 
@@ -144,7 +155,7 @@ TEST_F(TestBuffers, aReceiverCanWaitAgainWhenItIsCalled) {
 			_test.events += 'x';
 			if (result && !_buffer) {
 				_buffer = result.moveResult();
-				_test._pool->take(14 * Step, shared_from_this());
+				_test._pool->take(14 * Step, *this);
 				_buffer->giveBack();
 			}
 		}
@@ -154,7 +165,8 @@ TEST_F(TestBuffers, aReceiverCanWaitAgainWhenItIsCalled) {
 	};
 
 	take(14 * Step, 'a');
-	_pool->take(14 * Step, std::make_shared<Again>(*this));
+	auto again = Again{*this};
+	_pool->take(14 * Step, again);
 	take(14 * Step, 'b');
 	buffers.clear();
 	iocontext.poll();
@@ -205,7 +217,7 @@ TEST_F(TestBuffers, nobodyWaitsForWhatCanNotBe) {
 
 TEST_F(TestBuffers, notMoreIsKeptThanTheLimit) {
 	auto large = MemoryManager{4 * BufferPool::MaxIdleSize};
-	_pool = std::make_shared<BufferPool>(iocontext, large);
+	_pool = std::make_shared<BufferPool>(_host, large);
 	take(BufferPool::MaxIdleSize, 'a');
 	take(BufferPool::MaxIdleSize, 'b');
 	buffers.clear();
@@ -225,16 +237,28 @@ TEST_F(TestBuffers, canOutliveTheirPool) {
 	EXPECT_EQ("a", events);
 }
 
-TEST_F(TestBuffers, canGoWhileADeliveryIsPosted) {
-	auto loop = std::make_unique<asio::io_context>();
-	_pool	  = std::make_shared<BufferPool>(*loop, memory);
+TEST_F(TestBuffers, canGoWhileSomebodyWaits) {
 	take(14 * Step, 'a');
 	take(Step, 'b');
 	buffers.clear();
 	_pool.reset();
-	loop.reset();  // Destroys the handler, which has never run
+	iocontext.poll();
 	EXPECT_EQ("a", events);
 	EXPECT_EQ(0U, memory.size());
+}
+
+TEST_F(TestBuffers, whoLeavesIsNotServed) {
+	take(14 * Step, 'a');
+	take(14 * Step, 'b');
+	take(Step, 'c');
+	EXPECT_EQ(2U, _pool->takeWaiting().now);
+	_pool->leave(requests[1]);
+	_pool->leave(requests[1]);	// This does nothing
+	EXPECT_EQ(1U, _pool->takeWaiting().now);
+
+	buffers.clear();
+	iocontext.poll();
+	EXPECT_EQ("ac", events);
 }
 
 TEST_F(TestBuffers, memoryOfSessionsIsCounted) {

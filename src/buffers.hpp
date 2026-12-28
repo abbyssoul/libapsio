@@ -22,13 +22,12 @@
 #define APSIO_SRC_BUFFERS_HPP
 
 #include "apsio/server.hpp"
-#include "handlerStorage.hpp"
-#include "waitQueue.hpp"
+#include "intrusiveList.hpp"
+#include "levels.hpp"
+#include "turnHost.hpp"  // Wakeable
 
 #include <solace/memoryManager.hpp>
 #include <solace/memoryResource.hpp>
-
-#include <asio/io_context.hpp>
 
 #include <array>
 #include <bit>
@@ -95,23 +94,16 @@ private:
 struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	using size_type = Solace::MemoryManager::size_type;
 
-	/**
-	 * A session waiting for a buffer. The pool keeps it alive until delivery or pool destruction. It has a place in the
-	 * queue of its own, so that to wait takes no memory and can not fail.
-	 */
-	struct Receiver {
+	/// A session that can wait for a buffer. To wait takes no memory and can not fail.
+	struct Receiver : public ListHook<BufferPool> {
+		/// Called once for each time that it asks, but not if it has stopped waiting, @see leave
 		virtual void onBuffer(Result<LentBuffer>&& result) = 0;
 
 	protected:
-		virtual ~Receiver() = default;
+		~Receiver() = default;
 
-	private:
-		friend struct BufferPool;
-		friend struct WaitQueue<Receiver>;
-
-		std::shared_ptr<Receiver>	_nextWaiting{};
-		size_type					_sizeWanted{0};
-		bool						_isWaiting{false};
+	public:
+		size_type	sizeWanted{0};  //!< For the pool only
 	};
 
 	/// Most memory kept for further messages. To get it from the system each time takes longer than to fill it.
@@ -124,7 +116,11 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	static constexpr size_t MaxIdleBuffers = MaxIdleSize / SizeStep;
 	static_assert(std::has_single_bit(MaxIdleBuffers), "MaxIdleBuffers must be a power of two");
 
-	BufferPool(asio::io_context& iocontext, Solace::MemoryManager& memoryManager);
+	/// @param owner Woken when there is memory for somebody who waits: then it has to call deliver.
+	BufferPool(Wakeable& owner, Solace::MemoryManager& memoryManager) noexcept
+		: _owner{owner}
+		, _memoryManager{memoryManager}
+	{}
 	~BufferPool() = default;
 
 	BufferPool(BufferPool const&) = delete;
@@ -135,9 +131,23 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	 * @param size Number of bytes needed. The buffer can be larger.
 	 * @param receiver Called at once if there is memory and nobody else waits for some. Otherwise it is called when
 	 * others have given back enough, or with an error if nobody has any and there still is too little. It must not wait
-	 * for another buffer already.
+	 * for another buffer already. If it ends while it waits, it has to leave.
 	 */
-	void take(size_type size, std::shared_ptr<Receiver> receiver);
+	void take(size_type size, Receiver& receiver);
+
+	bool isWaiting(Receiver const& receiver) const noexcept { return _waiting.contains(receiver); }
+
+	/// Stop to wait. This does nothing for one that does not.
+	void leave(Receiver& receiver) noexcept;
+
+	/// Give buffers to those who wait, in their order, as far as there is memory.
+	void deliver();
+
+	/**
+	 * Whether a session can work on one more request besides others, which takes this much. Some memory has to be left for
+	 * sessions that want to work on their first one: nothing would tell them to go on later.
+	 */
+	bool allowsMoreWork(size_type size) noexcept;
 
 	/// Allocate memory for something else than a large message. What is kept here is freed if it is needed for that.
 	Result<Solace::MemoryResource>
@@ -161,7 +171,7 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	size_t lentCount() const noexcept { return _lentCount; }
 
 	/// Number of sessions that wait for a buffer. @see LevelCounter::take
-	Level takeWaiting() noexcept { return _waiting.takeSize(); }
+	Level takeWaiting() noexcept { return _waitingCount.take(); }
 
 private:
 	friend struct LentBuffer;
@@ -169,6 +179,9 @@ private:
 
 	/// Part of the memory that is left to the others: to sessions by large messages, and the other way around.
 	static constexpr size_type ShareOfOthers = 8;
+
+	/// Memory of sessions, without what they have borrowed.
+	size_type ofSessions() const noexcept { return _memoryManager.size() - _lentSize - _idleSize + _reservedSize; }
 
 	/// Free what is kept until there is room for something.
 	bool makeRoom(size_type size) noexcept;
@@ -178,13 +191,7 @@ private:
 
 	void giveBack(Solace::MemoryResource&& memory) noexcept;
 
-	/// Serve the first of those who wait, but not at once: whoever gives a buffer back is in the middle of something.
-	void postDelivery() noexcept;
-
-	/// Give the first of those who wait a buffer, if there is one now.
-	void deliver();
-
-	asio::io_context&										_iocontext;
+	Wakeable&												_owner;
 	Solace::MemoryManager&									_memoryManager;
 	/// Circular buffer of idle resources, oldest at _idleHead and newest at (_idleHead + _idleCount - 1).
 	std::array<Solace::MemoryResource, MaxIdleBuffers>		_idle{};
@@ -194,9 +201,8 @@ private:
 	size_type												_lentSize{0};
 	size_type												_reservedSize{0};
 	size_t													_lentCount{0};
-	WaitQueue<Receiver>										_waiting{};
-	std::shared_ptr<HandlerStorage>							_deliveryStorage;  //!< The handler can outlive the pool
-	bool													_isDeliveryPosted{false};
+	IntrusiveList<Receiver, BufferPool>						_waiting{};
+	LevelCounter											_waitingCount{};
 };
 
 }  // namespace impl

@@ -4,9 +4,11 @@ set(TEST_SOURCE_FILES
         main_gtest.cpp
         test_auth.cpp
         test_buffers.cpp
+        test_clock.cpp
         test_hostAccounts.cpp
         test_lockTable.cpp
         test_log.cpp
+        test_reactor.cpp
         test_regularFs.cpp
         test_sendGate.cpp
         test_server.cpp
@@ -80,4 +82,4 @@ if (APSIO_WITH_TLS)
   target_link_libraries(test_tlsRecordAllocation PRIVATE OpenSSL::Crypto)
 endif()
 # With a shared library, its internals have to be part of the test
-target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)
+target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp ../src/turnHost.cpp)

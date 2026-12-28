@@ -3,10 +3,12 @@ set(SOURCE_FILES
     auth.cpp
     authFile.cpp
     asyncConnectionListener.cpp
-    asyncServerSession.cpp
     changeFeed.cpp
+    clock.cpp
+    connection.cpp
     handOver.cpp
     hostAccounts.cpp
+    job.cpp
     lockTable.cpp
     log.cpp
     metrics.cpp
@@ -14,15 +16,24 @@ set(SOURCE_FILES
     pipes.cpp
     protocol.cpp
     protocolConvert.cpp
+    reactor.cpp
     sendGate.cpp
     server.cpp
+    session.cpp
+    shard.cpp
     simpleServer.cpp
+    socket.cpp
     socketPeer.cpp
+    turnHost.cpp
     )
 
 if (APSIO_WITH_TLS)
-  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsConnection.cpp tlsHandshake.cpp tlsRecords.cpp tlsSocket.cpp)
+  list(APPEND SOURCE_FILES forwardedSession.cpp tls.cpp tlsAcceptance.cpp tlsConnection.cpp tlsHandshake.cpp
+       tlsLink.cpp tlsRecords.cpp tlsSocket.cpp)
 endif()
+
+# Asio waits for sockets where there is no epoll. Tests can use it on Linux too, as a second opinion.
+option(APSIO_ASIO_REACTOR "Wait for sockets with Asio instead of epoll" OFF)
 
 add_library(${PROJECT_NAME} ${SOURCE_FILES})
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)
@@ -37,6 +48,10 @@ target_compile_definitions(${PROJECT_NAME} PUBLIC $<$<PLATFORM_ID:Windows>:_WIN3
 if (APSIO_WITH_TLS)
   target_compile_definitions(${PROJECT_NAME} PRIVATE APSIO_WITH_TLS)
   target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+if (APSIO_ASIO_REACTOR)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC APSIO_ASIO_REACTOR)
 endif()
 
 install(TARGETS ${PROJECT_NAME}

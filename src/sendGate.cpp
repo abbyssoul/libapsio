@@ -25,13 +25,6 @@ using namespace Solace;
 using namespace apsio::impl;
 
 
-SendGate::SendGate(asio::io_context& iocontext)
-	: _iocontext{iocontext}
-	, _timer{iocontext}
-	, _storage{std::make_shared<Storage>()}
-{}
-
-
 size_t
 SendGate::turnCount() const noexcept {
 	return MaxTurns - static_cast<size_t>(std::popcount(_free));
@@ -39,10 +32,10 @@ SendGate::turnCount() const noexcept {
 
 
 bool
-SendGate::enter(std::shared_ptr<Sender> sender) noexcept {
+SendGate::enter(Sender& sender) noexcept {
 	if (_waiting.empty()) {
-		if (sender->_turn != Sender::NoTurn) {  // Nobody wants the turn it had: go on with it
-			auto& turn = _turns[static_cast<size_t>(sender->_turn)];
+		if (sender.turn != Sender::NoTurn) {  // Nobody wants the turn it had: go on with it
+			auto& turn = _turns[static_cast<size_t>(sender.turn)];
 			turn.since = Clock::now();
 			turn.isWritten = false;
 			return true;
@@ -55,11 +48,12 @@ SendGate::enter(std::shared_ptr<Sender> sender) noexcept {
 			return true;
 		}
 	} else {
-		leave(*sender);  // To the end of the line, or those who always have something to send would keep their turns
+		leave(sender);  // To the end of the line, or those who always have something to send would keep their turns
 	}
 
-	_waiting.push(mv(sender));
-	deliverLater();
+	_waiting.push(sender);
+	_waitingCount.add();
+	_owner.wake();  // To find out when to look next
 
 	return false;
 }
@@ -67,45 +61,49 @@ SendGate::enter(std::shared_ptr<Sender> sender) noexcept {
 
 void
 SendGate::onWritten(Sender& sender) noexcept {
-	if (sender._turn == Sender::NoTurn) {
+	if (sender.turn == Sender::NoTurn) {
 		return;
 	}
 
 	if (sender.hasArrived()) {  // On a fast network there is no need for others to wait at all
 		leave(sender);
 	} else {
-		_turns[static_cast<size_t>(sender._turn)].isWritten = true;
+		_turns[static_cast<size_t>(sender.turn)].isWritten = true;
 	}
 }
 
 
 void
 SendGate::leave(Sender& sender) noexcept {
-	if (sender._turn == Sender::NoTurn) {
+	if (isWaiting(sender)) {
+		_waiting.remove(sender);
+		_waitingCount.remove();
+	}
+	if (sender.turn == Sender::NoTurn) {
 		return;
 	}
 
 	end(sender);
 	if (!_waiting.empty()) {
-		postDelivery();
+		_owner.wake();
 	}
 }
 
 
 void
-SendGate::begin(std::shared_ptr<Sender> const& sender) noexcept {
+SendGate::begin(Sender& sender) noexcept {
 	auto const index = std::countr_zero(_free);
 	_free &= _free - 1;
-	_turns[static_cast<size_t>(index)] = {sender, Clock::now(), false};
-	sender->_turn = index;
+	_turns[static_cast<size_t>(index)] = {&sender, Clock::now(), false};
+	sender.turn = index;
 }
 
 
 void
 SendGate::end(Sender& sender) noexcept {
-	_turns[static_cast<size_t>(sender._turn)] = {};
-	_free |= uint64{1} << sender._turn;
-	sender._turn = Sender::NoTurn;
+	_turns[static_cast<size_t>(sender.turn)] = {};
+	_free |= uint64{1} << sender.turn;
+	sender.turn = Sender::NoTurn;
 }
 
 
@@ -119,78 +117,38 @@ SendGate::endFinished() noexcept {
 
 	_checkedAt = now;
 	for (auto active = ~_free; active != 0; active &= active - 1) {
-		auto const i = static_cast<size_t>(std::countr_zero(active));
-		auto const bit = uint64{1} << i;
-
-		auto const& turn = _turns[i];
-		auto const sender = turn.sender.lock();
-		if (!sender) {  // It was destroyed without a chance to leave
-			_turns[i] = {};
-			_free |= bit;
-		} else if (now - turn.since >= MaxTurnTime || (turn.isWritten && sender->hasArrived())) {
-			end(*sender);
+		auto const& turn = _turns[static_cast<size_t>(std::countr_zero(active))];
+		if (now - turn.since >= MaxTurnTime || (turn.isWritten && turn.sender->hasArrived())) {
+			end(*turn.sender);
 		}
 	}
 }
 
 
 void
-SendGate::deliver() {
+SendGate::deliver() noexcept {
+	if (_waiting.empty()) {
+		return;
+	}
+
 	if (_free == 0) {
 		endFinished();
 	}
 	// Whoever has sent all at once can be back in line already. So this has an end
 	for (size_t i = 0; i < MaxTurns && !_waiting.empty() && _free != 0; ++i) {
-		auto const sender = _waiting.pop();
+		auto& sender = *_waiting.pop();
+		_waitingCount.remove();
 		begin(sender);
-		sender->onSendTurn();
+		sender.onSendTurn();
 	}
 
-	if (!_waiting.empty()) {
-		if (_free != 0) {
-			postDelivery();
-		} else {
-			deliverLater();
-		}
+	if (!_waiting.empty() && _free != 0) {
+		_owner.wake();
 	}
 }
 
 
-void
-SendGate::postDelivery() noexcept {
-	if (_isDeliveryPosted) {
-		return;
-	}
-
-	_isDeliveryPosted = true;
-	postWithin(_storage->delivery, _iocontext, [storage = _storage, weakGate = weak_from_this()]() {
-		if (auto const gate = weakGate.lock()) {
-			gate->_isDeliveryPosted = false;
-			gate->deliver();
-		}
-	});
-}
-
-
-void
-SendGate::deliverLater() noexcept {
-	if (_isTimerSet) {
-		return;
-	}
-
-	_isTimerSet = true;
-	auto const isWithoutMemory = runsOutOfMemory([this]() {
-		_timer.expires_after(PollInterval);
-		_timer.async_wait(within(_storage->timer, [storage = _storage, weakGate = weak_from_this()]
-												  (asio::error_code const&) {
-			if (auto const gate = weakGate.lock()) {
-				gate->_isTimerSet = false;
-				gate->deliver();
-			}
-		}));
-	});
-	if (isWithoutMemory) {  // Not even for a timer: do not wait
-		_isTimerSet = false;
-		postDelivery();
-	}
+std::optional<SendGate::Clock::time_point>
+SendGate::nextLook() const noexcept {
+	return _waiting.empty() ? std::nullopt : std::optional{Clock::now() + PollInterval};
 }

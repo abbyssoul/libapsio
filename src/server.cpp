@@ -15,8 +15,12 @@
 */
 #include "apsio/server.hpp"
 
-#include "asyncServerSession.hpp"
 #include "asyncConnectionListener.hpp"
+#include "buffers.hpp"
+#include "changeFeed.hpp"
+#include "sendGate.hpp"
+#include "shard.hpp"
+#include "turnHost.hpp"
 
 using namespace Solace;
 using namespace apsio;
@@ -53,13 +57,15 @@ Server::Server(asio::io_context& iocontext, kasofs::Vfs& vfs, MemoryManager& mem
 	, _locks{std::make_shared<impl::LockTable>()}
 	, _changes{std::make_shared<impl::ChangeHub>(iocontext, vfs)}
 	, _pipes{std::make_shared<impl::PipePool>()}
-	, _buffers{std::make_shared<impl::BufferPool>(iocontext, memManager)}
-	, _sendGate{std::make_shared<impl::SendGate>(iocontext)}
+	, _host{std::make_shared<impl::TurnHost>(iocontext)}
+	, _buffers{std::make_shared<impl::BufferPool>(*_host, memManager)}
+	, _sendGate{std::make_shared<impl::SendGate>(*_host)}
 	, _ownerNames{std::make_shared<impl::OwnerNames>()}
 	, _workers{mv(workers)}
 	, _log{log}
 	, _metrics{metrics}
 	, _levels{std::make_shared<impl::Levels>()}
+	, _shard{std::make_shared<impl::Shard>(iocontext, *_host, *_buffers, *_sendGate, _workers, _levels, _changes)}
 {}
 
 
@@ -84,6 +90,11 @@ Server::listen(DialString endpoint, Config&& config, Observer& sessionObserver) 
 	}
 	if (config.maxRequests == 0) {
 		return makeError(GenericError::INVAL, "listen: maxRequests");
+	}
+
+	auto opened = _shard->open();
+	if (!opened) {
+		return opened.moveError();
 	}
 
 	auto maybeServer = createServer(endpoint.protocol, *this, sessionObserver, mv(config));

@@ -25,7 +25,7 @@
 #include "log.hpp"
 #include "pipes.hpp"  // PipedMessage, NoSigPipe
 #include "socketPeer.hpp"
-#include "tlsRecords.hpp"
+#include "tlsLink.hpp"
 #include "whenReady.hpp"
 
 #include <solace/memoryResource.hpp>
@@ -33,7 +33,6 @@
 #include <asio/generic/stream_protocol.hpp>
 #include <asio/ssl/error.hpp>
 
-#include <atomic>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -43,52 +42,7 @@ namespace apsio {
 namespace impl {
 
 /**
- * What all connections of a listener use, one after another: nothing stays here when a function returns. It belongs to
- * the thread of the server.
- */
-struct TlsWorkspace {
-	/// Bytes that are received at once. More take fewer calls, but no longer stay in the caches of the processor.
-	static constexpr Solace::uint32 Size = 256 * 1024;
-
-	/// @return An error if there is no memory.
-	[[nodiscard]]
-	static Result<std::shared_ptr<TlsWorkspace>> make(BufferPool& buffers) noexcept;
-
-	TlsCiphers					ciphers;
-	Solace::MemoryResource		memory;
-	std::weak_ptr<BufferPool>	buffers;  //!< For what has to be kept
-};
-
-
-/**
- * All that another process on this host needs to go on with a connection, besides its socket and what has arrived.
- * Whoever has this can read and change everything that is sent. It is zeroed when it is destroyed.
- */
-struct TlsSecrets {
-	struct Direction {
-		Solace::uint64	number{0};  //!< Of the next record
-		Solace::byte	secret[TlsTrafficKeys::MaxSecretSize]{};
-	};
-
-	TlsSecrets() noexcept = default;
-	~TlsSecrets();
-
-	TlsSecrets(TlsSecrets const&) = delete;
-	TlsSecrets& operator= (TlsSecrets const&) = delete;
-
-	Direction		received{};
-	Direction		sent{};
-	Solace::uint32	arrivedSize{0};	 //!< Bytes that have arrived, and were not decrypted
-	TlsCipher		cipher{TlsCipher::Aes128Gcm};
-	Solace::byte	usesKernel{0};  //!< Whether the kernel is to encrypt, if it can
-	Solace::byte	reserved[2]{};
-};
-
-
-/**
- * A connection protected by TLS, with the part of the interface of a socket that sessions use. Everything that arrives
- * is decrypted here. What is sent is encrypted by the kernel, if it is asked to and can do that. Then files can be sent
- * without copying them, by any thread. Otherwise that is done here too.
+ * A connection protected by TLS, with the part of the interface of a socket that a gateway uses.
  *
  * Besides this object, it only has memory for a record that has arrived or could be sent in part. That is taken from the
  * buffers of the server, which count it, and without memory the connection ends. For the time of a handshake OpenSSL
@@ -119,16 +73,11 @@ struct TlsConnection {
 	 */
 	asio::error_code begin(TlsTrafficKeys&& received, TlsTrafficKeys&& sent, Solace::MemoryView arrived) noexcept;
 
-	/// As above, with what another process had.
-	asio::error_code begin(TlsSecrets const& secrets, Solace::MemoryView arrived) noexcept;
-
 	/// Let the kernel encrypt what is sent from now on, if it can. Nothing may have been sent before.
-	void useKernel() noexcept;
+	void useKernel() noexcept { _link->useKernel(_socket.native_handle()); }
 
 	/// Whether somebody else can go on with it: nothing was decrypted or encrypted yet.
-	bool canBeHandedOver() const noexcept {
-		return _reader && _writer && _reader->keys().number() == 0 && _writer->keys().number() == 0;
-	}
+	bool canBeHandedOver() const noexcept { return _link && _link->canBeHandedOver(); }
 
 	/// What somebody else needs for that. If they have begun, this must not be used any more: close it.
 	void describe(TlsSecrets& dest) const noexcept;
@@ -137,17 +86,7 @@ struct TlsConnection {
 	Solace::MemoryView arrived() const noexcept;
 
 	/// Whether the kernel encrypts what is sent to the socket.
-	bool sendsInKernel() const noexcept { return _kernelKeys.has_value(); }
-
-	/// Whether another thread may send while this one receives.
-	bool canSendFromThread() const noexcept { return sendsInKernel(); }
-
-	/**
-	 * Send as much of a message as possible without waiting. Only if the kernel encrypts.
-	 * @param socket That of this connection: Asio's object is not to be used by other threads.
-	 * @return As PipedMessage::sendTo
-	 */
-	asio::error_code sendFromThread(PipedMessage& message, int socket) noexcept;
+	bool sendsInKernel() const noexcept { return _link && _link->sendsInKernel(); }
 
 	template <typename Buffers, typename Handler>
 	void
@@ -185,15 +124,6 @@ protected:
 	PeerName peerName() const noexcept;
 
 private:
-	/// A flag of two threads that can be moved as long as there is one.
-	struct SharedFlag {
-		SharedFlag() noexcept = default;
-		SharedFlag(SharedFlag&& rhs) noexcept
-			: isSet{rhs.isSet.load()} {}
-
-		std::atomic<bool> isSet{false};
-	};
-
 	/// Bytes that have to wait until the client sends or takes more.
 	struct Kept {
 		Solace::MemoryResource	memory{};
@@ -214,29 +144,12 @@ private:
 	/// Keep what did not fit, and what is no whole record yet. @return False without memory
 	bool keep(Solace::MemoryView text, Solace::MemoryView records) noexcept;
 
-	/**
-	 * Decrypt all whole records that there is room for.
-	 * @param arrived What is left of it afterwards.
-	 * @param rest Text that did not fit.
-	 * @return Number of bytes written, or an error.
-	 */
-	Result<size_t> openRecords(Solace::MutableMemoryView& arrived, Solace::MutableMemoryView dest,
-							   Solace::MemoryView& rest) noexcept;
-
-	/// Tell the client that what follows has new keys, if it wants that. Only if the kernel encrypts.
-	asio::error_code renewKernelKeys(int socket) noexcept;
-
 	next_layer_type					_socket;
 	std::shared_ptr<TlsWorkspace>	_workspace;
 	Log								_log;
-	std::optional<TlsRecordReader>	_reader{};
+	std::optional<TlsLink>			_link{};  //!< After the handshake
 	Kept							_received{};
 	asio::error_code				_end{};  //!< Why nothing more can be received, if so
-	SharedFlag						_owesNewKeys{};  //!< The client wants what is sent next to have new keys
-
-	// Used by whoever sends
-	std::optional<TlsRecordWriter>	_writer{};
-	std::optional<TlsTrafficKeys>	_kernelKeys{};  //!< Those that the kernel has, to get the next ones
 	Solace::MemoryResource			_unsent{};
 	Solace::MemoryView				_unsentPart{};
 	size_t							_unsentText{0};  //!< Size of the text in there

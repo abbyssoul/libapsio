@@ -25,8 +25,7 @@
 
 #include "apsio/server.hpp"
 
-#include <asio/ip/tcp.hpp>
-#include <asio/local/stream_protocol.hpp>
+#include <asio/detail/socket_types.hpp>
 
 #include <array>
 #include <string_view>
@@ -34,14 +33,13 @@
 
 namespace apsio {
 
-void logConnection(impl::Log log, asio::local::stream_protocol::socket const& channel);
-void logConnection(impl::Log log, asio::ip::tcp::socket const& channel);
-
-/// What is known about the other end of a connection.
-Auth::Peer peerOf(asio::local::stream_protocol::socket& channel) noexcept;
-Auth::Peer peerOf(asio::ip::tcp::socket& channel) noexcept;
-
 namespace impl {
+
+/// Log that a client has connected through a Unix socket.
+void logLocalConnection(Log const& log, asio::detail::socket_type socket);
+
+/// The user at the other end of a Unix socket, if the system tells.
+Auth::Peer localPeerOf(asio::detail::socket_type socket) noexcept;
 
 /**
  * Address and port of a client, by which its lines in the log are found. It is empty if the client is not on a network.

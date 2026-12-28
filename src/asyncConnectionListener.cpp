@@ -303,11 +303,8 @@ apsio::impl::adoptSocket(asio::ip::tcp::acceptor&, int) {
 namespace /*anonymous*/ {
 
 void
-setTcpOption([[maybe_unused]] asio::ip::tcp::socket& connection, [[maybe_unused]] int option,
-			 [[maybe_unused]] int value) noexcept {
-#ifndef _WIN32
-	::setsockopt(connection.native_handle(), IPPROTO_TCP, option, &value, sizeof(value));
-#endif
+setOption(apsio::impl::NativeSocket connection, int level, int option, int value) noexcept {
+	::setsockopt(connection, level, option, reinterpret_cast<char const*>(&value), sizeof(value));
 }
 
 
@@ -317,11 +314,11 @@ setTcpOption([[maybe_unused]] asio::ip::tcp::socket& connection, [[maybe_unused]
  * systems delay by 40 ms or more in case there is an answer to send it with.
  */
 void
-limitAckDelay([[maybe_unused]] asio::ip::tcp::socket& connection) noexcept {
+limitAckDelay([[maybe_unused]] apsio::impl::NativeSocket connection) noexcept {
 #if defined(__linux__)
 	// The least that is possible depends on how often the clock of the kernel ticks. Before Linux 6.15, nothing is
 	for (int const microseconds : {2000, 8000, 20000}) {
-		if (::setsockopt(connection.native_handle(), IPPROTO_TCP, apsio::impl::AckDelayOption, &microseconds,
+		if (::setsockopt(connection, IPPROTO_TCP, apsio::impl::AckDelayOption, &microseconds,
 						 sizeof(microseconds)) == 0) {
 			break;
 		}
@@ -333,20 +330,19 @@ limitAckDelay([[maybe_unused]] asio::ip::tcp::socket& connection) noexcept {
 
 
 void
-apsio::impl::prepareConnection(asio::ip::tcp::socket& connection) noexcept {
-	asio::error_code ignored;  // The peer may be gone already
-	connection.set_option(asio::ip::tcp::no_delay{true}, ignored);
-	connection.set_option(asio::socket_base::keep_alive{true}, ignored);
+apsio::impl::prepareRemoteConnection(NativeSocket connection) noexcept {
+	setOption(connection, IPPROTO_TCP, TCP_NODELAY, 1);
+	setOption(connection, SOL_SOCKET, SO_KEEPALIVE, 1);
 	limitAckDelay(connection);
 	// By default, the system waits for two hours. On Windows it still does
 #if defined(TCP_KEEPIDLE)
-	setTcpOption(connection, TCP_KEEPIDLE, KeepAliveIdle);
+	setOption(connection, IPPROTO_TCP, TCP_KEEPIDLE, KeepAliveIdle);
 #elif defined(TCP_KEEPALIVE)
-	setTcpOption(connection, TCP_KEEPALIVE, KeepAliveIdle);
+	setOption(connection, IPPROTO_TCP, TCP_KEEPALIVE, KeepAliveIdle);
 #endif
 #if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
-	setTcpOption(connection, TCP_KEEPINTVL, KeepAliveInterval);
-	setTcpOption(connection, TCP_KEEPCNT, KeepAliveCount);
+	setOption(connection, IPPROTO_TCP, TCP_KEEPINTVL, KeepAliveInterval);
+	setOption(connection, IPPROTO_TCP, TCP_KEEPCNT, KeepAliveCount);
 #endif
 }
 
@@ -354,34 +350,38 @@ apsio::impl::prepareConnection(asio::ip::tcp::socket& connection) noexcept {
 #if defined(__linux__)
 namespace apsio::impl {
 
-void
-logConnection(Log log, GatewaySocket const& channel) {
-	log.info("Local connection from {}", channel.isGateway() ? "the gateway" : "a user");
-}
-
-Auth::Peer
-peerOf(GatewaySocket& channel) noexcept {
-	return channel.peer();
-}
+/// Unix sockets, where a gateway can hand over connections of clients.
+struct GatewayProtocol {
+	using acceptor = asio::local::stream_protocol::acceptor;
+};
 
 
-/// Connections may be replaced by others that the gateway hands over.
-template<>
+template <>
 struct Transport<GatewayProtocol> {
-	using Accepted = asio::local::stream_protocol::socket;
-	using SessionType = AsyncSession<GatewayProtocol>;
+	using SessionType = ClientSession;
+	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<GatewayProtocol>(GatewaySocket{mv(connection), *config.gatewayUid, workspace, Log{server.log()}},
-											 server, mv(authPolicy), observer, config, mv(connectionToken));
+	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+		auto const peer = localPeerOf(connection.native());
+		auto const isGateway = peer.user && (*peer.user).uid == *config->gatewayUid;
+		Log{server.log()}.info("Local connection from {}", isGateway ? "the gateway" : "a user");
+		auto channel = Connection{mv(connection), false};
+#if defined(APSIO_WITH_TLS)
+		if (isGateway) {
+			channel = Connection{mv(channel.socket()), workspace};
+		}
+#endif
+		return ClientSession::make(mv(channel), peer, server, mv(authPolicy), observer, mv(config), mv(connectionToken));
 	}
 
 	template <typename Sessions>
 	apsio::Result<void> reload(Sessions const&) { return Ok(); }
 
-	GatewaySocket::Workspace	workspace{};  //!< For connections that are handed over
+#if defined(APSIO_WITH_TLS)
+	std::shared_ptr<TlsWorkspace>	workspace{};  //!< For connections that are handed over
+#endif
 };
 
 }  // namespace apsio::impl
@@ -391,31 +391,36 @@ struct Transport<GatewayProtocol> {
 #if defined(APSIO_WITH_TLS)
 namespace apsio::impl {
 
-void
-logConnection(Log const& log, TlsSocket const& channel) {
-	auto const client = PeerName{const_cast<TlsSocket&>(channel).next_layer().native_handle()};
-	log.info("Remote connection from: '{}'", client.view());
-}
-
-Auth::Peer
-peerOf(TlsSocket& channel) noexcept {
-	auto const& user = channel.user();  // The channel outlives the view: both are kept by the session
-
-	return {none, StringView{user.data(), static_cast<StringView::size_type>(user.size())}, true};
-}
+struct TlsProtocol {
+	using acceptor = asio::ip::tcp::acceptor;
+};
 
 
-/// Connections are wrapped into TLS, with settings that can be read again.
-template<>
+template <>
 struct Transport<TlsProtocol> {
-	using Accepted = asio::ip::tcp::socket;
-	using SessionType = AsyncSession<TlsProtocol>;
+	using SessionType = ClientSession;
+	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
+
+	Transport(TlsConfig&& settings, std::shared_ptr<TlsContext> firstContext, Log const& serverLog,
+			  std::shared_ptr<TlsWorkspace> memory) noexcept
+		: tls{mv(settings)}
+		, context{mv(firstContext)}
+		, log{serverLog}
+		, workspace{mv(memory)}
+	{}
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<TlsProtocol>(TlsSocket{mv(connection), context, workspace}, server, mv(authPolicy),
-										 observer, config, mv(connectionToken));
+	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+		prepareRemoteConnection(connection.native());
+		logConnection(connection.native());
+		auto acceptance = std::make_unique<TlsAcceptance>(context);
+		return ClientSession::make(Connection{mv(connection), mv(acceptance), workspace}, {}, server, mv(authPolicy),
+								   observer, mv(config), mv(connectionToken));
+	}
+
+	void logConnection(NativeSocket socket) const {
+		log.info("Remote connection from: '{}'", PeerName{socket}.view());
 	}
 
 	template <typename Sessions>
@@ -447,7 +452,7 @@ struct ForwardedTlsProtocol {
 };
 
 
-template<>
+template <>
 struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	using SessionType = ForwardedSession;
 
@@ -457,11 +462,19 @@ struct Transport<ForwardedTlsProtocol> : public Transport<TlsProtocol> {
 	{}
 
 	apsio::Result<std::shared_ptr<SessionType>>
-	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		apsio::logConnection(Log{server.log()}, connection);
-		return ForwardedSession::make(TlsSocket{mv(connection), context, workspace}, directory, server,
-									  mv(authPolicy), observer, config, mv(connectionToken));
+	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+		prepareRemoteConnection(connection.native());
+		logConnection(connection.native());
+		asio::error_code ec;
+		auto client = asio::ip::tcp::socket{server.iocontext()};
+		client.assign(asio::ip::tcp::v4(), connection.native(), ec);  // Nothing asks which of both kinds it is
+		if (ec) {
+			return fromAsioError(ec);
+		}
+		connection.release();
+		return ForwardedSession::make(TlsSocket{mv(client), context, workspace}, directory, server, mv(authPolicy),
+									  observer, *config, mv(connectionToken));
 	}
 
 	std::string	directory;
@@ -491,12 +504,12 @@ createTlsServer([[maybe_unused]] apsio::Server& server,
 	}
 
 	auto policy = std::make_shared<apsio::Auth::Policy>(mv(config.authPolicy));
-	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log, {}};
 	auto maybeWorkspace = apsio::impl::TlsWorkspace::make(server.buffers());
 	if (!maybeWorkspace) {
 		return maybeWorkspace.moveError();
 	}
-	transport.workspace = maybeWorkspace.moveResult();
+	auto transport = apsio::impl::Transport<apsio::impl::TlsProtocol>{mv(tlsConfig), maybeContext.moveResult(), log,
+																	  maybeWorkspace.moveResult()};
 	if (!config.forwardTo.empty()) {
 		auto forwarding = apsio::impl::Transport<apsio::impl::ForwardedTlsProtocol>{mv(transport), mv(config.forwardTo)};
 		return apsio::makeListener<apsio::impl::ForwardedTlsProtocol>(server, mv(policy), observer, config,

@@ -308,7 +308,7 @@ TEST_F(TestServer, goneClientsAreNoticed) {
 	auto client = asio::ip::tcp::socket{_iocontext};
 	client.connect(acceptor.local_endpoint());
 	auto accepted = acceptor.accept();
-	impl::prepareConnection(accepted);
+	impl::prepareRemoteConnection(accepted.native_handle());
 
 	auto keepAlive = asio::socket_base::keep_alive{};
 	accepted.get_option(keepAlive);

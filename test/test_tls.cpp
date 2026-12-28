@@ -855,7 +855,7 @@ TEST_F(TestTls, manyLargeResponsesTakeTurns) {
 	for (int round = 0; round < 3; ++round) {
 		for (auto const& client : clients) {
 			ASSERT_TRUE(client->send(writer.viewWritten()));
-			mostTurns = std::max(mostTurns, _apsio.sendGate()->turnCount());
+			mostTurns = std::max(mostTurns, _apsio.sendGate().turnCount());
 		}
 		for (auto const& client : clients) {
 			ASSERT_EQ(styxe::messageCodeOf<styxe::Response::Read>(), client->receiveResponse());
@@ -1467,19 +1467,18 @@ TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {
 	serve(_me);
 	listen();
 	auto const mine = issueFor(_me);
-	auto const& memory = getSystemHeapMemoryManager();
-	auto const before = memory.size();
+	auto const areAllEnded = [&] { return _apsio.takeStats().sessions == 0 && _backend->server().takeStats().sessions == 0; };
 	{
 		auto client = connect(&mine);
 		ASSERT_EQ(Outcome::Attached, client.attach(_me));
-		EXPECT_GT(memory.size(), before);
+		EXPECT_FALSE(areAllEnded());
 	}
-	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() == before; }));  // Both sessions have ended
+	EXPECT_TRUE(runUntil(_iocontext, areAllEnded));
 
 	auto client = connect(&mine);  // The only place is free again
 	ASSERT_EQ(Outcome::Attached, client.attach(_me));
 	EXPECT_EQ(0, client.call(styxe::Request::Version{16, styxe::kProtocolVersion}));  // Ends the session of the user
-	EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() == before; }));
+	EXPECT_TRUE(runUntil(_iocontext, areAllEnded));
 }
 
 TEST_P(TestForwardingTo, reloadEndsSessionsOfRevokedCertificates) {
@@ -1644,7 +1643,7 @@ TEST_F(TestForwarding, gatewayKeepsNoCopyOfWhatItHandsOver) {
 		{
 			auto client = connect(&mine);
 			ASSERT_EQ(Outcome::Attached, client.attach(_me));
-			EXPECT_EQ(isTaken, memory.size() - before < 2 * impl::ForwardedSession::BufferSize);
+			EXPECT_EQ(isTaken, memory.size() < before + 2 * impl::ForwardedSession::BufferSize);
 		}
 		EXPECT_TRUE(runUntil(_iocontext, [&] { return memory.size() <= before; }));
 		ASSERT_TRUE(_backend->terminate().isOk());

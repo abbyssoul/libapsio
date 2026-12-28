@@ -1,0 +1,211 @@
+/*
+*  Copyright (C) 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libapsio: the connection of a client: bytes of a socket on one side, and text on the other, whether there is TLS or not
+ *	@file		src/connection.hpp
+ ******************************************************************************/
+#pragma once
+#ifndef APSIO_SRC_CONNECTION_HPP
+#define APSIO_SRC_CONNECTION_HPP
+
+#include "log.hpp"
+#include "pipes.hpp"
+#include "socket.hpp"
+#if defined(APSIO_WITH_TLS)
+#include "tlsAcceptance.hpp"
+#include "tlsLink.hpp"
+#endif
+#include "whenReady.hpp"  // Next
+
+#include <solace/memoryView.hpp>
+#include <solace/mutableMemoryView.hpp>
+
+#include <asio/error_code.hpp>
+
+#include <memory>
+
+
+namespace apsio::impl {
+
+/// What came of receiving once.
+struct Received {
+	size_t						size{0};  //!< Of the text that was written to where it was wanted
+	Solace::MemoryView			rest{};  //!< Text that did not fit there. Valid until the next call for any connection
+	Solace::MutableMemoryView	records{};  //!< What is no whole record yet. It has to be kept, and is as short-lived
+	asio::error_code			end{};  //!< Why nothing more can be received, if so
+};
+
+
+/// What came of sending once.
+struct Sent {
+	size_t				size{0};  //!< Of the text that needs no further attention
+	Solace::MemoryView	left{};  //!< What has to go before anything else, @see Connection::sendLeft. Encrypted already
+	asio::error_code	error{};
+};
+
+
+/**
+ * Sends and receives without waiting. It never allocates, except for a handshake, and for its keys after that.
+ * What has to wait is the matter of the session.
+ */
+class Connection {
+public:
+	/// Most that is received at once, unless it goes straight to a large message.
+	static constexpr size_t ReceiveSize = 32 * 1024;
+
+	/// Most text that is sent at once by send.
+	static constexpr size_t SendSize = 64 * 1024;
+
+	/// @param isRemote Whether the client is at the other end of a network, and not a process on this host.
+	Connection(Socket&& socket, bool isRemote) noexcept
+		: _socket{Solace::mv(socket)}
+		, _isRemote{isRemote}
+	{}
+
+#if defined(APSIO_WITH_TLS)
+	/// A connection that begins with a handshake.
+	Connection(Socket&& socket, std::unique_ptr<TlsAcceptance> acceptance, std::shared_ptr<TlsWorkspace> workspace) noexcept
+		: _socket{Solace::mv(socket)}
+		, _isRemote{true}
+		, _acceptance{Solace::mv(acceptance)}
+		, _workspace{Solace::mv(workspace)}
+	{}
+
+	/// A Unix socket of a gateway, which can hand another connection over.
+	Connection(Socket&& socket, std::shared_ptr<TlsWorkspace> workspace) noexcept
+		: _socket{Solace::mv(socket)}
+		, _isRemote{false}
+		, _isOfGateway{true}
+		, _workspace{Solace::mv(workspace)}
+	{}
+#endif
+
+	NativeSocket native() const noexcept { return _socket.native(); }
+	Socket& socket() noexcept { return _socket; }
+
+	/// The Unix socket of the gateway that has handed the connection over. Not open for others.
+	Socket& gateway() noexcept { return _gateway; }
+
+	bool isRemote() const noexcept { return _isRemote; }
+
+	/// Whether establish has to be called until it is done, before anything else.
+	bool isBeginning() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return _acceptance || _isOfGateway;
+#else
+		return false;
+#endif
+	}
+
+	/// Memory that it needs besides its own, once it has begun.
+	size_t extraSize() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return isBeginning() ? sizeof(TlsLink) + sizeof(TlsIdentity) : 0;
+#else
+		return 0;
+#endif
+	}
+
+	/// Whether that is a handshake, which takes long.
+	bool isInHandshake() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return static_cast<bool>(_acceptance);
+#else
+		return false;
+#endif
+	}
+
+	/**
+	 * Agree with the client on keys, or find out what the gateway wants. The gateway can replace the socket: then this
+	 * also returns Done.
+	 * @param records Set to what has arrived after that, still encrypted. It is short-lived, as in Received.
+	 */
+	Next establish(Log const& log, Solace::MutableMemoryView& records, asio::error_code& ec);
+
+	/// Name of the account that the client's certificate was issued to. Empty without TLS, and before the handshake.
+	std::string const& user() const noexcept;
+
+#if defined(APSIO_WITH_TLS)
+	/// Whether the client would still be the same user with other settings. False before the handshake.
+	bool isAcceptedBy(TlsContext& context);
+#endif
+
+	/// Whether text can be given to the socket as it is: pipes can be sent, and other threads can send.
+	bool isDirect() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return !_link || _link->sendsInKernel();
+#else
+		return true;
+#endif
+	}
+
+	/// Whether text goes from the socket straight to where it is wanted.
+	bool isPlain() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return !_link;
+#else
+		return true;
+#endif
+	}
+
+	/**
+	 * Receive once.
+	 * @param records What was kept of a record that has arrived in part.
+	 * @param dest Where the text goes. Room for ReceiveSize bytes and a record, or else all that is missing of a message.
+	 */
+	Received receive(Solace::MemoryView records, Solace::MutableMemoryView dest, Log const& log) noexcept;
+
+	/// Go on with records that were left because there was no room.
+	Received open(Solace::MutableMemoryView records, Solace::MutableMemoryView dest, Log const& log) noexcept;
+
+	/// Send text, at most SendSize bytes.
+	Sent send(Solace::MemoryView text, Log const& log) noexcept;
+
+	/// Send what was left. @return Number of bytes that were sent.
+	size_t sendLeft(Solace::MemoryView data, asio::error_code& ec) noexcept;
+
+	/// Send as much as possible of a message, if the connection is direct. Another thread can do that. @see PipedMessage
+	asio::error_code sendMessage(PipedMessage& message) noexcept;
+
+	/// Whether an error only means that the client has left.
+	static bool isUsualEnd(asio::error_code const& ec) noexcept;
+
+private:
+	asio::error_code refuse(Log const& log, Solace::Error const& reason) const noexcept;
+
+	/// Before anything is given to the socket as it is.
+	asio::error_code prepareDirect() noexcept {
+#if defined(APSIO_WITH_TLS)
+		return _link ? _link->renewKernelKeys(_socket.native()) : asio::error_code{};
+#else
+		return {};
+#endif
+	}
+
+	Socket								_socket;
+	Socket								_gateway{};
+	bool								_isRemote;
+#if defined(APSIO_WITH_TLS)
+	bool								_isOfGateway{false};
+	std::unique_ptr<TlsAcceptance>		_acceptance{};  //!< Until the handshake is done
+	std::unique_ptr<TlsLink>			_link{};  //!< After that
+	std::shared_ptr<TlsWorkspace>		_workspace{};
+	std::unique_ptr<TlsIdentity>		_identity{};
+#endif
+};
+
+}  // namespace apsio::impl
+#endif  // APSIO_SRC_CONNECTION_HPP

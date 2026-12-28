@@ -25,25 +25,14 @@
 
 #include "apsio/server.hpp"
 
-#include "handlerStorage.hpp"  // runsOutOfMemory
-#include "log.hpp"
-#include "pipes.hpp"  // NoSigPipe
 #if defined(APSIO_WITH_TLS)
-#include "tlsConnection.hpp"
+#include "socket.hpp"
+#include "tlsLink.hpp"
 #endif
 
-#include <solace/utils.hpp>
-
-#include <asio/associated_allocator.hpp>
-#include <asio/bind_allocator.hpp>
-#include <asio/generic/stream_protocol.hpp>
-#include <asio/io_context.hpp>
-#include <asio/local/stream_protocol.hpp>
-#include <asio/post.hpp>
+#include <asio/error_code.hpp>
 
 #include <array>
-#include <cerrno>
-#include <memory>
 
 
 namespace apsio {
@@ -68,155 +57,21 @@ sendConnection(int socket, int connection, TlsSecrets const& secrets, Solace::Me
 #endif
 
 
+#if defined(APSIO_WITH_TLS)
 /**
- * A connection to a Unix socket that a gateway may use to hand a TLS connection over. If it does, this continues with
- * that one, and the keys that come with it. The Unix socket stays open: when the gateway closes it, the
+ * Take a connection that a gateway hands over. The Unix socket has to stay open: when the gateway closes it, the
  * connection ends too, so a gateway that is stopped, or whose user is not accepted any more, ends it as before.
+ * @param socket Unix socket of the gateway, which has something to receive.
+ * @param connection Stays closed if the gateway sends messages of the client instead.
+ * @param arrived Room for TlsRecord::MaxSize bytes. Set to those that have arrived, still encrypted.
  */
-struct GatewaySocket {
-#if defined(APSIO_WITH_TLS)
-	using Connection = TlsConnection;
-	using Workspace = std::shared_ptr<TlsWorkspace>;
-#else
-	/// Nothing can be handed over without TLS.
-	struct Connection {
-		asio::generic::stream_protocol::socket& next_layer() noexcept { return socket; }
+asio::error_code
+takeConnection(NativeSocket socket, Socket& connection, TlsSecrets& secrets, Solace::MutableMemoryView& arrived) noexcept;
 
-		asio::generic::stream_protocol::socket socket;
-	};
-	using Workspace = std::shared_ptr<void>;
+/// Tell the gateway that it must not use the keys any more. Nothing may be sent to the client before that.
+asio::error_code
+confirmHandOver(NativeSocket socket) noexcept;
 #endif
-
-	using next_layer_type = asio::generic::stream_protocol::socket;
-	using lowest_layer_type = next_layer_type::lowest_layer_type;
-	using executor_type = next_layer_type::executor_type;
-
-	/// @param gatewayUid The user that the gateway runs as. Others can not hand anything over.
-	GatewaySocket(asio::local::stream_protocol::socket&& connection, Solace::uint32 gatewayUid, Workspace workspace,
-				  Log log);
-
-	executor_type get_executor() noexcept { return next_layer().get_executor(); }
-
-	next_layer_type&		next_layer() noexcept { return _connection.next_layer(); }
-	lowest_layer_type&		lowest_layer() noexcept { return next_layer().lowest_layer(); }
-
-	/// The process at the other end of the Unix socket, also if it has handed another connection over.
-	Auth::Peer const& peer() const noexcept { return _peer; }
-
-	bool isGateway() const noexcept { return _isGateway; }
-
-	/// Whether this is a connection of the network, that the gateway has handed over.
-	bool isHandedOver() const noexcept { return _control.is_open(); }
-
-	/// Whether something may be sent past this object.
-	bool sendsInKernel() const noexcept {
-#if defined(APSIO_WITH_TLS)
-		return !isHandedOver() || _connection.sendsInKernel();
-#else
-		return true;
-#endif
-	}
-
-	/// Whether another thread may send while this one receives.
-	bool canSendFromThread() const noexcept { return sendsInKernel(); }
-
-	asio::error_code
-	sendFromThread(PipedMessage& message, int socket) noexcept {
-#if defined(APSIO_WITH_TLS)
-		if (isHandedOver()) {
-			return _connection.sendFromThread(message, socket);
-		}
-#endif
-		return message.sendTo(socket);
-	}
-
-	static bool isEndOfStream([[maybe_unused]] asio::error_code const& ec) noexcept {
-#if defined(APSIO_WITH_TLS)
-		return Connection::isEndOfStream(ec);
-#else
-		return false;
-#endif
-	}
-
-	/// Find out what the peer wants. The handler has to keep this object alive.
-	template <typename Handler>
-	void
-	asyncAccept(Handler&& handler) {
-		auto const allocator = asio::get_associated_allocator(handler);
-		if (!_isGateway) {
-			// The executor of a socket can stand for any other, and does not use the allocator
-			auto& iocontext = static_cast<asio::io_context&>(get_executor().context());
-			asio::post(iocontext, asio::bind_allocator(allocator, [handler = Solace::fwd<Handler>(handler)]() mutable {
-				handler(asio::error_code{});
-			}));
-			return;
-		}
-
-		next_layer().async_wait(asio::socket_base::wait_read,
-							   asio::bind_allocator(allocator, [this, handler = Solace::fwd<Handler>(handler)]
-															   (asio::error_code ec) mutable {
-			if (!ec && runsOutOfMemory([&]() { ec = takeConnection(); })) {
-				ec = asio::error::no_memory;
-			}
-			handler(ec);
-		}));
-	}
-
-	void identifyPeer() noexcept {}  // Known from the beginning
-
-	void close(asio::error_code& ec) {
-		auto const guard = NoSigPipe{};  // As with TlsSocket::close
-		next_layer().close(ec);
-		if (_control.is_open()) {
-			_control.close(ec);
-		}
-	}
-
-	template <typename Buffers, typename Handler>
-	void
-	async_read_some(Buffers const& buffers, Handler&& handler) {
-#if defined(APSIO_WITH_TLS)
-		if (isHandedOver()) {
-			_connection.async_read_some(buffers, Solace::fwd<Handler>(handler));
-			return;
-		}
-#endif
-		next_layer().async_read_some(buffers, Solace::fwd<Handler>(handler));
-	}
-
-	template <typename Buffers, typename Handler>
-	void
-	async_write_some(Buffers const& buffers, Handler&& handler) {
-#if defined(APSIO_WITH_TLS)
-		if (isHandedOver()) {
-			_connection.async_write_some(buffers, Solace::fwd<Handler>(handler));
-			return;
-		}
-#endif
-		next_layer().async_write_some(buffers, Solace::fwd<Handler>(handler));
-	}
-
-private:
-	/// Continue with the connection that was handed over, if there is one.
-	asio::error_code takeConnection();
-
-	/// End the connection when the gateway does so.
-	void watchGateway();
-
-	Connection				_connection;
-	next_layer_type			_control;  //!< The Unix socket, once another connection has taken its place
-	Auth::Peer				_peer;
-	bool					_isGateway;
-	Log						_log;
-	std::shared_ptr<void>	_lifetime{std::make_shared<char>()};
-};
-
-
-/// Stands for Unix sockets that a gateway may connect to.
-struct GatewayProtocol {
-	using acceptor = asio::local::stream_protocol::acceptor;
-	using socket = GatewaySocket;
-};
 
 }  // namespace impl
 }  // namespace apsio

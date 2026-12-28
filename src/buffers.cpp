@@ -88,31 +88,38 @@ ReservedMemory::~ReservedMemory() {
 
 	pool->_reservedSize -= _size;
 	if (!pool->_waiting.empty()) {
-		pool->postDelivery();
+		pool->_owner.wake();
 	}
 }
 
 
-BufferPool::BufferPool(asio::io_context& iocontext, MemoryManager& memoryManager)
-	: _iocontext{iocontext}
-	, _memoryManager{memoryManager}
-	, _deliveryStorage{std::make_shared<HandlerStorage>()} {}
-
-
 void
-BufferPool::take(size_type size, std::shared_ptr<Receiver> receiver) {
-	assertTrue(!receiver->_isWaiting, "BufferPool::take(): already waiting");
+BufferPool::take(size_type size, Receiver& receiver) {
+	assertTrue(!isWaiting(receiver), "BufferPool::take(): already waiting");
 
 	if (_waiting.empty()) {
 		auto maybeBuffer = tryTake(size);
 		if (maybeBuffer || _lentCount == 0) {
-			receiver->onBuffer(mv(maybeBuffer));
+			receiver.onBuffer(mv(maybeBuffer));
 			return;
 		}
 	}
 
-	receiver->_sizeWanted = size;
-	_waiting.push(mv(receiver));
+	receiver.sizeWanted = size;
+	_waiting.push(receiver);
+	_waitingCount.add();
+}
+
+
+void
+BufferPool::leave(Receiver& receiver) noexcept {
+	if (isWaiting(receiver)) {
+		_waiting.remove(receiver);
+		_waitingCount.remove();
+		if (!_waiting.empty()) {  // The next one may need less
+			_owner.wake();
+		}
+	}
 }
 
 
@@ -133,6 +140,13 @@ BufferPool::makeRoom(size_type size) noexcept {
 }
 
 
+bool
+BufferPool::allowsMoreWork(size_type size) noexcept {
+	auto const capacity = _memoryManager.capacity();
+	return ofSessions() + size <= capacity - 2 * (capacity / ShareOfOthers) && makeRoom(size);
+}
+
+
 apsio::Result<MemoryResource>
 BufferPool::allocate(size_type size) noexcept {
 	if (!makeRoom(size)) {
@@ -146,8 +160,7 @@ BufferPool::allocate(size_type size) noexcept {
 apsio::Result<ReservedMemory>
 BufferPool::reserve(size_type size) noexcept {
 	auto const capacity = _memoryManager.capacity();
-	auto const ofSessions = _memoryManager.size() - _lentSize - _idleSize + _reservedSize;
-	if (ofSessions + size > capacity - capacity / ShareOfOthers || !makeRoom(size)) {
+	if (ofSessions() + size > capacity - capacity / ShareOfOthers || !makeRoom(size)) {
 		return makeError(GenericError::NOMEM, "session");
 	}
 
@@ -215,41 +228,21 @@ BufferPool::giveBack(MemoryResource&& memory) noexcept {
 	}
 
 	if (!_waiting.empty()) {
-		postDelivery();
+		_owner.wake();
 	}
-}
-
-
-void
-BufferPool::postDelivery() noexcept {
-	if (_isDeliveryPosted) {
-		return;
-	}
-
-	_isDeliveryPosted = true;
-	postWithin(*_deliveryStorage, _iocontext, [storage = _deliveryStorage, weakPool = weak_from_this()]() {
-		if (auto const pool = weakPool.lock()) {
-			pool->_isDeliveryPosted = false;
-			pool->deliver();
-		}
-	});
 }
 
 
 void
 BufferPool::deliver() {
-	if (_waiting.empty()) {
-		return;
-	}
+	while (auto* const receiver = _waiting.front()) {
+		auto maybeBuffer = tryTake(receiver->sizeWanted);
+		if (!maybeBuffer && _lentCount > 0) {  // The next one that is given back leads here again
+			return;
+		}
 
-	auto maybeBuffer = tryTake(_waiting.front()->_sizeWanted);
-	if (!maybeBuffer && _lentCount > 0) {  // The next one that is given back leads here again
-		return;
+		_waiting.remove(*receiver);
+		_waitingCount.remove();
+		receiver->onBuffer(mv(maybeBuffer));
 	}
-
-	auto const receiver = _waiting.pop();
-	if (!_waiting.empty()) {  // There can be enough for more of them
-		postDelivery();
-	}
-	receiver->onBuffer(mv(maybeBuffer));
 }

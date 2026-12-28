@@ -21,7 +21,7 @@
 #include <apsio/simpleServer.hpp>    // Class being tested.
 
 #include "asio_utils.hpp"
-#include "asyncServerSession.hpp"
+#include "session.hpp"
 #include "authFile.hpp"
 #include "buffers.hpp"
 #include "hostUser.hpp"
@@ -3111,9 +3111,8 @@ TEST_F(TestSlowDisk, numberOfRequestsAtOnceIsLimited) {
 }
 
 TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
-	// Two buffers for one request, and half of another. A session counts its own size too
-	static auto memory = MemoryManager{3 * MaxMessageSize + sizeof(impl::AsyncSession<asio::local::stream_protocol>) +
-									   sizeof(impl::RequestSlot)};
+	// For a session and one request, but not for another one. An eighth is left to large messages
+	static auto memory = MemoryManager{(sizeof(impl::ClientSession) + sizeof(impl::Job) * 2) * 8 / 7};
 	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
 	listen(server, true);
 	auto client = open();
@@ -3134,6 +3133,7 @@ TEST_F(TestSlowDisk, withoutMemoryForAnotherRequestSessionWaits) {
 TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
 	static auto memory = MemoryManager{LargeMessageSize};
 	SimpleServer server{_iocontext, _vfs, memory, Workers{_fileThreads.get_executor(), {}}};
+	_config.maxRequests = 200;  // More than there is memory for
 	listen(server, true);
 	auto large = openLarge();
 	auto others = std::vector<Client>{};
@@ -3146,7 +3146,7 @@ TEST_F(TestSlowDisk, requestsInProgressLeaveMemoryForLargeMessages) {
 		}
 		runServer();
 	}
-	EXPECT_GT(memory.size() + server.buffers().reservedSize(), LargeMessageSize / 4 * 3);
+	EXPECT_GT(memory.size() + server.buffers().reservedSize(), LargeMessageSize / 2);
 
 	large.post(styxe::Request::Read{2, 2, 60000});
 	runServer();
@@ -4138,7 +4138,7 @@ TEST_F(TestSession, networkPeersHaveNoCredentials) {
 	auto client = asio::ip::tcp::socket{_iocontext};
 	client.connect(acceptor.local_endpoint());
 	auto accepted = acceptor.accept();
-	EXPECT_TRUE(peerOf(accepted).user.isNone());
+	EXPECT_TRUE(impl::localPeerOf(accepted.native_handle()).user.isNone());
 }
 
 

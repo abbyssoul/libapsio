@@ -21,13 +21,13 @@
 #ifndef APSIO_SRC_TLSSOCKET_HPP
 #define APSIO_SRC_TLSSOCKET_HPP
 
-#include "tls.hpp"
+#include "tlsAcceptance.hpp"
 #include "tlsConnection.hpp"
-#include "tlsHandshake.hpp"
 
 #include <asio/ip/tcp.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 
@@ -39,7 +39,7 @@ struct TlsSocket final : public TlsConnection {
 	TlsSocket(asio::ip::tcp::socket&& connection, std::shared_ptr<TlsContext> context,
 			  std::shared_ptr<TlsWorkspace> workspace)
 		: TlsConnection{Solace::mv(connection), Solace::mv(workspace), context->log()}
-		, _context{Solace::mv(context)}
+		, _acceptance{std::in_place, Solace::mv(context)}
 	{}
 
 	/// Prove who this server is, and verify the client.
@@ -70,18 +70,9 @@ private:
 	/// Go on without OpenSSL.
 	asio::error_code establish() noexcept;
 
-	std::shared_ptr<TlsContext>		_context;  //!< Until the handshake is done
-	std::unique_ptr<TlsHandshake>	_handshake{};
-	TlsHandshake::State				_state{TlsHandshake::State::Going};
+	std::optional<TlsAcceptance>	_acceptance;  //!< Until the handshake is done
 	bool							_usesKernel{false};
 	TlsIdentity						_identity{};
-};
-
-
-/// Stands for TLS over TCP where a protocol of Asio is expected.
-struct TlsProtocol {
-	using acceptor = asio::ip::tcp::acceptor;
-	using socket = TlsSocket;
 };
 
 }  // namespace impl

@@ -18,10 +18,16 @@
 #define APSIO_SRC_ASYNCCONNECTIONLISTENER_HPP
 
 
-#include "asyncServerSession.hpp"
+#include "asio_utils.hpp"
 #include "apsio/server.hpp"
 #include "handlerStorage.hpp"
+#include "levels.hpp"
+#include "session.hpp"
+#include "socket.hpp"
+#include "socketPeer.hpp"
 
+#include <asio/ip/tcp.hpp>
+#include <asio/local/stream_protocol.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>  // std::min
@@ -31,6 +37,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 
@@ -126,17 +133,7 @@ constexpr int KeepAliveCount = 6;
  * Send small messages at once instead of waiting for more: a client may wait for them before it sends anything. And
  * notice clients that are gone without a word, such as after a power cut: nothing else would ever end their sessions.
  */
-void prepareConnection(asio::ip::tcp::socket& connection) noexcept;
-inline void prepareConnection(asio::local::stream_protocol::socket&) noexcept {}
-
-
-/// Have the system forget a connection when it is closed, with all data that is on its way.
-template <typename Socket>
-void
-resetOnClose(Socket& socket) noexcept {
-	asio::error_code ignored;
-	socket.set_option(asio::socket_base::linger{true, 0}, ignored);
-}
+void prepareRemoteConnection(NativeSocket connection) noexcept;
 
 
 /**
@@ -222,17 +219,26 @@ private:
 };
 
 
-/// How a listener makes the connection of a session from one that it accepted. Here they are the same.
-template<typename ProtocolType>
+/// How a listener begins the session of a connection that it has accepted. Here a client is served as it is.
+template <typename ProtocolType>
 struct Transport {
-	using Accepted = typename ProtocolType::socket;
-	using SessionType = AsyncSession<ProtocolType>;
+	using SessionType = ClientSession;
+	using ConfigPtr = std::shared_ptr<Server::BaseConfig const>;
 
 	Result<std::shared_ptr<SessionType>>
-	spawn(Accepted&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
-		  Server::BaseConfig const& config, std::shared_ptr<void> connectionToken) {
-		return spawnSession<ProtocolType>(Solace::mv(connection), server, Solace::mv(authPolicy), observer, config,
-										  Solace::mv(connectionToken));
+	spawn(Socket&& connection, Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer,
+		  ConfigPtr config, std::shared_ptr<void> connectionToken) {
+		constexpr auto IsRemote = std::is_same_v<ProtocolType, asio::ip::tcp>;
+		auto peer = Auth::Peer{};
+		if constexpr (IsRemote) {
+			prepareRemoteConnection(connection.native());
+			Log{server.log()}.info("Remote connection from: '{}'", PeerName{connection.native()}.view());
+		} else {
+			logLocalConnection(Log{server.log()}, connection.native());
+			peer = localPeerOf(connection.native());
+		}
+		return ClientSession::make(Connection{Solace::mv(connection), IsRemote}, peer, server, Solace::mv(authPolicy),
+								   observer, Solace::mv(config), Solace::mv(connectionToken));
 	}
 
 	/// Read the settings again and apply them to sessions.
@@ -249,7 +255,6 @@ struct AsyncServer final :
 		public AsyncServerBase
 {
 	using Acceptor = typename ProtocolType::acceptor;
-	using Accepted = typename Transport<ProtocolType>::Accepted;
 	using SessionType = typename Transport<ProtocolType>::SessionType;
 
 	// Non copy-constructable
@@ -259,7 +264,7 @@ struct AsyncServer final :
 	AsyncServer(Server& server, std::shared_ptr<Auth::Policy> authPolicy, Observer& observer, Server::BaseConfig config,
 				Transport<ProtocolType>&& transport)
 		: AsyncServerBase{server, Solace::mv(authPolicy), observer}
-		, _config{Solace::mv(config)}
+		, _config{std::make_shared<Server::BaseConfig const>(Solace::mv(config))}
 		, _transport{Solace::mv(transport)}
 		, _acceptor{_server.iocontext()}
 		, _retryTimer{_server.iocontext()}
@@ -327,11 +332,11 @@ struct AsyncServer final :
 protected:
 
 	asio::error_code openAcceptor(Solace::DialString const& ds) {
-		if (_config.inheritedSocket) {
-			return adoptSocket(_acceptor, *_config.inheritedSocket);
+		if (_config->inheritedSocket) {
+			return adoptSocket(_acceptor, *_config->inheritedSocket);
 		}
 
-		auto startResult = startAcceptor(_acceptor, ds, _config.backlog);
+		auto startResult = startAcceptor(_acceptor, ds, _config->backlog);
 		if (!startResult) {
 			return startResult.getError();
 		}
@@ -345,30 +350,20 @@ protected:
 	 * connect any more.
 	 */
 	void doAccept() {
-#ifdef _WIN32
-		auto const accept = [this]() {
-			_acceptor.async_accept([self = shared_from_this(), this](asio::error_code const& ec, Accepted&& peer) {
-				onAccepted(ec, [&peer](asio::error_code&) { return Solace::mv(peer); });
-			});
-		};
-#else
-		// Asio's async_accept registers the connection before it calls the handler. If there is no memory for that, it
-		// destroys the handler instead, and throws
+		// Asio's async_accept registers the connection too. That takes memory for something that nobody uses
 		auto const accept = [this]() {
 			_acceptor.async_wait(asio::socket_base::wait_read, within(_acceptStorage, [self = shared_from_this(), this]
 																	  (asio::error_code const& ec) {
-				onAccepted(ec, [this](asio::error_code& error) { return Accepted{_acceptor.accept(error)}; });
+				onAccepted(ec);
 			}));
 		};
-#endif
 		if (runsOutOfMemory(accept)) {
 			retryAccept();
 		}
 	}
 
-	/// Begin a session, and wait for the next one. @param takePeer Gets the connection, or sets an error.
-	template <typename TakePeer>
-	void onAccepted(asio::error_code ec, TakePeer&& takePeer) {
+	/// Begin a session, and wait for the next one.
+	void onAccepted(asio::error_code ec) {
 		if (!_acceptor.is_open()) {  // Terminated: the server and the observer may be gone
 			return;
 		}
@@ -378,7 +373,7 @@ protected:
 				return;
 			}
 
-			auto peer = takePeer(ec);
+			auto peer = acceptConnection(_acceptor.native_handle(), ec);
 			if (!ec) {
 				_retryDelay = MinRetryDelay;
 				startSession(Solace::mv(peer));
@@ -389,7 +384,7 @@ protected:
 		}
 
 		// The peer has left already
-		auto const isGone = (ec == asio::error::would_block || ec == asio::error::try_again);
+		auto const isGone = isBusy(ec);
 		if (ec && !isGone) {
 			count(isWithoutMemory ? ClientEvent::NoMemory : ClientEvent::AcceptFailed);
 			report(fromAsioError(ec));
@@ -436,20 +431,19 @@ protected:
 	}
 
 	/// @throws std::bad_alloc if there is no memory for it. Then the peer is dropped.
-	void startSession(Accepted&& peer) {
+	void startSession(Socket&& peer) {
 		if (_server.refusesClients()) {  // Not logged: there can be very many, and the application knows
 			count(ClientEvent::RefusedBusy);
-			resetOnClose(peer);
+			peer.resetOnClose();
 			return;
 		}
 
-		if (_sessions->size() >= _config.maxConnections) {  // The peer is dropped: its connection closes
+		if (_sessions->size() >= _config->maxConnections) {  // The peer is dropped: its connection closes
 			count(ClientEvent::RefusedFull);
 			report(makeError(Solace::SystemErrors::USERS, "listen: too many connections"));
 			return;
 		}
 
-		prepareConnection(peer);
 		auto entry = std::make_shared<typename SessionList<SessionType>::Entry>(_sessions);
 		auto session = _transport.spawn(Solace::mv(peer), server(), authPolicy(), observer(), _config, entry);
 		if (!session) {
@@ -480,7 +474,7 @@ private:
 	static constexpr Delay MaxRetryDelay{1000};
 
 	/// Network connection acceptor
-	Server::BaseConfig			_config;
+	std::shared_ptr<Server::BaseConfig const>	_config;  //!< Shared with the sessions
 	Transport<ProtocolType>		_transport;
 	Acceptor			        _acceptor;
 	SocketFile					_socketFile;

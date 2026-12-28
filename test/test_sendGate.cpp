@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <vector>
 
 
@@ -33,7 +34,7 @@ using namespace apsio::impl;
 namespace /*anonymous*/ {
 
 struct FakeSender final : public SendGate::Sender {
-	void onSendTurn() override {
+	void onSendTurn() noexcept override {
 		turns += 1;
 		if (gateToLeave) {
 			gateToLeave->leave(*this);
@@ -48,13 +49,26 @@ struct FakeSender final : public SendGate::Sender {
 };
 
 
-struct TestSendGate : public ::testing::Test {
+struct TestSendGate : public ::testing::Test, public TurnHost::Runner {
+	TestSendGate() { _host.setRunner(this); }
+
+	void onTurn() override {
+		if (!_gate) {
+			return;
+		}
+
+		_gate->deliver();
+		if (auto const look = _gate->nextLook()) {
+			_host.wakeAt(*look);
+		}
+	}
+
 	/// Senders that have asked for a turn. The first MaxTurns get one.
 	std::vector<std::shared_ptr<FakeSender>> enter(size_t count) {
 		std::vector<std::shared_ptr<FakeSender>> senders;
 		for (size_t i = 0; i < count; ++i) {
 			senders.push_back(std::make_shared<FakeSender>());
-			_gate->enter(senders.back());
+			_gate->enter(*senders.back());
 		}
 		return senders;
 	}
@@ -65,7 +79,8 @@ struct TestSendGate : public ::testing::Test {
 	}
 
 	asio::io_context			_iocontext;
-	std::shared_ptr<SendGate>	_gate{std::make_shared<SendGate>(_iocontext)};
+	TurnHost					_host{_iocontext};
+	std::optional<SendGate>		_gate{std::in_place, _host};
 };
 
 constexpr auto AWhile = std::chrono::milliseconds{20};
@@ -76,7 +91,7 @@ constexpr auto AWhile = std::chrono::milliseconds{20};
 TEST_F(TestSendGate, aTurnLastsUntilAllHasArrived) {
 	auto const senders = enter(SendGate::MaxTurns);
 	auto const late = std::make_shared<FakeSender>();
-	EXPECT_FALSE(_gate->enter(late));
+	EXPECT_FALSE(_gate->enter(*late));
 
 	senders[3]->isReceived = true;  // Of what was written so far
 	runFor(AWhile);
@@ -101,7 +116,8 @@ TEST_F(TestSendGate, turnsThatAreOverAreFoundWithoutWaiting) {
 	}
 	EXPECT_EQ(SendGate::MaxTurns, _gate->turnCount());
 	runFor(AWhile);
-	EXPECT_TRUE(_gate->enter(std::make_shared<FakeSender>()));
+	auto late = FakeSender{};
+	EXPECT_TRUE(_gate->enter(late));
 }
 
 TEST_F(TestSendGate, whatArrivesAtOnceEndsTheTurn) {
@@ -130,12 +146,12 @@ TEST_F(TestSendGate, slowClientsDoNotKeepOthersWaiting) {
 
 TEST_F(TestSendGate, whoGoesOnSendingKeepsTheTurnUnlessOthersWait) {
 	auto const senders = enter(SendGate::MaxTurns);
-	EXPECT_TRUE(_gate->enter(senders[0]));
+	EXPECT_TRUE(_gate->enter(*senders[0]));
 	EXPECT_EQ(SendGate::MaxTurns, _gate->turnCount());
 
 	auto const late = std::make_shared<FakeSender>();
-	EXPECT_FALSE(_gate->enter(late));
-	EXPECT_FALSE(_gate->enter(senders[0]));
+	EXPECT_FALSE(_gate->enter(*late));
+	EXPECT_FALSE(_gate->enter(*senders[0]));
 	runFor(AWhile);
 	EXPECT_EQ(1, late->turns);
 	EXPECT_EQ(0, senders[0]->turns);
@@ -149,24 +165,24 @@ TEST_F(TestSendGate, sendersThatHaveEndedAreSkipped) {
 	auto const owners = enter(SendGate::MaxTurns);
 	auto const ended = enter(3 * SendGate::MaxTurns);
 	for (auto const& sender : ended) {
-		sender->gateToLeave = _gate.get();
+		sender->gateToLeave = &*_gate;
 	}
 	auto const last = std::make_shared<FakeSender>();
-	_gate->enter(last);
+	_gate->enter(*last);
 	_gate->leave(*owners[0]);
 	runFor(AWhile);
 	EXPECT_EQ(1, last->turns);
 	EXPECT_EQ(1, ended.back()->turns);
 }
 
-TEST_F(TestSendGate, destroyedSendersHaveNoTurn) {
-	enter(SendGate::MaxTurns);
-	auto const late = std::make_shared<FakeSender>();
-	if (!_gate->enter(late)) {
-		runFor(AWhile);
-		EXPECT_EQ(1, late->turns);
-	}
-	EXPECT_EQ(1U, _gate->turnCount());
+TEST_F(TestSendGate, whoLeavesWhileWaitingGetsNoTurn) {
+	auto const senders = enter(SendGate::MaxTurns + 2);
+	_gate->leave(*senders[SendGate::MaxTurns]);
+	EXPECT_EQ(1U, _gate->takeWaiting().now);
+	_gate->leave(*senders[0]);
+	runFor(AWhile);
+	EXPECT_EQ(0, senders[SendGate::MaxTurns]->turns);
+	EXPECT_EQ(1, senders[SendGate::MaxTurns + 1]->turns);
 }
 
 TEST_F(TestSendGate, nothingKeepsTheContextBusy) {
@@ -180,9 +196,7 @@ TEST_F(TestSendGate, nothingKeepsTheContextBusy) {
 
 TEST_F(TestSendGate, canGoWhileSendersWait) {
 	auto const waiting = enter(SendGate::MaxTurns + 100).back();
-	EXPECT_EQ(2, waiting.use_count());
 	_gate.reset();
-	EXPECT_EQ(1, waiting.use_count());
 	runFor(AWhile);
 	EXPECT_EQ(0, waiting->turns);
 }

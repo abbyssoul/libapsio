@@ -21,17 +21,16 @@
 #ifndef APSIO_SRC_SENDGATE_HPP
 #define APSIO_SRC_SENDGATE_HPP
 
-#include "handlerStorage.hpp"
-#include "waitQueue.hpp"
+#include "intrusiveList.hpp"
+#include "levels.hpp"
+#include "turnHost.hpp"  // Wakeable
 
 #include <solace/types.hpp>
 
-#include <asio/io_context.hpp>
-#include <asio/steady_timer.hpp>
 
 #include <array>
 #include <chrono>
-#include <memory>
+#include <optional>
 
 
 namespace apsio {
@@ -48,29 +47,24 @@ namespace impl {
  *
  * To wait takes no memory and can not fail. It is used by the thread of the server only.
  */
-struct SendGate : public std::enable_shared_from_this<SendGate> {
+struct SendGate {
 	using Clock = std::chrono::steady_clock;
 
-	/// A session with a large response.
-	struct Sender {
-		/// Begin to send. The sender can have ended since it asked: then it has to leave.
-		virtual void onSendTurn() = 0;
+	/// A session with a large response. If it ends before it leaves, it has to do that.
+	struct Sender : public ListHook<SendGate> {
+		/// Begin to send.
+		virtual void onSendTurn() noexcept = 0;
 
 		/// Whether the peer has received nearly all that was written. If that is not known, this is true.
 		virtual bool hasArrived() noexcept = 0;
 
 	protected:
-		virtual ~Sender() = default;
+		~Sender() = default;
 
-	private:
-		friend struct SendGate;
-		friend struct WaitQueue<Sender>;
-
+	public:
 		static constexpr int NoTurn = -1;
 
-		std::shared_ptr<Sender>	_nextWaiting{};
-		int						_turn{NoTurn};
-		bool					_isWaiting{false};
+		int		turn{NoTurn};  //!< For the gate only
 	};
 
 	/// Most turns at a time. The first packets of each, about 10, fit into a queue of 1000: the smallest that is common.
@@ -82,7 +76,10 @@ struct SendGate : public std::enable_shared_from_this<SendGate> {
 	/// How often to look for turns that are over while somebody waits.
 	static constexpr std::chrono::microseconds PollInterval{1000};
 
-	explicit SendGate(asio::io_context& iocontext);
+	/// @param owner Woken when a turn has ended while somebody waits: then it has to call deliver.
+	explicit SendGate(Wakeable& owner) noexcept
+		: _owner{owner}
+	{}
 	~SendGate() = default;
 
 	SendGate(SendGate const&) = delete;
@@ -90,59 +87,49 @@ struct SendGate : public std::enable_shared_from_this<SendGate> {
 
 	/**
 	 * Ask for a turn to send one response.
-	 * @param sender It must not wait for a turn already. This keeps it alive while it waits.
+	 * @param sender It must not wait for a turn already.
 	 * @return True if it can send now. Otherwise its onSendTurn is called later on.
 	 */
-	bool enter(std::shared_ptr<Sender> sender) noexcept;
+	bool enter(Sender& sender) noexcept;
+
+	bool isWaiting(Sender const& sender) const noexcept { return _waiting.contains(sender); }
 
 	/// The response was written to the socket. Without a turn, this does nothing, as does leave.
 	void onWritten(Sender& sender) noexcept;
 
-	/// End the turn of a sender that will not send any more.
+	/// End the turn of a sender that will not send any more, or does not want to wait.
 	void leave(Sender& sender) noexcept;
+
+	/// Give turns to those who wait, as far as there are any.
+	void deliver() noexcept;
+
+	/// When to call deliver next even if nothing wakes the owner. Nothing if nobody waits.
+	std::optional<Clock::time_point> nextLook() const noexcept;
 
 	size_t turnCount() const noexcept;
 
 	/// Number of sessions that wait for a turn. @see LevelCounter::take
-	Level takeWaiting() noexcept { return _waiting.takeSize(); }
+	Level takeWaiting() noexcept { return _waitingCount.take(); }
 
 private:
 	struct Turn {
-		std::weak_ptr<Sender>	sender{};
-		Clock::time_point		since{};
-		bool					isWritten{false};
+		Sender*				sender{nullptr};
+		Clock::time_point	since{};
+		bool				isWritten{false};
 	};
 
-	void begin(std::shared_ptr<Sender> const& sender) noexcept;
+	void begin(Sender& sender) noexcept;
 	void end(Sender& sender) noexcept;
 
 	/// End the turns that are over, unless somebody has looked a moment ago.
 	void endFinished() noexcept;
 
-	/// Give turns to those who wait, as far as there are any.
-	void deliver();
-
-	/// Deliver, but not at once: whoever ends a turn is in the middle of something.
-	void postDelivery() noexcept;
-
-	/// Deliver after a while.
-	void deliverLater() noexcept;
-
-	/// Memory for handlers, which can outlive this object.
-	struct Storage {
-		HandlerStorage		delivery;
-		OperationStorage	timer;
-	};
-
-	asio::io_context&			_iocontext;
-	asio::steady_timer			_timer;
-	std::array<Turn, MaxTurns>	_turns{};
-	Solace::uint64				_free{~Solace::uint64{0}};  //!< A bit for each turn
-	Clock::time_point			_checkedAt{};
-	WaitQueue<Sender>			_waiting{};
-	std::shared_ptr<Storage>	_storage;
-	bool						_isDeliveryPosted{false};
-	bool						_isTimerSet{false};
+	Wakeable&						_owner;
+	std::array<Turn, MaxTurns>		_turns{};
+	Solace::uint64					_free{~Solace::uint64{0}};  //!< A bit for each turn
+	Clock::time_point				_checkedAt{};
+	IntrusiveList<Sender, SendGate>	_waiting{};
+	LevelCounter					_waitingCount{};
 
 	static_assert(MaxTurns == 64, "there is a bit for each turn");
 };

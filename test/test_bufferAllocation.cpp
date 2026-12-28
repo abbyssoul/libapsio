@@ -13,7 +13,8 @@
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
  */
-#include "asyncServerSession.hpp"
+#include "buffers.hpp"
+#include "job.hpp"
 #include "buffers.hpp"
 #include "failAllocation.hpp"
 #include "sendGate.hpp"
@@ -64,11 +65,11 @@ runsWithoutAllocation(FileWork::Reply reply, bool abandon) {
 	} else if (reply == FileWork::Reply::Write) {
 		work.data = Solace::wrapMemory(data);
 	}
-	auto slot = apsio::impl::RequestSlot{{}, {}};
-	slot.work.emplace(Solace::mv(work));
-	auto	   outcome	= Solace::mv(*slot.work).run(abandon);
+	auto job = apsio::impl::Job{};
+	job.work.emplace(Solace::mv(work));
+	auto	   outcome	= Solace::mv(*job.work).run(abandon);
 	auto const released = observer.expired();
-	slot.release();
+	job.work.reset();
 	failAllocation = false;
 
 	auto const expected = reply == FileWork::Reply::FSync ? 0U : 7U;
@@ -103,6 +104,22 @@ private:
 };
 
 
+/// Does what a shard does in each turn.
+template <typename Deliver>
+struct Turns final : apsio::impl::TurnHost::Runner {
+	Turns(apsio::impl::TurnHost& host, Deliver&& deliver) noexcept
+		: _deliver{Solace::mv(deliver)}
+	{
+		host.setRunner(this);
+	}
+
+	void onTurn() override { _deliver(); }
+
+private:
+	Deliver _deliver;
+};
+
+
 /// Everyone who waits has to get an answer, once and in order, although nothing can be allocated from the first wait
 /// on.
 bool
@@ -111,12 +128,15 @@ servesWithoutAllocation(bool isWarm) {
 
 	asio::io_context	  io;
 	Solace::MemoryManager memory{BufferPool::SizeStep};
-	auto const			  pool = std::make_shared<BufferPool>(io, memory);
+	apsio::impl::TurnHost host{io};
+	auto const			  pool = std::make_shared<BufferPool>(host, memory);
+	[[maybe_unused]] auto const turns = Turns{host, [&]() { pool->deliver(); }};
 	std::size_t			  next = 0;
 
 	if (isWarm) {  // The pool has kept a buffer before, so it has space to do that again
 		auto dropped = std::size_t{0};
-		pool->take(1, std::make_shared<Receiver>(0, dropped));
+		auto receiver = Receiver{0, dropped};
+		pool->take(1, receiver);
 	}
 
 	std::vector<std::shared_ptr<Receiver>> receivers;
@@ -125,11 +145,11 @@ servesWithoutAllocation(bool isWarm) {
 	}
 	auto& owner = *receivers.front();
 	owner.keeps = true;
-	pool->take(1, receivers.front());
+	pool->take(1, owner);
 
 	failAllocation = true;
 	for (std::size_t i = 1; i < receivers.size(); ++i) {
-		pool->take(1, receivers[i]);
+		pool->take(1, *receivers[i]);
 	}
 	auto const isEarly = (next != 1);
 	owner.held.giveBack();
@@ -138,42 +158,18 @@ servesWithoutAllocation(bool isWarm) {
 
 	// Without space to keep the buffer it is freed, and there is no memory for another: then the answer is an error
 	return !isEarly && pool->lentCount() == 0 && std::ranges::all_of(receivers, [&](auto const& receiver) noexcept {
-		return receiver->calls == 1 && receiver->isInOrder && receiver.use_count() == 1 &&
+		return receiver->calls == 1 && receiver->isInOrder &&
 			   (receiver->isServed || !isWarm);
 	});
 }
 
 
-/// Sessions that wait are released one after the other, not by recursion, which could exhaust the stack.
-bool
-dropsLongQueue() {
-	using apsio::impl::BufferPool;
-
-	asio::io_context	  io;
-	Solace::MemoryManager memory{BufferPool::SizeStep};
-	auto				  pool	= std::make_shared<BufferPool>(io, memory);
-	std::size_t			  next	= 0;
-	auto const			  owner = std::make_shared<Receiver>(0, next);
-	owner->keeps				= true;
-	pool->take(1, owner);
-
-	auto last = std::weak_ptr<Receiver>{};
-	for (std::size_t i = 1; i <= 1000 * 1000; ++i) {
-		auto receiver = std::make_shared<Receiver>(i, next);
-		last		  = receiver;
-		pool->take(1, Solace::mv(receiver));
-	}
-
-	auto const wasKept = !last.expired();
-	pool.reset();
-	return wasKept && last.expired() && next == 1;
-}
 
 struct Sender final : apsio::impl::SendGate::Sender {
 	explicit Sender(apsio::impl::SendGate& gate) noexcept
 		: _gate{gate} {}
 
-	void onSendTurn() override {
+	void onSendTurn() noexcept override {
 		++turns;
 		_gate.leave(*this);
 	}
@@ -193,24 +189,31 @@ sendsWithoutAllocation() {
 	using apsio::impl::SendGate;
 
 	asio::io_context	 io;
-	auto const			 gate = std::make_shared<SendGate>(io);
+	apsio::impl::TurnHost host{io};
+	SendGate			 gate{host};
+	[[maybe_unused]] auto const turns = Turns{host, [&]() {
+		gate.deliver();
+		if (auto const look = gate.nextLook()) {
+			host.wakeAt(*look);
+		}
+	}};
 	std::vector<std::shared_ptr<Sender>> senders;
 	for (std::size_t i = 0; i < 1000; ++i) {
-		senders.push_back(std::make_shared<Sender>(*gate));
+		senders.push_back(std::make_shared<Sender>(gate));
 	}
 
 	failAllocation = true;
 	for (auto const& sender : senders) {
-		gate->enter(sender);
+		gate.enter(*sender);
 	}
-	gate->leave(*senders.front());
+	gate.leave(*senders.front());
 	io.run();
 	failAllocation = false;
 
 	auto const hasTurnFrom = senders.begin() + static_cast<std::ptrdiff_t>(SendGate::MaxTurns);
 	return std::all_of(senders.begin(), hasTurnFrom, [](auto const& sender) { return sender->turns == 0; }) &&
 		   std::all_of(hasTurnFrom, senders.end(), [](auto const& sender) {
-			   return sender->turns == 1 && sender.use_count() == 1;
+			   return sender->turns == 1;
 		   });
 }
 
@@ -225,7 +228,7 @@ main() {
 		}
 	}
 
-	auto const isPassed = servesWithoutAllocation(true) && servesWithoutAllocation(false) && dropsLongQueue() &&
+	auto const isPassed = servesWithoutAllocation(true) && servesWithoutAllocation(false) &&
 						  sendsWithoutAllocation();
 
 	return isPassed ? EXIT_SUCCESS : EXIT_FAILURE;
