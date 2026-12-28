@@ -41,7 +41,8 @@ void
 apsio::impl::logLocalConnection(Log const& log, asio::detail::socket_type socket) {
 	auto address = asio::local::stream_protocol::endpoint{};
 	auto size = static_cast<socklen_t>(address.capacity());
-	if (::getpeername(socket, address.data(), &size) == 0 && size <= address.capacity()) {  // It may be gone already
+	auto const isKnown = ::getpeername(socket, address.data(), &size) == 0;  // It may be gone already
+	if (isKnown && static_cast<size_t>(size) <= address.capacity()) {
 		address.resize(size);
 	}
 	log.info("Local connection from: '{}'", address.path());

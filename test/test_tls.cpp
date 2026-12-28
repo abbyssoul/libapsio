@@ -1020,7 +1020,15 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 	EXPECT_EQ(GetParam().isKernel, _apsio.pipes().idleCount() > 0);
 }
 
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define APSIO_HAS_OTHER_HEAP
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define APSIO_HAS_OTHER_HEAP
+#endif
+#endif
+
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33) && !defined(APSIO_HAS_OTHER_HEAP)
 /// The limit of memory means little if sessions take more than is counted
 TEST_P(TestTlsFiles, memoryOfSessionsIsCounted) {
 	constexpr auto ClientCount = size_t{30};

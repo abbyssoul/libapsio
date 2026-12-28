@@ -172,7 +172,7 @@ Connection::receive([[maybe_unused]] MemoryView records,
 
 		// All of a large message with its records, but little more, as that would have to be kept
 		auto const limit = dest.size() + (dest.size() / TlsRecord::MaxTextSize + 2) * TlsRecord::Overhead;
-		auto const end = std::min<size_t>(std::max(TlsRecord::MaxSize, limit), scratch.size());
+		auto const end = std::min<size_t>(std::max<size_t>(TlsRecord::MaxSize, limit), scratch.size());
 		asio::error_code ec;
 		auto const size = _socket.receive(scratch.slice(records.size(), end), ec);
 		auto received = open(scratch.slice(0, records.size() + size), dest, log);

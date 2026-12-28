@@ -22,8 +22,10 @@
 #include <cstring>  // memchr, memcpy
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <grp.h>  // getgrgid_r
 #include <pwd.h>  // getpwnam_r, getpwuid_r
+#include <unistd.h>
 #endif
 
 
@@ -109,6 +111,14 @@ apsio::impl::findAccount(StringView name) noexcept {
 		return Solace::makeSystemError(error, "account");
 	}
 	if (error != 0 || found != &account) {  // There is no such account, or its record is too big
+		// Or one of several sources had no descriptor to look with, and the next one has replaced that error
+		auto const descriptor = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+		if (descriptor < 0 && isTemporary(errno)) {
+			return Solace::makeSystemError(errno, "account");
+		}
+		if (descriptor >= 0) {
+			::close(descriptor);
+		}
 		return makeError(GenericError::NOENT, "account");
 	}
 

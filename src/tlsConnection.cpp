@@ -148,7 +148,8 @@ TlsConnection::read(asio::mutable_buffer buffer, size_t& size, asio::error_code&
 			std::memmove(scratch.dataAddress(), arrived.dataAddress(), arrived.size());
 		}
 		auto const room = dest.size() - size;
-		auto const limit = std::max(TlsRecord::MaxSize, room + (room / TlsRecord::MaxTextSize + 2) * TlsRecord::Overhead);
+		auto const limit = std::max<size_t>(
+				TlsRecord::MaxSize, room + (room / TlsRecord::MaxTextSize + 2) * TlsRecord::Overhead);
 		asio::error_code failure;
 		auto const added =
 			receiveSome(_socket.native_handle(), scratch.slice(arrived.size(), std::min<size_t>(limit, scratch.size())),

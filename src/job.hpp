@@ -80,7 +80,7 @@ struct Job : public ListHook<ClientSession> {
 	PipedMessage					message{};  //!< What is left of the response otherwise
 
 	std::optional<FileWork>			work{};
-	FileWork::Outcome				outcome{Solace::types::okTag, 0};
+	FileWork::Outcome				outcome{Solace::types::okTag, Solace::uint64{0}};
 	std::atomic<bool>				isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	asio::error_code				sendError{};
 
