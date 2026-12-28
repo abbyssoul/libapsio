@@ -323,6 +323,7 @@ namespace apsio::impl {
 /// Unix sockets, where a gateway can hand over connections of clients.
 struct GatewayProtocol {
 	static constexpr bool IsLocal = true;
+	static constexpr bool ShakesHands = false;
 };
 
 
@@ -362,6 +363,7 @@ namespace apsio::impl {
 
 struct TlsProtocol {
 	static constexpr bool IsLocal = false;
+	static constexpr bool ShakesHands = true;
 };
 
 
@@ -418,6 +420,7 @@ struct Transport<TlsProtocol> {
 /// Stands for TLS connections that are passed to other servers.
 struct ForwardedTlsProtocol {
 	static constexpr bool IsLocal = false;
+	static constexpr bool ShakesHands = true;
 };
 
 

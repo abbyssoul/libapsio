@@ -25,6 +25,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -142,6 +143,26 @@ apsio::impl::sendSome(NativeSocket socket, MemoryView data, asio::error_code& ec
 	auto const size = callSystem([&]() { return ::send(socket, bytes, sizeOf(data.size()), Flags); }, ec);
 
 	return size > 0 ? static_cast<size_t>(size) : 0;
+}
+
+
+bool
+apsio::impl::hasArrived(NativeSocket socket) noexcept {
+	auto ec = asio::error_code{};
+	char first;
+	callSystem([&]() { return ::recv(socket, &first, 1, MSG_PEEK); }, ec);
+	return !isBusy(ec);
+}
+
+
+bool
+apsio::impl::hasPeerLeft([[maybe_unused]] NativeSocket socket) noexcept {
+#if defined(__linux__)
+	auto state = pollfd{socket, POLLRDHUP, 0};
+	return ::poll(&state, 1, 0) > 0;
+#else
+	return false;
+#endif
 }
 
 

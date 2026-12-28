@@ -26,6 +26,7 @@
 #include "buffers.hpp"
 #include "clock.hpp"
 #include "connection.hpp"
+#include "handshakeGate.hpp"
 #include "job.hpp"
 #include "reactor.hpp"
 #include "sendGate.hpp"
@@ -150,6 +151,7 @@ public:
 	Clock& clock() noexcept { return _clock; }
 	BufferPool& buffers() noexcept { return _buffers; }
 	SendGate& gate() noexcept { return _gate; }
+	HandshakeGate& handshakes() noexcept { return _handshakes; }
 
 	/// For the next request that is not answered at once, or nullptr.
 	std::unique_ptr<Job>& spareJob() noexcept { return _spareJob; }
@@ -195,6 +197,7 @@ private:
 	std::shared_ptr<Inbox>				_inbox;
 	std::unique_ptr<Reactor>			_reactor{};
 	Clock								_clock;
+	HandshakeGate						_handshakes;
 	TimePoint							_now;
 
 	std::vector<std::unique_ptr<Chunk>>	_chunks{};

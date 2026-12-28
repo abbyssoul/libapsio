@@ -216,12 +216,14 @@ private:
 /// Unix sockets.
 struct LocalProtocol {
 	static constexpr bool IsLocal = true;
+	static constexpr bool ShakesHands = false;
 };
 
 
 /// TCP without protection.
 struct TcpProtocol {
 	static constexpr bool IsLocal = false;
+	static constexpr bool ShakesHands = false;
 };
 
 
@@ -338,6 +340,14 @@ public:
 			return;
 		}
 
+		if constexpr (ProtocolType::ShakesHands) {
+			if (_shard->handshakes().isFull()) {	 // Those who are not accepted yet lose no time
+				stopWaiting();
+				_shard->clock().set(*this, _shard->now() + PauseDelay);
+				return;
+			}
+		}
+
 		// One in each turn. With 16, many more handshakes were begun at once, and OpenSSL needs 70 KiB for each. Most of
 		// that is not given back to the system: 4,000 clients took twice as much memory, even when all were idle
 		asio::error_code ec;
@@ -384,6 +394,7 @@ private:
 	using Delay = std::chrono::milliseconds;
 	static constexpr Delay MinRetryDelay{10};
 	static constexpr Delay MaxRetryDelay{1000};
+	static constexpr Delay PauseDelay{10};
 
 	/// The observer can terminate this whenever it is called. The server and the observer may be gone after that.
 	bool isListening() const noexcept { return _shard && _listening.socket.isOpen(); }

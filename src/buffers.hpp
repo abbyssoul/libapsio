@@ -180,6 +180,9 @@ struct BufferPool : public std::enable_shared_from_this<BufferPool> {
 	Result<ReservedMemory>
 	reserveForWork(size_type size) noexcept;
 
+	/// Most memory that can be counted.
+	size_type capacity() const noexcept { return _memoryManager.capacity(); }
+
 	/// Memory that is counted, but not allocated here.
 	size_type reservedSize() const noexcept { return _reservedSize; }
 

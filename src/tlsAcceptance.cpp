@@ -64,6 +64,10 @@ TlsAcceptance::advance(NativeSocket socket, MutableMemoryView scratch, asio::err
 		}
 
 		if (!_handshake) {  // Not before the client has sent anything: it takes much memory
+			if (hasPeerLeft(socket)) {  // It did not want to wait for its turn. That is common if many connect at once
+				ec = asio::ssl::error::stream_truncated;
+				return Next::Done;
+			}
 			auto maybeHandshake = TlsHandshake::make(_context->sslContext().native_handle(), PeerName{socket});
 			if (!maybeHandshake) {
 				ec = asio::error::no_memory;

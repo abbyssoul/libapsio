@@ -29,6 +29,7 @@
 #include "recordedLog.hpp"
 #include "recordedMetrics.hpp"
 #include "sendGate.hpp"
+#include "shard.hpp"
 #include "tempDirectory.hpp"
 #include "testPki.hpp"
 #include "tlsRecords.hpp"
@@ -333,8 +334,8 @@ private:
 
 struct TestTls : public ::testing::Test {
 	/// @param sendsOnThreads Whether the server has other threads to send large responses.
-	explicit TestTls(bool sendsOnThreads = false)
-		: _apsio{_iocontext, _vfs, getSystemHeapMemoryManager(),
+	explicit TestTls(bool sendsOnThreads = false, MemoryManager& memory = getSystemHeapMemoryManager())
+		: _apsio{_iocontext, _vfs, memory,
 				 Workers{_threads.get_executor(),
 						 sendsOnThreads ? asio::any_io_executor{_threads.get_executor()} : asio::any_io_executor{}},
 				 &_log, &_metrics}
@@ -754,6 +755,78 @@ TEST_F(TestTls, stalledHandshakeIsEnded) {
 	EXPECT_TRUE(*end);
 
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));  // Its place is free again
+}
+
+namespace {
+
+struct LittleMemory {
+	MemoryManager	_memory{4 * 1024 * 1024};
+};
+
+/// There is memory for three handshakes at the same time.
+struct TestTlsWithLittleMemory : public LittleMemory, public TestTls {
+	TestTlsWithLittleMemory() : TestTls{false, _memory} {}
+
+	/// Clients that begin a handshake and do not go on.
+	std::vector<asio::ip::tcp::socket> stall(size_t count) {
+		auto context = asio::ssl::context{asio::ssl::context::tls_client};
+		auto const ssl = std::unique_ptr<SSL, decltype(&SSL_free)>{SSL_new(context.native_handle()), &SSL_free};
+		SSL_set_bio(ssl.get(), BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+		SSL_connect(ssl.get());
+		char hello[4096];
+		auto const size = BIO_read(SSL_get_wbio(ssl.get()), hello, sizeof(hello));
+		EXPECT_LT(0, size);
+
+		auto clients = std::vector<asio::ip::tcp::socket>{};
+		for (size_t i = 0; i < count; ++i) {
+			auto& client = clients.emplace_back(_iocontext);
+			client.connect({asio::ip::address_v4::loopback(), _port});
+			client.send(asio::buffer(hello, static_cast<size_t>(size)));
+		}
+		return clients;
+	}
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestTlsWithLittleMemory, silentClientsDoNotLockOthersOut) {
+	listen();
+	auto const& handshakes = _apsio.shard().handshakes();
+	ASSERT_EQ(3U, handshakes.maxPlaces());
+
+	auto silent = stall(24);
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return handshakes.waitingCount() == 21; }));
+	EXPECT_EQ(3U, handshakes.takenCount());
+	EXPECT_LE(3 * impl::HandshakeGate::MemoryOfOne, _apsio.buffers().reservedSize());
+	for (size_t i = 0; i < 10; ++i) {  // Nobody works for those who leave
+		silent.pop_back();
+	}
+
+	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));
+	EXPECT_EQ(0U, handshakes.waitingCount());
+	EXPECT_LE(10, _metrics.count(ClientEvent::HandshakeFailed));
+	EXPECT_TRUE(_listener->reloadCredentials().isOk());	 // Ends those that still have a place
+	EXPECT_EQ(0U, handshakes.takenCount());
+}
+
+TEST_F(TestTlsWithLittleMemory, silentClientsDoNotLockOthersOutOfAGateway) {
+	_forwardTo = file("");
+	listen();
+	auto const silent = stall(20);
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.shard().handshakes().waitingCount() == 17; }));
+
+	auto const mine = issueFor(_me);
+	auto const client = connect(&mine);	 // Its user has no server, but the gateway knows who it is
+	EXPECT_TRUE(runUntil(_iocontext, [&] { return _metrics.handshakes.size() == 1; }));
+}
+
+TEST_F(TestTlsWithLittleMemory, serverCanEndWhileClientsWait) {
+	listen();
+	auto const silent = stall(20);
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.shard().handshakes().waitingCount() == 17; }));
+	_apsio.terminate();
+	runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{30});
 }
 
 TEST_F(TestTls, serverCanEndDuringHandshake) {

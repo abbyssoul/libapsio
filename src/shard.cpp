@@ -43,6 +43,7 @@ Shard::Shard(asio::io_context& iocontext, TurnHost& host, BufferPool& buffers, S
 	, _changes{changes}
 	, _inbox{std::make_shared<Inbox>(iocontext)}
 	, _clock{Clock::Source::now()}
+	, _handshakes{buffers}
 	, _now{Clock::Source::now()}
 {
 	_inbox->setOwner(this);
@@ -184,6 +185,7 @@ Shard::round() {
 	}
 	_buffers.deliver();
 	_gate.deliver();
+	_handshakes.deliver(_now, [this](ShardMember& member) noexcept { markReady(member); });
 	advanceReady();
 	_clock.expire(_now, [this](Clock::Entry& entry) {
 		auto& member = static_cast<ShardMember&>(entry);
@@ -236,11 +238,14 @@ Shard::settle() noexcept {
 		return;
 	}
 
-	if (!_ready.empty() || _buffers.isRoomWanted() || !_reactor->arm()) {
+	if (!_ready.empty() || _buffers.isRoomWanted() || _handshakes.isPlaceFree() || !_reactor->arm()) {
 		_host.wake();
 	}
 	auto next = _clock.next();
 	if (auto const look = _gate.nextLook()) {
+		next = next ? std::min(*next, *look) : *look;
+	}
+	if (auto const look = _handshakes.nextLook(_now)) {
 		next = next ? std::min(*next, *look) : *look;
 	}
 	if (next) {

@@ -144,6 +144,7 @@ GatewaySession::terminate() {
 	_records = {};
 	_toBackend = {};
 	_toClient = {};
+	_connection.endHandshake();
 	_connectionToken.reset();
 	if (_isStarted) {
 		if (_clientWatch.isRegistered) {
@@ -230,7 +231,7 @@ GatewaySession::advance(Event const& event) {
 	auto const hasArrived = event.isReadable || event.isHungUp;
 	auto const isWritable = event.isWritable || event.isHungUp;
 	if (_state == State::Handshake) {
-		if (hasArrived || isWritable) {
+		if (hasArrived || isWritable || !_connection.isUntouched()) {
 			shakeHands();
 		}
 	} else if (_state == State::Copying) {
@@ -316,7 +317,7 @@ GatewaySession::updateInterest(Event const& ofClient, Event const& ofBackend) {
 	auto backend = Interest{};
 	switch (_state) {
 	case State::Handshake:
-		client = {.read = !_handshakeWants, .write = _handshakeWants};
+		client = {.read = !_handshakeWants && !_connection.isWaitingForPlace(), .write = _handshakeWants};
 		break;
 	case State::Connecting:
 		break;
@@ -388,9 +389,19 @@ GatewaySession::stopWatching(Watch& watch, NativeSocket socket) noexcept {
 
 void
 GatewaySession::shakeHands() {
+	auto const answer = _connection.askForPlace(_shard->handshakes(), *this, _shard->now());
+	if (answer == HandshakeGate::Answer::Wait) {
+		return;
+	}
+
 	auto records = MutableMemoryView{};
-	asio::error_code ec;
-	auto const next = _connection.shakeHands(log(), records, ec);
+	auto ec = asio::error_code{};
+	auto next = Next::Done;
+	if (answer == HandshakeGate::Answer::TooLate) {
+		ec = asio::error::timed_out;
+	} else {
+		next = _connection.shakeHands(log(), records, ec);
+	}
 	if (ec) {
 		if (!Connection::isUsualEnd(ec)) {
 			log().warning("Forwarding ended: handshake: {}", ec);

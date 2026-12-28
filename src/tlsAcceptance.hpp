@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_TLSACCEPTANCE_HPP
 #define APSIO_SRC_TLSACCEPTANCE_HPP
 
+#include "handshakeGate.hpp"
 #include "next.hpp"
 #include "socket.hpp"
 #include "tls.hpp"
@@ -37,6 +38,10 @@ public:
 	explicit TlsAcceptance(std::shared_ptr<TlsContext> context) noexcept
 		: _context{Solace::mv(context)}
 	{}
+
+	/// Needed before advance is called. @see HandshakeGate::ask
+	HandshakePlace& place() noexcept { return _place; }
+	HandshakePlace const& place() const noexcept { return _place; }
 
 	/**
 	 * Do what is possible without waiting.
@@ -57,6 +62,7 @@ public:
 	bool usesKernel() const noexcept { return _context->usesKernel(); }
 
 private:
+	HandshakePlace					_place{};  //!< Left after OpenSSL is gone
 	std::shared_ptr<TlsContext>		_context;
 	std::unique_ptr<TlsHandshake>	_handshake{};
 	TlsHandshake::State				_state{TlsHandshake::State::Going};

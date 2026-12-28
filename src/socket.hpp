@@ -98,6 +98,12 @@ size_t receiveSome(NativeSocket socket, Solace::MutableMemoryView dest, asio::er
 /// Send what is possible without waiting. @see Socket::send
 size_t sendSome(NativeSocket socket, Solace::MemoryView data, asio::error_code& ec) noexcept;
 
+/// Whether there is something to receive, which can be the end of the stream or an error.
+bool hasArrived(NativeSocket socket) noexcept;
+
+/// Whether the peer sends no more, even if there is something to receive before that. False if that can not be told.
+bool hasPeerLeft(NativeSocket socket) noexcept;
+
 /**
  * Make a stream socket with an address of its own, in non-blocking mode.
  * @param address Of a Unix socket, or for TCP.

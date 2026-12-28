@@ -220,6 +220,7 @@ ClientSession::terminate() {
 	_large.buffer.giveBack();
 	_kept = {};
 	_unsent = {};
+	_connection.endHandshake();
 	runsOutOfMemory([this]() { switchState(UnversionedSessionHandler{_config->maxMessageSize}); });
 	_connectionToken.reset();
 	leaveShard();
@@ -395,7 +396,7 @@ ClientSession::advance(Event const& event) {
 
 	auto text = Text{.space = _shard->text()};
 	if (_connection.isBeginning()) {
-		if (hasArrived || event.isWritable) {
+		if (hasArrived || event.isWritable || (_connection.isInHandshake() && !_connection.isUntouched())) {
 			establish(text);
 		}
 		if (_isTerminated) {
@@ -552,10 +553,20 @@ ClientSession::hasArrived() noexcept {
 void
 ClientSession::establish(Text& text) {
 	auto const wasHandshake = _connection.isInHandshake();
+	auto const answer = _connection.askForPlace(_shard->handshakes(), *this, _shard->now());
+	if (answer == HandshakeGate::Answer::Wait) {
+		return;
+	}
+
 	auto records = MutableMemoryView{};
-	asio::error_code ec;
+	auto ec = asio::error_code{};
+	auto next = Next::Done;
 	auto const socket = _connection.native();
-	auto const next = _connection.establish(log(), records, ec);
+	if (answer == HandshakeGate::Answer::TooLate) {
+		ec = asio::error::timed_out;
+	} else {
+		next = _connection.establish(log(), records, ec);
+	}
 	if (ec && wasHandshake) {
 		if (!Connection::isUsualEnd(ec)) {
 			log().warning("Session error: {}. Session will be closed", ec);
@@ -1673,7 +1684,7 @@ ClientSession::takePipe(size_t size) noexcept {
 void
 ClientSession::updateInterest(Event const& event) noexcept {
 	auto const wanted = Interest{
-		.read = _waits == Waits::Nothing && !_isDisconnected,
+		.read = _waits == Waits::Nothing && !_isDisconnected && !_connection.isWaitingForPlace(),
 		.write = _handshakeWants || (_isFullSocket && !_isThreadSending),
 	};
 	auto const socket = _connection.native();

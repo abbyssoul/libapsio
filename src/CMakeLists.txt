@@ -18,6 +18,7 @@ set(SOURCE_FILES
     protocolConvert.cpp
     reactor.cpp
     sendGate.cpp
+    handshakeGate.cpp
     server.cpp
     session.cpp
     shard.cpp

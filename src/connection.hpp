@@ -21,6 +21,7 @@
 #ifndef APSIO_SRC_CONNECTION_HPP
 #define APSIO_SRC_CONNECTION_HPP
 
+#include "handshakeGate.hpp"
 #include "log.hpp"
 #include "next.hpp"
 #include "pipes.hpp"
@@ -119,6 +120,44 @@ public:
 		return static_cast<bool>(_acceptance);
 #else
 		return false;
+#endif
+	}
+
+	/**
+	 * Whether the handshake can go on now, if it is one. Ask this before establish, or shakeHands.
+	 * @param member Whose connection it is. It is marked as ready when the answer changes.
+	 */
+	HandshakeGate::Answer askForPlace(HandshakeGate& gate, ShardMember& member, Clock::TimePoint now) noexcept {
+#if defined(APSIO_WITH_TLS)
+		if (_acceptance) {
+			return gate.ask(_acceptance->place(), member, native(), now);
+		}
+#endif
+		return HandshakeGate::Answer::Go;
+	}
+
+	/// Whether the handshake waits until others are done.
+	bool isWaitingForPlace() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return _acceptance && _acceptance->place().isWaiting();
+#else
+		return false;
+#endif
+	}
+
+	/// Whether nobody has asked for a place yet.
+	bool isUntouched() const noexcept {
+#if defined(APSIO_WITH_TLS)
+		return _acceptance && _acceptance->place().isNew();
+#else
+		return false;
+#endif
+	}
+
+	/// The session has ended. What a handshake takes is freed, and somebody else can have its place.
+	void endHandshake() noexcept {
+#if defined(APSIO_WITH_TLS)
+		_acceptance.reset();
 #endif
 	}
 
