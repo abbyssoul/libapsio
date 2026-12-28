@@ -87,7 +87,7 @@ private:
 		if (_items.empty()) {
 			std::this_thread::sleep_for(limit);
 		}
-		auto const items = _items;	// One that has ended leaves
+		auto const items = _items;  // One that has ended leaves
 		for (auto* const item : items) {
 			item->turn(limit);
 		}

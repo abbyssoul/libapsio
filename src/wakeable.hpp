@@ -26,8 +26,8 @@ namespace apsio::impl {
 
 /// Something that does its work later on, in turns.
 struct Wakeable {
-	/// There is something to do. This only takes note of it, so it can be called in the middle of anything, but only by the
-	/// thread that does the work.
+	/// There is something to do. This only takes note of it, so it can be called in the middle of anything, but only by
+	/// the thread that does the work.
 	virtual void wake() noexcept = 0;
 
 protected:

@@ -41,7 +41,7 @@ public:
 
 	void advance([[maybe_unused]] Event const& event) override { _vfs.takeChanges(); }
 	void onClock([[maybe_unused]] TimePoint now) override {}
-	void endWithoutMemory() noexcept override { _hub.forgetEverything(); }	// Nobody knows what was lost
+	void endWithoutMemory() noexcept override { _hub.forgetEverything(); }  // Nobody knows what was lost
 
 private:
 	ChangeHub const&	_hub;
@@ -110,7 +110,7 @@ ChangeHub::newsOf(int) {
 	return nullptr;
 }
 
-#endif	// _WIN32
+#endif  // _WIN32
 
 
 void

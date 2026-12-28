@@ -465,7 +465,7 @@ TEST_F(TestEndpoints, serverIsStoppedByAnotherThread) {
 		thread.join();
 		EXPECT_EQ(0U, server->takeStats().sessions);
 		EXPECT_FALSE(isPresent(_path));
-		server->run();	// It is over at once
+		server->run();  // It is over at once
 	}
 }
 

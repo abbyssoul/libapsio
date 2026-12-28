@@ -399,7 +399,7 @@ struct Transport<TlsProtocol> {
 		context = maybeContext.moveResult();
 		auto& sessions = shard.sessions();
 		for (auto* session = sessions.front(); session != nullptr;) {
-			auto& current = *std::exchange(session, sessions.after(*session));	// It can end
+			auto& current = *std::exchange(session, sessions.after(*session));  // It can end
 			if (&current.endpoint() == &endpoint) {	 // One whose client can not be checked has to end
 				shard.guarded(current, [&]() { current.recheckPeer(*context); });
 			}

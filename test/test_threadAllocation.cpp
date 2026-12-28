@@ -114,7 +114,7 @@ serve(std::string const& path) {
 		server->turn(std::chrono::milliseconds{5});
 	}
 	server->stop();
-	server->run();	// Closes the connection, so that the client does not wait for ever
+	server->run();  // Closes the connection, so that the client does not wait for ever
 	client.join();
 
 	return isServed;

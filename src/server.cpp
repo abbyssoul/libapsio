@@ -15,11 +15,9 @@
 */
 #include "apsio/server.hpp"
 
-#include "listener.hpp"
-#include "buffers.hpp"
-#include "apsio/server.hpp"
-
 #include "shard.hpp"
+
+#include <type_traits>
 
 
 using namespace Solace;
