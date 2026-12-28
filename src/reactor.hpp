@@ -203,8 +203,8 @@ private:
 
 		void onReady(bool& isWaiting, bool& isReady, asio::error_code const& ec) noexcept;
 
-		/// Not as a stream, though it is one: on Windows, Asio would then wait with a receive of no bytes. That never ends
-		/// for a Unix socket, and a socket could not be added again while it is cancelled.
+		/// Not as a stream, though it is one: on Windows, Asio would then wait with a receive of no bytes, and a socket
+		/// that was removed meanwhile could not be added again.
 		asio::generic::seq_packet_protocol::socket	socket;
 		AsioReactor*							reactor;  //!< Or nullptr, once it was removed
 		Event									event{};  //!< What has happened, and was not reported

@@ -59,6 +59,12 @@ apsio::impl::localPeerOf([[maybe_unused]] asio::detail::socket_type socket) noex
 		return {kasofs::User{credentials.uid, credentials.gid}};
 	}
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+	// For a network socket, macOS can report success without an id: the option has another meaning there
+	sockaddr_storage address{};
+	socklen_t addressSize = sizeof(address);
+	if (getsockname(socket, reinterpret_cast<sockaddr*>(&address), &addressSize) != 0 || address.ss_family != AF_UNIX) {
+		return {};
+	}
 	uid_t uid = 0;
 	gid_t gid = 0;
 	if (getpeereid(socket, &uid, &gid) == 0) {

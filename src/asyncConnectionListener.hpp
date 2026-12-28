@@ -352,10 +352,29 @@ protected:
 	void doAccept() {
 		// Asio's async_accept registers the connection too. That takes memory for something that nobody uses
 		auto const accept = [this]() {
-			_acceptor.async_wait(asio::socket_base::wait_read, within(_acceptStorage, [self = shared_from_this(), this]
-																	  (asio::error_code const& ec) {
-				onAccepted(ec);
+#ifdef _WIN32
+			// There, waiting to read is a receive of no bytes, which fails for a socket that listens
+			using Peer = typename Acceptor::protocol_type::socket;
+			_acceptor.async_accept(within(_acceptStorage, [self = shared_from_this(), this]
+														  (asio::error_code ec, Peer accepted) {
+				auto peer = Socket{};
+				if (!ec) {
+					auto const native = accepted.release(ec);
+					if (!ec) {
+						peer = Socket{native};
+						ec = setNonBlocking(native);
+					}
+				}
+				onAccepted(ec, Solace::mv(peer));
 			}));
+#else
+			_acceptor.async_wait(asio::socket_base::wait_read, within(_acceptStorage, [self = shared_from_this(), this]
+																	  (asio::error_code ec) {
+				auto const isReady = !ec && _acceptor.is_open();
+				auto peer = isReady ? acceptConnection(_acceptor.native_handle(), ec) : Socket{};
+				onAccepted(ec, Solace::mv(peer));
+			}));
+#endif
 		};
 		if (runsOutOfMemory(accept)) {
 			retryAccept();
@@ -363,17 +382,12 @@ protected:
 	}
 
 	/// Begin a session, and wait for the next one.
-	void onAccepted(asio::error_code ec) {
+	void onAccepted(asio::error_code ec, Socket peer) {
 		if (!_acceptor.is_open()) {  // Terminated: the server and the observer may be gone
 			return;
 		}
 
 		auto const isWithoutMemory = runsOutOfMemory([&]() {
-			if (ec) {
-				return;
-			}
-
-			auto peer = acceptConnection(_acceptor.native_handle(), ec);
 			if (!ec) {
 				_retryDelay = MinRetryDelay;
 				startSession(Solace::mv(peer));
@@ -480,7 +494,7 @@ private:
 	SocketFile					_socketFile;
 
 	asio::steady_timer			_retryTimer;
-	OperationStorage			_acceptStorage;  //!< For either: accepting, or waiting for the timer
+	ReservedStorage<1024>		_acceptStorage;  //!< For either: accepting, or waiting for the timer
 	Delay						_retryDelay{MinRetryDelay};
 	std::shared_ptr<SessionList<SessionType>>	_sessions;
 

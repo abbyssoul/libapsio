@@ -202,12 +202,11 @@ TYPED_TEST(TestReactor, forgetsWhatIsRemoved) {
 	EXPECT_TRUE(this->next());
 }
 
-/// Windows does not treat them like those of TCP
 TYPED_TEST(TestReactor, watchesUnixSockets) {
 	using Local = asio::local::stream_protocol;
 	auto const place = std::random_device{}();
 	auto const path = (std::filesystem::temp_directory_path() / ("reactor-" + std::to_string(place))).string();
-	auto acceptor = Local::acceptor{this->_iocontext, Local::endpoint{path}};
+	auto acceptor = Local::acceptor{this->_iocontext, Local::endpoint{path}, false};
 	auto client = Local::socket{this->_iocontext};
 	client.connect(acceptor.local_endpoint());
 	asio::error_code ec;

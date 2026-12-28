@@ -864,7 +864,9 @@ TEST_F(TestTls, manyLargeResponsesTakeTurns) {
 			ASSERT_EQ(0, memcmp(content.data(), client->payload() + sizeof(uint32), content.size()));
 		}
 	}
+#if defined(__linux__)  // Others do not tell what has yet to arrive, so that a turn is over at once
 	EXPECT_LT(1U, mostTurns);
+#endif
 }
 
 void
