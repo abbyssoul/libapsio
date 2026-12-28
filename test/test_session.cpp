@@ -686,9 +686,13 @@ struct TestSession : public ::testing::Test {
 
 	/// Let the server do what is ready to be done, such as noticing that a client has disconnected.
 	void runServer() {
+#ifdef _WIN32  // Another thread tells of what has arrived, a moment later
+		_iocontext.run_for(std::chrono::milliseconds{30});
+#else
 		for (int i = 0; i < 10; ++i) {
 			_iocontext.poll();
 		}
+#endif
 	}
 
 	/// Begin an exchange and return the challenge read from it.
@@ -787,7 +791,11 @@ TEST_F(TestSession, logTellsWhoComesAndGoes) {
 	{
 		auto client = connect();
 		EXPECT_TRUE(log.has(LogLevel::Info, "Local connection from: "));
+#ifdef _WIN32  // It does not tell who the peer is
+		EXPECT_TRUE(log.has(LogLevel::Info, "Attach allowed: user 'owner' resource ''"));
+#else
 		EXPECT_TRUE(log.has(LogLevel::Info, "Attach allowed: user 'owner' resource '' peer uid "));
+#endif
 	}
 	runServer();
 	EXPECT_TRUE(log.has(LogLevel::Info, "Session closed. Sessions now: 0"));
@@ -808,7 +816,11 @@ TEST_F(TestSession, logTellsWhoWasRefused) {
 	auto const name = "eve\nAttach allowed: user 'owner'" + std::string(2000, 'x');
 	EXPECT_FALSE(attachWith(client, styxe::kNoFID, StringView{name.data(), static_cast<uint32>(name.size())}));
 	EXPECT_TRUE(log.has(LogLevel::Warning, "Attach denied: user 'eve?Attach allowed: user "));
+#ifdef _WIN32  // It does not tell who the peer is
+	EXPECT_TRUE(log.has(LogLevel::Warning, "x' resource ''"));
+#else
 	EXPECT_TRUE(log.has(LogLevel::Warning, "x' resource '' peer uid "));
+#endif
 
 	server.terminate();
 }
