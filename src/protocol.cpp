@@ -370,7 +370,7 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 	MaybeTransition operator()(styxe::Request::Read const& req) {
 		auto* const exchange = _unauthenticatedHandler.findAuth(req.fid);
 		if (!exchange) {
-			return responseNAK("Not attached fid");
+			return responseNAK(GenericError::BADF, "unknown fid");
 		}
 
 		auto dataWriter = reply() << styxe::Response::Partial::Read{};
@@ -391,7 +391,7 @@ struct UnauthenticatedRequestVisiter: public UnversionedRequestVisiter {
 	MaybeTransition operator()(styxe::Request::Write const& req) {
 		auto* const exchange = _unauthenticatedHandler.findAuth(req.fid);
 		if (!exchange) {
-			return responseNAK("Not attached fid");
+			return responseNAK(GenericError::BADF, "unknown fid");
 		}
 
 		auto const hadFailed = exchange->hasFailed();
@@ -675,7 +675,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	MaybeTransition operator()(styxe::Request::Walk const& req) {
 		auto const maybeEntry = sessionHandler.entryByFid(req.fid);
 		if (!maybeEntry) {
-			return responseNAK("Not attached fid");
+			return responseNAK(GenericError::BADF, "unknown fid");
 		}
 		if (sessionHandler.changeFeed() && req.path.size() == 1 && ChangesName.equals(*req.path.begin())) {
 			return walkToChanges(req.newfid);
@@ -969,7 +969,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		if (!sessionHandler.clunk(req.fid)) {
-			return responseNAK("Not attached");
+			return responseNAK(GenericError::BADF, "unknown fid");
 		}
 
 		reply() << styxe::Response::Clunk{};

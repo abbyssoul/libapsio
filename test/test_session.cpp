@@ -1656,6 +1656,18 @@ uint32 lerror(styxe::ResponseMessage const& response) {
 }  // anonymous namespace
 
 
+/// A client can not know that a walk ended early, so it can go on with a fid that does not exist
+TEST_F(TestSession, unknownFidsAreNotAnIoError) {
+	listen();
+	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+
+	constexpr auto BadFid = static_cast<uint32>(GenericError::BADF);
+	EXPECT_EQ(BadFid, lerror(client.walk(99, 100, "file")));
+	EXPECT_EQ(BadFid, lerror(client.call(styxe::Request::Clunk{99})));
+	EXPECT_EQ(BadFid, lerror(client.call(styxe::Request::Read{99, 0, 16})));
+	EXPECT_EQ(BadFid, lerror(client.call(styxe::Request::Write{99, 0, StringView{"text"}.view()})));
+}
+
 TEST_F(TestSession, linuxFileLifecycle) {
 	listen();
 	auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
