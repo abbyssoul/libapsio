@@ -67,12 +67,15 @@ foreach (ALLOCATION_TEST ${ALLOCATION_TESTS})
   target_include_directories(${ALLOCATION_TEST} PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(${ALLOCATION_TEST} PRIVATE ${PROJECT_NAME})
   # Asio does not use operator new for its handlers. Only the GNU linkers can redirect what it uses.
-  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # In a shared library, that would be the wrong program.
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
     target_link_options(${ALLOCATION_TEST} PRIVATE "LINKER:--wrap=aligned_alloc")
     target_compile_definitions(${ALLOCATION_TEST} PRIVATE APSIO_WRAPS_ALIGNED_ALLOC)
   endif()
   add_dependencies(test_${PROJECT_NAME} ${ALLOCATION_TEST})
   add_test(NAME ${ALLOCATION_TEST} COMMAND ${ALLOCATION_TEST})
+  # Memory comes from the replaced operator new, but is freed by that of the sanitizer if a library is linked differently
+  set_tests_properties(${ALLOCATION_TEST} PROPERTIES ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=0")
 endforeach()
 if (NOT WIN32 AND APSIO_WITH_TLS)
   target_compile_definitions(test_serverAllocation PRIVATE APSIO_WITH_TLS)

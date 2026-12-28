@@ -33,6 +33,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <poll.h>
@@ -49,6 +50,27 @@ struct Content final : kasofs::SharedContent {
 	kasofs::Result<size_type> read(size_type, MutableMemoryView dest) override { return Ok(size_type{dest.size()}); }
 	kasofs::Result<size_type> write(size_type, MemoryView data) override { return Ok(size_type{data.size()}); }
 	kasofs::Result<void>	  sync() override { return Ok(); }
+};
+
+
+/// What std::jthread does, which Apple's library does not have.
+struct JoiningThread {
+	JoiningThread() = default;
+	explicit JoiningThread(std::thread&& thread) noexcept
+		: _thread{Solace::mv(thread)} {}
+	~JoiningThread() {
+		if (_thread.joinable()) {
+			_thread.join();
+		}
+	}
+
+	JoiningThread(JoiningThread&&) = default;
+	JoiningThread& operator= (JoiningThread&&) = default;  // Only for one that does not run
+
+	void join() { _thread.join(); }
+
+private:
+	std::thread _thread{};
 };
 
 

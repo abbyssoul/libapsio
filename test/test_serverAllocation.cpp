@@ -245,7 +245,7 @@ struct TestServer {
 			return false;
 		}
 
-		_thread = std::jthread{[this]() {
+		_thread = JoiningThread{std::thread{[this]() {
 			try {
 				_iocontext.run();
 			} catch (std::exception const&) {
@@ -254,7 +254,7 @@ struct TestServer {
 				hasFailed		  = true;
 				_server.terminate();  // So that the clients do not wait
 			}
-		}};
+		}}};
 		return true;
 	}
 
@@ -401,7 +401,7 @@ private:
 								apsio::Workers{_files.get_executor(), _sends.get_executor()}, &_log,
 								&_metrics};
 	std::shared_ptr<apsio::Server::ConnectionListener> _listener;
-	std::jthread									   _thread;
+	JoiningThread									   _thread;
 };
 
 

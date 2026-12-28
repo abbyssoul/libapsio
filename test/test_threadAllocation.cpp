@@ -93,13 +93,13 @@ serve(std::string const& path) {
 
 	std::atomic<bool> isDone{false};
 	std::atomic<bool> isServed{false};
-	auto			  client = std::jthread{[&]() {
+	auto			  client = JoiningThread{std::thread{[&]() {
 		try {
 			useFile(path);
 			isServed = true;
 		} catch (std::exception const& e) { std::fprintf(stderr, "Client: %s\n", e.what()); }
 		isDone = true;
-	}};
+	}}};
 
 	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 	while (!isDone && std::chrono::steady_clock::now() < deadline) {
