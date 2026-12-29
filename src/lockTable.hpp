@@ -160,7 +160,7 @@ private:
 		SessionId			session;
 		styxe::Fid			fid;
 		Solace::uint64		node;
-		size_t				count;
+		size_t				count{0};
 		TimePoint			until;
 		kasofs::Vfs::Hold	hold;
 	};
