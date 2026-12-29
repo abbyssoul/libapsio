@@ -14,6 +14,7 @@
 *  limitations under the License.
 */
 #include "lockTable.hpp"
+#include "outOfMemory.hpp"
 
 #include <solace/posixErrorDomain.hpp>
 #include <solace/utils.hpp>  // mv
@@ -32,6 +33,20 @@ namespace /*anonymous*/ {
 constexpr bool
 overlaps(LockTable::Range lhs, LockTable::Range rhs) noexcept {
 	return lhs.first <= rhs.last && rhs.first <= lhs.last;
+}
+
+/// Whether the one who has a lock is the same as another owner.
+bool
+isSame(LockTable::Owner const& holder, LockTable::Owner const& other) noexcept {
+	return holder.processId == other.processId && holder.clientId == other.clientId
+			&& (holder.session == other.session || (holder.canReturn && holder.user == other.user));
+}
+
+bool
+conflicts(LockTable::Lock const& held, LockTable::Lock const& wanted) noexcept {
+	return (held.isExclusive || wanted.isExclusive)
+			&& overlaps(held.range, wanted.range)
+			&& !isSame(held.owner, wanted.owner);
 }
 
 }  // anonymous namespace
@@ -60,9 +75,7 @@ LockTable::findConflict(Lock const& wanted) const noexcept {
 
 	auto const& locks = nodeIt->second;
 	auto const it = std::ranges::find_if(locks, [&wanted](Lock const& held) noexcept {
-		return (held.isExclusive || wanted.isExclusive)
-				&& overlaps(held.range, wanted.range)
-				&& held.owner != wanted.owner;
+		return conflicts(held, wanted);
 	});
 
 	return (it == locks.end()) ? nullptr : &*it;
@@ -93,7 +106,7 @@ LockTable::acquire(Lock wanted, size_t maxLocks) {
 		fidNodes.reserve(fidNodes.size() + 1);
 	}
 
-	auto released = releaseIn(nodeLocks, wanted.range, wanted.owner, maxLocks, false);
+	auto released = releaseIn(nodeLocks, wanted.range, wanted.owner, maxLocks, session);
 	if (!released) {
 		if (nodeLocks.empty()) {
 			_byNode.erase(key);
@@ -126,7 +139,7 @@ LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, si
 		return Ok();
 	}
 
-	auto result = releaseIn(nodeIt->second, range, owner, maxLocks, true);
+	auto result = releaseIn(nodeIt->second, range, owner, maxLocks, 0);
 	if (result && nodeIt->second.empty()) {
 		_byNode.erase(nodeIt);
 	}
@@ -136,9 +149,9 @@ LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, si
 
 
 apsio::Result<void>
-LockTable::releaseIn(std::vector<Lock>& locks, Range range, Owner const& owner, size_t maxLocks, bool eraseEmpty) {
+LockTable::releaseIn(std::vector<Lock>& locks, Range range, Owner const& owner, size_t maxLocks, SessionId current) {
 	auto const isAffected = [&](Lock const& held) noexcept {
-		return overlaps(held.range, range) && held.owner == owner;
+		return overlaps(held.range, range) && isSame(held.owner, owner);
 	};
 
 	// Locks of one owner do not overlap: at most one of them extends past both ends of the range.
@@ -146,30 +159,36 @@ LockTable::releaseIn(std::vector<Lock>& locks, Range range, Owner const& owner, 
 		return isAffected(held) && held.range.first < range.first && held.range.last > range.last;
 	});
 	if (split != locks.end()) {
-		if (countOf(owner.session) >= maxLocks) {
+		auto const holder = split->owner.session;
+		if (countOf(holder) >= maxLocks) {
 			return makeError(SystemErrors::NoLock, "lock: too many locks");
 		}
 
 		auto rest = *split;
 		rest.range.first = range.last + 1;
-		split->range.last = range.first - 1;
-		locks.emplace_back(mv(rest));
-		_sessionCounts[owner.session] += 1;
+		auto const index = split - locks.begin();
+		locks.emplace_back(mv(rest));  // Before the lock is made shorter, as this needs memory
+		locks[static_cast<size_t>(index)].range.last = range.first - 1;
+		_sessionCounts[holder] += 1;
 		_totalLocks += 1;
 		return Ok();
 	}
 
-	auto const removed = std::erase_if(locks, [&](Lock const& held) noexcept {
+	auto const isCovered = [&](Lock const& held) noexcept {
 		return isAffected(held) && held.range.first >= range.first && held.range.last <= range.last;
-	});
-	if (removed > 0) {
-		_totalLocks -= removed;
-		if (eraseEmpty) {
-			decrementSessionCount(owner.session, removed);
+	};
+	for (auto const& held : locks) {
+		if (!isCovered(held)) {
+			continue;
+		}
+		_totalLocks -= 1;
+		if (held.owner.session == current) {
+			_sessionCounts[current] -= 1;
 		} else {
-			_sessionCounts[owner.session] -= removed;
+			decrementSessionCount(held.owner.session, 1);
 		}
 	}
+	std::erase_if(locks, isCovered);
 
 	for (auto& held : locks) {
 		if (!isAffected(held)) {
@@ -193,26 +212,164 @@ LockTable::releaseFid(SessionId session, styxe::Fid fid) noexcept {
 		return;
 	}
 
-	size_t removedTotal = 0;
 	for (auto const key : fidIt->second) {
-		auto const nodeIt = _byNode.find(key);
-		if (nodeIt == _byNode.end()) {
+		releaseThrough(key, session, fid);
+	}
+	_fidNodes.erase(fidIt);
+}
+
+
+size_t
+LockTable::releaseThrough(uint64 node, SessionId session, styxe::Fid fid) noexcept {
+	auto const nodeIt = _byNode.find(node);
+	if (nodeIt == _byNode.end()) {
+		return 0;
+	}
+
+	auto const removed = std::erase_if(nodeIt->second, [session, fid](Lock const& held) noexcept {
+		return held.owner.session == session && held.fid == fid;
+	});
+	if (nodeIt->second.empty()) {
+		_byNode.erase(nodeIt);
+	}
+	if (removed > 0) {
+		_totalLocks -= removed;
+		decrementSessionCount(session, removed);
+	}
+	return removed;
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Locks of clients that were cut off
+//----------------------------------------------------------------------------------------------------------------------
+
+void
+LockTable::keep(SessionId session, styxe::Fid fid, kasofs::Vfs::Hold& hold, TimePoint now) noexcept {
+	auto const fidIt = _fidNodes.find(FidKey{session, fid});
+	if (fidIt == _fidNodes.end() || fidIt->second.size() != 1) {
+		return;
+	}
+	auto const node = fidIt->second.front();
+	auto const nodeIt = _byNode.find(node);
+	if (nodeIt == _byNode.end()) {
+		return;
+	}
+
+	size_t count = 0;
+	for (auto const& held : nodeIt->second) {
+		if (held.owner.session != session || held.fid != fid) {
 			continue;
 		}
+		if (!held.owner.canReturn) {
+			return;
+		}
+		count += 1;
+	}
+	if (count == 0 || count > MaxKept - _keptCount) {
+		return;
+	}
 
-		auto const removed = std::erase_if(nodeIt->second, [session, fid](Lock const& held) noexcept {
-			return held.owner.session == session && held.fid == fid;
+	auto const isWithoutMemory = runsOutOfMemory([&]() {
+		_kept.push_back(Kept{session, fid, node, count, now + KeepTime, {}});
+	});
+	if (isWithoutMemory) {
+		return;
+	}
+	_kept.back().hold = mv(hold);
+	_keptCount += count;
+	_fidNodes.erase(fidIt);  // So they are not released with the fid
+}
+
+
+std::optional<LockTable::TimePoint>
+LockTable::nextExpiry() const noexcept {
+	return _kept.empty() ? std::nullopt : std::optional{_kept.front().until};
+}
+
+
+void
+LockTable::expire(TimePoint now) noexcept {
+	if (!_taken.empty() && !isStarting(now)) {
+		_taken.clear();
+	}
+	while (!_kept.empty() && _kept.front().until <= now) {
+		auto const& oldest = _kept.front();
+		releaseThrough(oldest.node, oldest.session, oldest.fid);  // Those that were not given back
+		_keptCount -= oldest.count;
+		_kept.pop_front();
+	}
+}
+
+
+void
+LockTable::releaseKept() noexcept { expire(TimePoint::max()); }
+
+
+bool
+LockTable::isHeld(Lock const& wanted) const noexcept {
+	auto const nodeIt = _byNode.find(nodeKey(wanted.nodeId));
+	if (nodeIt == _byNode.end()) {
+		return false;
+	}
+
+	auto const& locks = nodeIt->second;
+	for (auto at = wanted.range.first;;) {  // Locks of one owner do not overlap, but one can follow another
+		auto const it = std::ranges::find_if(locks, [&](Lock const& held) noexcept {
+			return held.range.first <= at && at <= held.range.last
+					&& (held.isExclusive || !wanted.isExclusive)
+					&& isSame(held.owner, wanted.owner);
 		});
-		removedTotal += removed;
-		if (nodeIt->second.empty()) {
-			_byNode.erase(nodeIt);
+		if (it == locks.end()) {
+			return false;
+		}
+		if (it->range.last >= wanted.range.last) {
+			return true;
+		}
+		at = it->range.last + 1;
+	}
+}
+
+
+apsio::Result<bool>
+LockTable::reclaim(Lock wanted, size_t maxLocks, bool isRecent, TimePoint now) {
+	if (!isHeld(wanted)) {
+		// An earlier server can have had the lock. If the owner was there less than KeepTime ago, that server kept it
+		// until it ended. So nobody else can have had it, except since this one has started
+		if (!isRecent || _hasMissedSome || !isStarting(now)) {
+			return Ok(false);
+		}
+		auto const takenIt = _taken.find(wanted.path);
+		if (takenIt != _taken.end() && std::ranges::any_of(takenIt->second, [&](Lock const& taken) noexcept {
+					return conflicts(taken, wanted); })) {
+			return Ok(false);
 		}
 	}
 
-	_fidNodes.erase(fidIt);
-	if (removedTotal > 0) {
-		_totalLocks -= removedTotal;
-		decrementSessionCount(session, removedTotal);
+	return acquire(mv(wanted), maxLocks);
+}
+
+
+void
+LockTable::noteTaken(Lock const& taken, TimePoint now) noexcept {
+	if (_hasMissedSome || !isStarting(now)) {
+		return;
+	}
+
+	_hasMissedSome = runsOutOfMemory([&]() {
+		auto& ofFile = _taken[taken.path];
+		auto const isKnown = std::ranges::any_of(ofFile, [&](Lock const& other) noexcept {
+			return isSame(other.owner, taken.owner) && other.isExclusive == taken.isExclusive
+					&& other.range.first == taken.range.first && other.range.last == taken.range.last;
+		});
+		if (!isKnown) {
+			ofFile.push_back(taken);
+			_takenCount += 1;
+		}
+	});
+	if (_hasMissedSome || _takenCount > MaxKept) {
+		_hasMissedSome = true;
+		_taken.clear();
 	}
 }
 

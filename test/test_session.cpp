@@ -2407,6 +2407,47 @@ TEST_F(TestSession, locksAreReleasedByClunkAndDisconnect) {
 	EXPECT_EQ(LockStatus::SUCCESS, lock(client, LockType::WriteLock));
 }
 
+TEST_F(TestSession, locksAreKeptForAClientThatReturns) {
+	listen();
+	auto base = connect();
+	createInRoot(base, "shared", 0666);
+	auto const ask = [](Client& client, StringView name, byte type, uint32 flags) {
+		auto const response = client.call(styxe::_9P2000L::Request::Lock{2, type, flags, 0, 0, 42, name});
+		auto const status = std::get_if<styxe::_9P2000L::Response::Lock>(&response);
+		return status ? status->status : byte{0xFF};
+	};
+	constexpr uint32 Keep = 4;
+	constexpr uint32 Reclaim = Keep | styxe::_9P2000L::LockFlags::RECLAIM;
+	constexpr uint32 Recent = Reclaim | 8;
+
+	auto other = connect("owner", styxe::_9P2000L::kProtocolVersion);
+	openShared(other);
+	{
+		auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+		openShared(client);
+		ASSERT_EQ(LockStatus::SUCCESS, ask(client, "a", LockType::WriteLock, Keep));
+	}
+	runServer();
+	EXPECT_EQ(LockStatus::BLOCKED, ask(other, "b", LockType::WriteLock, Keep));
+	EXPECT_EQ(LockStatus::Failed, ask(other, "b", LockType::WriteLock, Recent));
+	{
+		auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+		openShared(client);
+		EXPECT_EQ(LockStatus::SUCCESS, ask(client, "a", LockType::WriteLock, Reclaim));
+		EXPECT_EQ(LockStatus::BLOCKED, ask(other, "b", LockType::WriteLock, Keep));
+
+		// Whoever closes the file has not lost it
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+		EXPECT_EQ(LockStatus::SUCCESS, ask(other, "b", LockType::WriteLock, Keep));
+		EXPECT_EQ(LockStatus::SUCCESS, ask(other, "b", LockType::Unlock, Keep));
+
+		// Somebody else has had it since, or can have had it
+		openShared(client);
+		EXPECT_EQ(LockStatus::Failed, ask(client, "a", LockType::WriteLock, Recent));
+		EXPECT_EQ(LockStatus::Failed, ask(client, "a", LockType::WriteLock, Reclaim));
+	}
+}
+
 TEST_F(TestSession, invalidLockRequestsFail) {
 	_config.maxLocks = 2;
 	listen();

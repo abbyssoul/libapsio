@@ -247,9 +247,9 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	bool
 	clunk(styxe::Fid fid);
 
-	/// Clunk every fid that names a file.
+	/// The session ends: clunk every fid that names a file. Locks can be kept for a client that comes back.
 	void
-	clunkAll();
+	clunkAll(LockTable::TimePoint now);
 
 	/// Remove the file a fid names when the fid is clunked: the fid was opened with ORCLOSE.
 	void

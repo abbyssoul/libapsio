@@ -67,6 +67,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   closed. Starting the 30 s again with each part did not help. See `stallTimeout`.
 - Log with `impl::Log`, see `src/log.hpp`, and never write to stderr or `std::clog`: when nobody read it, the server
   stopped for all clients. Limit the length of what a client chose, such as `{:.100}` for its name.
+- Locks are kept for a client that lost its connection, see `docs/kept-locks.md`. *Success* to a reclaim promises that
+  nobody else had the lock in between. When in doubt answer *failed*: the program then opens its file again, while a wrong
+  *success* damages files. Clients count on the 30 seconds, so never make them shorter.
 - Measure with `RequestTiming`, see `src/levels.hpp`, and only if there is a `MetricsSink`. Every way in which a request
   can end has to report it and to give back what it counted, or a queue seems to grow for ever.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after

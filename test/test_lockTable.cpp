@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 
 using namespace Solace;
@@ -157,4 +158,165 @@ TEST_F(TestLockTable, releaseByFid) {
 	EXPECT_EQ(1U, table.size());
 	table.releaseFid(b, 1);
 	EXPECT_EQ(0U, table.size());
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Locks of clients that were cut off
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace /*anonymous*/ {
+
+using namespace std::chrono_literals;
+
+struct TestKeptLocks : public TestLockTable {
+
+	/// A lock of an owner who can return, also in another session.
+	LockTable::Lock kept(LockTable::SessionId session, uint64 first, uint64 last, bool isExclusive = true) const {
+		return {File, {first, last}, isExclusive, {session, 7, "random-1", {1000, 1000}, true}, 1, 5};
+	}
+
+	void endSession(LockTable::SessionId session, LockTable::TimePoint at) {
+		auto hold = kasofs::Vfs::Hold{};
+		table.keep(session, 1, hold, at);
+		table.releaseFid(session, 1);
+	}
+
+	bool reclaim(LockTable::Lock const& wanted, LockTable::TimePoint at, bool isRecent = false) {
+		return *table.reclaim(wanted, MaxLocks, isRecent, at);
+	}
+
+	LockTable::TimePoint const	now{LockTable::TimePoint{} + 1h};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestKeptLocks, onlyTheOwnerGetsThemBack) {
+	ASSERT_TRUE(acquire(kept(a, 0, 9)));
+	endSession(a, now);
+	EXPECT_FALSE(isFree(0, 9));
+
+	auto other = kept(b, 0, 9);
+	other.owner.clientId = "random-2";
+	EXPECT_FALSE(reclaim(other, now + 1s));
+	other = kept(b, 0, 9);
+	other.owner.user = {1001, 1000};
+	EXPECT_FALSE(reclaim(other, now + 1s));
+
+	EXPECT_TRUE(reclaim(kept(b, 0, 9), now + 1s));
+	EXPECT_EQ(1U, table.size());
+	table.expire(now + 1h);
+	EXPECT_FALSE(isFree(0, 9));  // It is a lock of the new session now
+	table.releaseFid(b, 1);
+	EXPECT_EQ(0U, table.size());
+}
+
+TEST_F(TestKeptLocks, theyExpire) {
+	EXPECT_FALSE(table.nextExpiry().has_value());
+	ASSERT_TRUE(acquire(kept(a, 0, 9)));
+	endSession(a, now);
+	ASSERT_EQ(now + LockTable::KeepTime, table.nextExpiry());
+
+	table.expire(now + LockTable::KeepTime - 1ms);
+	EXPECT_FALSE(isFree(0, 9));
+	table.expire(now + LockTable::KeepTime);
+	EXPECT_TRUE(isFree(0, 9));
+	EXPECT_EQ(0U, table.size());
+	EXPECT_FALSE(table.nextExpiry().has_value());
+
+	// Somebody else can have had it since, so the owner must know
+	EXPECT_FALSE(reclaim(kept(b, 0, 9), now + LockTable::KeepTime, true));
+}
+
+TEST_F(TestKeptLocks, ownerReturnsBeforeTheOldSessionEnds) {
+	ASSERT_TRUE(acquire(kept(a, 0, 9)));
+	EXPECT_TRUE(reclaim(kept(b, 0, 9), now));
+	endSession(a, now);
+	EXPECT_FALSE(table.nextExpiry().has_value());
+	EXPECT_FALSE(isFree(0, 9));
+	EXPECT_EQ(1U, table.size());
+}
+
+TEST_F(TestKeptLocks, ownerReleasesOrChangesThemWithoutAsking) {
+	ASSERT_TRUE(acquire(kept(a, 0, 29)));
+	endSession(a, now);
+	EXPECT_TRUE(acquire(kept(b, 0, 9, false)));
+	ASSERT_TRUE(table.release(File, {10, 19}, kept(b, 0, 0).owner, MaxLocks).isOk());
+	EXPECT_TRUE(isFree(10, 19));
+	EXPECT_FALSE(isFree(20, 29));
+
+	table.expire(now + 1h);
+	EXPECT_TRUE(isFree(20, 29));
+	table.releaseFid(b, 1);
+	EXPECT_EQ(0U, table.size());
+}
+
+TEST_F(TestKeptLocks, onlyWhatWasHeldIsGivenBack) {
+	ASSERT_TRUE(acquire(kept(a, 0, 9)));
+	ASSERT_TRUE(acquire(kept(a, 10, 19, false)));
+	EXPECT_FALSE(reclaim(kept(b, 0, 20, false), now));
+	EXPECT_FALSE(reclaim(kept(b, 0, 19), now));
+	EXPECT_TRUE(reclaim(kept(b, 0, 19, false), now));  // Weaker than a part of it was
+	EXPECT_EQ(1U, table.size());
+}
+
+TEST_F(TestKeptLocks, othersAreReleasedWithTheSession) {
+	ASSERT_TRUE(acquire(lock(a, 0, 9)));
+	endSession(a, now);
+	EXPECT_EQ(0U, table.size());
+	EXPECT_FALSE(table.nextExpiry().has_value());
+
+	// Without a name of its own, a client is somebody else in each session
+	ASSERT_TRUE(acquire(lock(a, 0, 9)));
+	EXPECT_FALSE(reclaim(lock(b, 0, 9), now));
+}
+
+TEST_F(TestKeptLocks, theirNumberIsLimited) {
+	constexpr size_t PerSession = 256;
+	auto last = LockTable::SessionId{0};
+	for (size_t taken = 0; taken <= LockTable::MaxKept; taken += PerSession) {
+		last = table.newSession();
+		for (size_t i = 0; i < PerSession; ++i) {
+			ASSERT_TRUE(*table.acquire(kept(last, 2 * (taken + i), 2 * (taken + i)), PerSession));
+		}
+		endSession(last, now);
+	}
+	EXPECT_EQ(LockTable::MaxKept, table.size());
+	table.releaseKept();
+	EXPECT_EQ(0U, table.size());
+}
+
+TEST_F(TestKeptLocks, afterARestart) {
+	auto restarted = LockTable{now};
+	auto const wanted = kept(1, 0, 9);
+	auto const isGivenBack = [&](uint64 path, auto after, bool isRecent = true) {
+		auto lock = wanted;
+		lock.path = path;
+		auto const result = *restarted.reclaim(lock, MaxLocks, isRecent, now + after);
+		restarted.releaseFid(1, 1);
+		return result;
+	};
+
+	EXPECT_TRUE(isGivenBack(5, 1s));
+	EXPECT_FALSE(isGivenBack(5, 1s, false));  // The server before may have given it to others
+	EXPECT_FALSE(isGivenBack(5, LockTable::KeepTime));
+
+	// Somebody was faster, and has released it already
+	auto other = lock(2, 5, 5, false);
+	other.path = 5;
+	restarted.noteTaken(other, now + 1s);
+	EXPECT_FALSE(isGivenBack(5, 2s));
+	EXPECT_TRUE(isGivenBack(6, 2s));
+
+	auto shared = wanted;
+	shared.isExclusive = false;
+	EXPECT_TRUE(*restarted.reclaim(shared, MaxLocks, true, now + 2s));
+
+	// It does not know what it has forgotten
+	for (uint64 i = 0; i <= LockTable::MaxKept; ++i) {
+		other.path = 100 + i;
+		restarted.noteTaken(other, now + 3s);
+	}
+	EXPECT_FALSE(isGivenBack(6, 4s));
 }

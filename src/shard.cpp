@@ -43,6 +43,7 @@ Shard::Shard(std::unique_ptr<Reactor>&& reactor, kasofs::Vfs& vfs, MemoryManager
 	, _log{log}
 	, _metrics{metrics}
 	, _buffers{std::make_shared<BufferPool>(*this, memManager)}
+	, _locks{Clock::Source::now()}
 	, _changes{*this, vfs}
 	, _gate{*this}
 	, _clock{Clock::Source::now()}
@@ -87,11 +88,11 @@ Shard::end() noexcept {
 	while (auto* const session = _sessions.back()) {
 		session->terminate();
 	}
-
 	while (_jobCount > 0) {
 		sleep(NoLimit);
 		runTasks();
 	}
+	_locks.releaseKept();
 	while (_callerCount.load() > 0) {  // Such as the thread that has just returned the last job
 		std::this_thread::yield();
 	}
@@ -273,6 +274,7 @@ Shard::turn(std::chrono::milliseconds limit) {
 		auto& member = static_cast<ShardMember&>(entry);
 		guarded(member, [&]() { member.onClock(_now); });
 	});
+	_locks.expire(_now);
 	askSilentClients();
 	return true;
 }
@@ -300,6 +302,9 @@ Shard::timeToSleep(std::chrono::milliseconds limit) noexcept {
 	if (AsksByItself && _levels.sessions > 0) {
 		auto const look = _probes.next(_chunks.size());
 		next = next ? std::min(*next, look) : look;
+	}
+	if (auto const expiry = _locks.nextExpiry()) {
+		next = next ? std::min(*next, *expiry) : *expiry;
 	}
 	if (!next) {
 		return limit;

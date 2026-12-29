@@ -469,6 +469,11 @@ useDisk(Client& client, std::string const& notes) {
 	client.receive();
 	client.post(styxe::Request::Read{File, 0, 512 * 1024});
 	client.receive();
+	// The server keeps them when the connection ends, and gives them back to the next client, as it has the same name
+	for (uint32 const flags : {4U | 2U | 8U, 4U}) {
+		client.post(styxe::_9P2000L::Request::Lock{File, styxe::_9P2000L::LockType::WriteLock, flags, 0, 10, 1, "me"});
+		client.receive();
+	}
 	changeNames(client, Disk);
 }
 

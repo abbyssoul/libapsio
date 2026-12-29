@@ -468,7 +468,8 @@ reasons, and what it costs.
 
 A session ends when the client disconnects, sends an ill-formed request or exceeds a deadline, or when the server
 ends. All ways do the same: every fid is clunked, which closes its file, releases its locks and removes a file opened
-with `ORCLOSE`, unless there is no memory to look up its name. Then the socket is closed.
+with `ORCLOSE`, unless there is no memory to look up its name. Then the socket is closed. Locks of clients that ask for
+it are [kept for 30 seconds](kept-locks.md), so that they can come back.
 
 A thread may still work for it. Its job is then given back to the shard, which finds that nobody waits for it. While a
 thread sends, it keeps the session's connection, and the socket is closed after that.

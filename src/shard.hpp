@@ -256,7 +256,7 @@ private:
 	/// Memory that they have lent knows them by weak pointers.
 	std::shared_ptr<PipePool>			_pipes{std::make_shared<PipePool>()};
 	std::shared_ptr<BufferPool>			_buffers;
-	LockTable							_locks{};
+	LockTable							_locks;
 	ChangeHub							_changes;
 	SendGate							_gate;
 	OwnerNames							_ownerNames{};

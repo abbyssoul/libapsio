@@ -164,9 +164,10 @@ SessionProtocolHandler::clunk(styxe::Fid fid) {
 
 
 void
-SessionProtocolHandler::clunkAll() {
+SessionProtocolHandler::clunkAll(LockTable::TimePoint now) {
 	while (!_fidToEntry.empty()) {
 		auto const fid = _fidToEntry.begin()->first;
+		locks().keep(_lockSession, fid, _fidToEntry.begin()->second.node, now);
 		if (runsOutOfMemory([&]() { clunk(fid); })) {
 			forget(fid);  // Its file stays if it was to be removed. Others must not be locked out in any case
 		}
@@ -589,6 +590,8 @@ protected:
 
 	/// Whether there are other threads to wait for files.
 	bool hasFileThreads() const noexcept { return _shard.hasThreadsForFiles(); }
+
+	LockTable::TimePoint now() const noexcept { return _shard.now(); }
 
 	Server::BaseConfig const&		config;
 
@@ -2001,7 +2004,8 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	/**
 	 * Advisory byte-range locks, @see LockTable. A request never waits: a lock that another process holds is reported
-	 * as blocked, and the client asks again. Locks are released with the fid they were taken through.
+	 * as blocked, and the client asks again. Locks are released with the fid they were taken through. They can be kept for
+	 * a client that has lost its connection, see docs/kept-locks.md.
 	 */
 	MaybeTransition operator()(styxe::_9P2000L::Request::Lock const& req) {
 		using styxe::_9P2000L::LockStatus;
@@ -2024,9 +2028,24 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseOk();
 		}
 
-		auto const maybeAcquired = locks.acquire(mv(*maybeLock), config.maxLocks);
+		auto const now = this->now();
+		if ((req.flags & styxe::_9P2000L::LockFlags::RECLAIM) != 0) {
+			auto const isRecent = (req.flags & LockTable::RecentFlag) != 0;
+			auto const maybeReclaimed = locks.reclaim(mv(*maybeLock), config.maxLocks, isRecent, now);
+			if (!maybeReclaimed) {
+				return responseNAK(maybeReclaimed.getError());
+			}
+
+			reply() << styxe::_9P2000L::Response::Lock{*maybeReclaimed ? LockStatus::SUCCESS : LockStatus::Failed};
+			return responseOk();
+		}
+
+		auto const maybeAcquired = locks.acquire(lock, config.maxLocks);
 		if (!maybeAcquired) {
 			return responseNAK(maybeAcquired.getError());
+		}
+		if (*maybeAcquired) {
+			locks.noteTaken(lock, now);
 		}
 
 		reply() << styxe::_9P2000L::Response::Lock{*maybeAcquired ? LockStatus::SUCCESS : LockStatus::BLOCKED};
@@ -2082,13 +2101,25 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return maybeRange.moveError();
 		}
 
+		auto path = uint64{0};
+		if (sessionHandler.locks().isStarting(now())) {  // The disk is asked for the node
+			if (auto const maybeNode = sessionHandler.vfs().nodeById((*maybeEntry).nodeId)) {
+				path = nodeToQid((*maybeEntry).nodeId, *maybeNode).path;
+			}
+		}
+		auto canReturn = false;
+		if constexpr (requires { req.flags; }) {
+			canReturn = (req.flags & LockTable::KeepFlag) != 0;
+		}
 		return Ok(LockTable::Lock{
 				(*maybeEntry).nodeId,
 				*maybeRange,
 				req.type == LockType::WriteLock,
 				LockTable::Owner{sessionHandler.lockSession(), req.proc_id,
-								 std::string{req.client_id.data(), req.client_id.size()}},
-				req.fid});
+								 std::string{req.client_id.data(), req.client_id.size()},
+								 sessionHandler.user(), canReturn},
+				req.fid,
+				path});
 	}
 
 	/// Make a symbolic link, in a mounted tree only. The client resolves links: the server never follows them.

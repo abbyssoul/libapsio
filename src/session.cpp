@@ -1591,7 +1591,7 @@ ClientSession::responseSizeOf(styxe::MessageHeader header, MemoryView payload) c
 void
 ClientSession::switchState(SessionHandler&& newHandler) {
 	if (auto* attached = std::get_if<SessionProtocolHandler>(&_protocolHandler)) {
-		attached->clunkAll();
+		attached->clunkAll(_shard.now());
 	}
 
 	_protocolHandler = mv(newHandler);
