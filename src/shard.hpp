@@ -31,6 +31,7 @@
 #include "hostAccounts.hpp"
 #include "intrusiveList.hpp"
 #include "job.hpp"
+#include "keepAlive.hpp"
 #include "levels.hpp"
 #include "lockTable.hpp"
 #include "outOfMemory.hpp"
@@ -220,7 +221,7 @@ private:
 	};
 
 	/// Slots do not move, and their number grows with that of members.
-	static constexpr size_t ChunkSize = 1024;
+	static constexpr size_t ChunkSize = ProbeSchedule::ChunkSize;
 	using Chunk = std::array<Slot, ChunkSize>;
 
 	static constexpr Solace::uint32 NoSlot = ~Solace::uint32{0};
@@ -240,6 +241,7 @@ private:
 	void runTasks() noexcept;
 	void onEvent(Event const& event);
 	void advanceReady();
+	void askSilentClients() noexcept;
 
 	/// End all sessions, and wait for the threads that work for them.
 	void end() noexcept;
@@ -261,6 +263,7 @@ private:
 	Levels								_levels{};
 	Clock								_clock;
 	HandshakeGate						_handshakes;
+	ProbeSchedule						_probes;
 	TimePoint							_now;
 
 	std::vector<std::shared_ptr<ListenerBase>>	_listeners{};

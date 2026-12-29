@@ -25,6 +25,7 @@
 #endif
 
 #include "handOver.hpp"
+#include "keepAlive.hpp"
 #include "socketPath.hpp"
 
 #include <asio/ip/tcp.hpp>
@@ -39,7 +40,7 @@
 #else
 #include <fcntl.h>
 #include <netinet/in.h>  // IPPROTO_TCP
-#include <netinet/tcp.h>  // TCP_KEEPIDLE
+#include <netinet/tcp.h>  // TCP_NODELAY
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>  // sockaddr_un
@@ -273,12 +274,6 @@ apsio::impl::adoptSocket(int descriptor) noexcept {
 
 namespace /*anonymous*/ {
 
-void
-setOption(apsio::impl::NativeSocket connection, int level, int option, int value) noexcept {
-	::setsockopt(connection, level, option, reinterpret_cast<char const*>(&value), sizeof(value));
-}
-
-
 /**
  * Do not let clients wait for acknowledgements for long. After a pause, one can send about 14 KiB, less than a record of
  * TLS. If more has to follow for the server to have anything to read or answer, it waits for the acknowledgement, which
@@ -303,18 +298,8 @@ limitAckDelay([[maybe_unused]] apsio::impl::NativeSocket connection) noexcept {
 void
 apsio::impl::prepareRemoteConnection(NativeSocket connection) noexcept {
 	setOption(connection, IPPROTO_TCP, TCP_NODELAY, 1);
-	setOption(connection, SOL_SOCKET, SO_KEEPALIVE, 1);
+	enableKeepAlive(connection);
 	limitAckDelay(connection);
-	// By default, the system waits for two hours. On Windows it still does
-#if defined(TCP_KEEPIDLE)
-	setOption(connection, IPPROTO_TCP, TCP_KEEPIDLE, KeepAliveIdle);
-#elif defined(TCP_KEEPALIVE)
-	setOption(connection, IPPROTO_TCP, TCP_KEEPALIVE, KeepAliveIdle);
-#endif
-#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
-	setOption(connection, IPPROTO_TCP, TCP_KEEPINTVL, KeepAliveInterval);
-	setOption(connection, IPPROTO_TCP, TCP_KEEPCNT, KeepAliveCount);
-#endif
 }
 
 

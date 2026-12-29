@@ -47,6 +47,7 @@ Shard::Shard(std::unique_ptr<Reactor>&& reactor, kasofs::Vfs& vfs, MemoryManager
 	, _gate{*this}
 	, _clock{Clock::Source::now()}
 	, _handshakes{*_buffers}
+	, _probes{Clock::Source::now()}
 	, _now{Clock::Source::now()}
 {}
 
@@ -272,6 +273,7 @@ Shard::turn(std::chrono::milliseconds limit) {
 		auto& member = static_cast<ShardMember&>(entry);
 		guarded(member, [&]() { member.onClock(_now); });
 	});
+	askSilentClients();
 	return true;
 }
 
@@ -294,6 +296,10 @@ Shard::timeToSleep(std::chrono::milliseconds limit) noexcept {
 	}
 	if (auto const look = _handshakes.nextLook(_now)) {
 		next = next ? std::min(*next, *look) : *look;
+	}
+	if (AsksByItself && _levels.sessions > 0) {
+		auto const look = _probes.next(_chunks.size());
+		next = next ? std::min(*next, look) : look;
 	}
 	if (!next) {
 		return limit;
@@ -352,6 +358,20 @@ Shard::advanceReady() {
 	while (auto* const member = ready.pop()) {
 		guarded(*member, [&]() { member->advance({}); });
 	}
+}
+
+
+void
+Shard::askSilentClients() noexcept {
+	if (!AsksByItself || _levels.sessions == 0) {
+		return;
+	}
+
+	_probes.advance(_now, _chunks.size(), [this](size_t index, bool isBeginning) {
+		if (auto* const member = slotAt(static_cast<uint32>(index)).member.get()) {
+			member->onProbeTurn(isBeginning);
+		}
+	});
 }
 
 

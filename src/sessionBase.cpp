@@ -18,6 +18,7 @@
  ******************************************************************************/
 #include "sessionBase.hpp"
 
+#include "keepAlive.hpp"
 #include "log.hpp"
 #include "outOfMemory.hpp"
 #include "shard.hpp"
@@ -60,6 +61,14 @@ SessionBase::leave() noexcept {
 	_shard.onSessionEnded(*this);
 	if (_isStarted) {
 		_shard.remove(*this);
+	}
+}
+
+
+void
+SessionBase::onProbeTurn(bool isBeginning) noexcept {
+	if (!_isTerminated && _connection.isRemote()) {
+		setKeepAliveIdle(_connection.native(), isBeginning ? KeepAliveIdleInTurn : KeepAliveIdle);
 	}
 }
 

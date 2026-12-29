@@ -63,6 +63,9 @@ public:
 	/// The clock has found this.
 	virtual void onClock(TimePoint now) = 0;
 
+	/// The turn to find out whether the client is still there begins or ends. @see ProbeSchedule
+	virtual void onProbeTurn([[maybe_unused]] bool isBeginning) noexcept {}
+
 	/// There was no memory to go on.
 	virtual void endWithoutMemory() noexcept = 0;
 

@@ -164,9 +164,17 @@ ends with the server, after checking that the path still names the socket it mad
 A Unix endpoint can use a socket that exists already, such as one that systemd passes to a service, with
 `inheritedSocket`. Then the listener leaves its file alone.
 
-Clients can vanish without a word, such as in a power cut. So the OS asks TCP clients that were silent for 60 s whether
-they are still there (keepalive), and ends the connection if there is no answer for another 60 s. A client that is only
+Clients can vanish without a word, such as in a power cut. So the OS asks silent TCP clients about once a minute whether
+they are still there (keepalive), and ends the connection if there is no answer for another minute. A client that is only
 quiet answers without noticing.
+
+On Linux, the shard says when a client is asked. The kernel's own timers for a minute are only exact to 4 s, so clients
+that connected together were all asked at the same moment. Thousands of these probes did not fit into a queue of 1,000
+packets, and healthy clients were taken for dead. Now each slot of the shard has its turn at a fixed time within 65 s
+(`ProbeSchedule`). Then `TCP_KEEPIDLE` is lowered to 10 s, and the kernel at once sends a probe if the client was silent
+for longer. 5 s later it is set to 80 s again. So this takes two system calls for each client in 65 s, and no memory. The
+kernel still repeats what is not answered every 10 s, and asks by itself if the shard is more than 14 s late. Other
+systems use their own timers only.
 
 A TCP port can be used again at once after a server has stopped (`SO_REUSEADDR`), but not while one listens on it.
 

@@ -247,6 +247,12 @@ apsio::impl::acceptConnection(NativeSocket listener, asio::error_code& ec) noexc
 }
 
 
+void
+apsio::impl::setOption(NativeSocket socket, int level, int option, int value) noexcept {
+	::setsockopt(socket, level, option, reinterpret_cast<char const*>(&value), sizeof(value));
+}
+
+
 asio::error_code
 apsio::impl::setNonBlocking(NativeSocket socket) noexcept {
 	asio::error_code ec;

@@ -7,6 +7,7 @@ set(TEST_SOURCE_FILES
         test_clock.cpp
         test_handshakeGate.cpp
         test_hostAccounts.cpp
+        test_keepAlive.cpp
         test_lockTable.cpp
         test_log.cpp
         test_reactor.cpp

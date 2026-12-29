@@ -119,6 +119,9 @@ asio::error_code startListening(NativeSocket socket, int backlog) noexcept;
 /// Take a connection from a socket that listens. It is in non-blocking mode. The error is a busy one if there is none.
 Socket acceptConnection(NativeSocket listener, asio::error_code& ec) noexcept;
 
+/// Set an option that the socket can do without: an error is ignored.
+void setOption(NativeSocket socket, int level, int option, int value) noexcept;
+
 /// All calls for this socket return at once from now on.
 asio::error_code setNonBlocking(NativeSocket socket) noexcept;
 

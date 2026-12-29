@@ -120,11 +120,6 @@ Solace::Result<ListeningSocket, asio::error_code>
 adoptSocket(int descriptor) noexcept;
 
 
-/// Seconds without traffic until the system asks whether a client is still there, between questions, and their number.
-constexpr int KeepAliveIdle = 60;
-constexpr int KeepAliveInterval = 10;
-constexpr int KeepAliveCount = 6;
-
 /**
  * Send small messages at once instead of waiting for more: a client may wait for them before it sends anything. And
  * notice clients that are gone without a word, such as after a power cut: nothing else would ever end their sessions.

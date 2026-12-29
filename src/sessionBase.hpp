@@ -64,6 +64,8 @@ public:
 	/// Begin to serve the client.
 	virtual void start() = 0;
 
+	void onProbeTurn(bool isBeginning) noexcept override;
+
 	/// End the session. Nothing of it uses the VFS after that, but for work that a thread has begun.
 	void terminate() noexcept;
 

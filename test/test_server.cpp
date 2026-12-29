@@ -20,6 +20,7 @@
  ******************************************************************************/
 #include <apsio/server.hpp>    // Class being tested.
 
+#include "keepAlive.hpp"
 #include "listener.hpp"
 #include "recordedLog.hpp"
 #include "tempDirectory.hpp"

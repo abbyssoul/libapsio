@@ -139,7 +139,8 @@ Each session has at most three limits: to attach, to receive, and to send. It is
   is what `Deadline` does now with Asio's timers. A busy session costs nothing there.
 - **A wheel of lists,** linked by numbers of slots, in steps of 16 ms. To set, move and drop takes the same time for any
   number of sessions, and no memory. Today's tests use limits from 50 ms on.
-- **An idle session without `idleTimeout` is not in it.** The keepalive of TCP finds clients that are gone.
+- **An idle session without `idleTimeout` is not in it.** The keepalive of TCP finds clients that are gone. The shard says
+  when it asks them, see `src/keepAlive.hpp`.
 - Turns to send, a second try to accept, and work of the application need a finer clock. They are a few fixed entries of
   the shard.
 
@@ -664,10 +665,14 @@ in the library. One showed that apsiod has to ignore `SIGPIPE`, which it does no
 
 **Found on the way, and not caused by this step:**
 
-- **Healthy clients that are idle can be taken for dead.** The kernel sends the probes of TCP (after 60 s, then up to six,
-  10 s apart) in bursts of thousands, as its timers are only exact to some seconds. Over loopback, whose queue holds 1,000
-  packets, 1,012 of 30,000 idle clients were closed after two minutes. Nobody was closed on the Pi with 500,000, but a
-  queue on the way can be too short there too. The shard could send probes itself, evenly.
+- **Healthy clients that were idle could be taken for dead.** The kernel sent the probes of TCP (after 60 s, then up to
+  six, 10 s apart) in bursts of thousands, as its timers are only exact to some seconds. Over loopback, whose queue holds
+  1,000 packets, 1,012 of 30,000 idle clients were closed after two minutes. Nobody was closed on the Pi with 500,000, but
+  a queue on the way can be too short there too. *Fixed since:* the shard spreads the probes, see
+  [Listening](../design.md#listening). With 60,000 idle clients over loopback for 140 s, the server of step 6 closed
+  1,222 of them: up to 8,689 probes went out within 0.1 s, and 190,848 packets were dropped. Now none is closed, and none
+  dropped. The server takes 0.7 % of a core for that, before it was 0.1 %. 83,879 others were all still there after almost
+  two hours, with 115 to 202 probes in each 0.1 s.
 - **`MemoryGuard` is too slow for a small service with `MemoryMax`:** 40,000 clients that all write 64 KiB over
   loopback at once ended a daemon with 1 GiB, with step 5 as well. The test that apsiod asks for, 100,000 writers on a
   real network, was not repeated.

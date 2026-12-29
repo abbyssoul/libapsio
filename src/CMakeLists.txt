@@ -8,6 +8,7 @@ set(SOURCE_FILES
     handOver.cpp
     hostAccounts.cpp
     job.cpp
+    keepAlive.cpp
     listener.cpp
     lockTable.cpp
     log.cpp
