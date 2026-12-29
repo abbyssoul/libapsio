@@ -102,7 +102,8 @@ its threads. Without one, that is done on the server's thread.
 | --- | --- | --- |
 | `authPolicy` | denies everyone | Who can attach, see [Authentication](#authentication) |
 | `newFileKind` | none | Driver and node type of the files clients create. Without it they can create only directories |
-| `maxConnections` | 32 | A connection over the limit is closed at once |
+| `maxConnections` | 32 | A connection over the limit is closed at once. With TLS, it counts when its handshake is done |
+| `maxConnectionsPerUser` | none | The same for each user, by the name in the certificate. So one user can not lock out others |
 | `backlog` | 4096 | Connections the OS keeps waiting to be accepted: all clients come back at once after a restart. The OS can have a lower limit |
 | `tls` | none | Certificates of a `tls:` endpoint and of its users, see [TLS](#tls). Only such an endpoint has it |
 | `forwardTo` | none | Directory of Unix sockets to pass TLS connections to, see [Forwarding](#forwarding) |
@@ -191,7 +192,11 @@ makes the client wait.
 ## TLS
 
 A `tls:` endpoint speaks TLS 1.3 and requires a certificate of the client. The handshake is part of the session: it
-counts towards `maxConnections`, and has `requestTimeout` and `authTimeout`. No 9P is read before it succeeds. A client is accepted in one of two ways:
+has `requestTimeout` and `authTimeout`, and no 9P is read before it succeeds. Only then the connection counts towards
+`maxConnections`. Before, a few clients without a certificate could take all places, and nobody else got in. What
+unfinished handshakes can take is limited in [another way](#how-many-handshakes-at-once).
+
+A client is accepted in one of two ways:
 
 - **Its key is listed** in `TlsConfig::pinnedKeysFile`, with the name of its user. Nothing else in the certificate
   matters.

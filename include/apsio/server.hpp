@@ -120,10 +120,18 @@ public:
 		Solace::Optional<NodeKind>	newFileKind{};
 
 		/**
-		 * Maximum number of concurrent connections to this endpoint. A connection over the limit is closed at once. Each
-		 * takes a file descriptor of the process at least, so its limit has to allow for them.
+		 * Maximum number of concurrent connections to this endpoint. A connection over the limit is closed at once.
+		 * Each takes a file descriptor of the process at least, so its limit has to allow for them. With TLS, a
+		 * connection counts from the time when the certificate of its client was accepted. Otherwise anybody could take
+		 * all places without one. The number of unfinished handshakes is limited by the memory of the server.
 		 */
 		Solace::uint32		maxConnections{32};
+
+		/**
+		 * Maximum number of these that one user can have, by the name in the certificate. So it only has an effect for
+		 * a "tls" endpoint, where one user could lock out all others otherwise. Zero means no limit but that for all.
+		 */
+		Solace::uint32 maxConnectionsPerUser{0};
 
 		/**
 		 * Connections that the system keeps until they are accepted. More are not refused: their clients try again after

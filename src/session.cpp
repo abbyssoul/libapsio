@@ -143,7 +143,7 @@ reportOf(RequestTiming const& timing, MemoryView response) noexcept {
 
 apsio::Result<std::shared_ptr<ClientSession>>
 ClientSession::make(Connection&& connection, Auth::Peer peer, Shard& shard, std::shared_ptr<Endpoint> endpoint) {
-	auto ownMemory = shard.buffers().reserve(sizeof(ClientSession) + TypicalStateSize);
+	auto ownMemory = shard.buffers().reserve(sizeof(ClientSession) + TypicalStateSize + endpoint->memoryOfPlace());
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
@@ -542,6 +542,11 @@ ClientSession::establish(Text& text) {
 	}
 	if (next != Next::Done) {
 		_handshakeWants = (next == Next::Writable);
+		return;
+	}
+
+	if (wasHandshake && !takePlace(log())) {
+		terminate();
 		return;
 	}
 

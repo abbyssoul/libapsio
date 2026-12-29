@@ -30,6 +30,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 
 namespace apsio::impl {
@@ -46,13 +47,24 @@ struct Endpoint {
 	std::string					name{};  //!< For the log
 	Server::BaseConfig			config{};
 	Auth::Policy				authPolicy{};
-	Solace::uint32				clientCount{0};
+	Solace::uint32				clientCount{0};	 //!< Those who have a place, @see Server::BaseConfig::maxConnections
+
+	/// How many places each user has. Only used if that is limited.
+	using UserPlaces = std::unordered_map<std::string, Solace::uint32>;
+	UserPlaces userPlaces{};
+
+	/// What an entry of userPlaces takes. An authority does not issue certificates for names that are much longer.
+	static constexpr size_t MemoryOfUser = 256;
+
+	/// For each session, besides itself.
+	size_t memoryOfPlace() const noexcept { return config.maxConnectionsPerUser == 0 ? 0 : MemoryOfUser; }
 };
 
 
 /**
- * A connection of a client. It belongs to its shard, which ends all sessions before it is gone itself. From the time when
- * it is made until it ends, it is one of the sessions of the shard, and counts as a client of its endpoint.
+ * A connection of a client. It belongs to its shard, which ends all sessions before it is gone itself. From the time
+ * when it is made until it ends, it is one of the sessions of the shard. It takes a place of its endpoint at once, or
+ * if it begins with a handshake, when that is done: whoever has no certificate must not keep others out.
  */
 class SessionBase
 	: public ShardMember
@@ -87,6 +99,11 @@ protected:
 	/// Have the shard serve this from now on. @throws std::bad_alloc
 	void join();
 
+	/// The handshake is done: count this as a client. @return False if there is no place for it, which was logged and
+	/// reported. It has to end then. @throws std::bad_alloc
+	[[nodiscard]]
+	bool takePlace(Log const& log);
+
 	/// Give everything back that this has, and stop to wait for its sockets. It ends then.
 	virtual void release() noexcept = 0;
 
@@ -105,6 +122,9 @@ protected:
 
 private:
 	void leave() noexcept;
+
+	bool							  _hasPlace{false};
+	Endpoint::UserPlaces::value_type* _userPlaces{nullptr};	 //!< Of its user, if they are counted
 };
 
 }  // namespace apsio::impl

@@ -4246,6 +4246,30 @@ struct TestDiskSession : public TestSession {
 }  // anonymous namespace
 
 
+TEST_F(TestDiskSession, wstatTellsTheOldName) {
+	auto const names =
+		std::vector<std::pair<std::string, std::string>>{{"old-1", "new-1"},
+														 {"ab", "a name that is longer"},
+														 {"another name that is long", "b"},
+														 {"a long name, the first", "a long name, the second"}};
+	for (auto const& [oldName, newName] : names) {
+		put(oldName.c_str(), "");
+	}
+	auto watcher = connectToDisk(ChangesVersion);
+	openNews(watcher);
+	auto const root	  = watch(watcher, RootFid);
+	auto	   client = connectToDisk(styxe::kProtocolVersion);
+	for (auto const& [oldName, newName] : names) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, StringView{oldName.c_str()})));
+		auto stat = dontTouch();
+		stat.name = StringView{newName.c_str()};
+		ASSERT_TRUE(is<styxe::Response::WStat>(client.call(wstat(2, stat))));
+		EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, oldName}, {ChangeKind::Name, root, newName}}),
+				  nextNews(watcher));
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+	}
+}
+
 TEST_F(TestDiskSession, linuxFilesAreThoseOfTheDisk) {
 	put("notes", "hello");
 	auto client = connectToDisk();

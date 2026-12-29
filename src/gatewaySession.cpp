@@ -84,7 +84,7 @@ GatewaySession::GatewaySession(Connection&& client, std::shared_ptr<std::string 
 apsio::Result<std::shared_ptr<GatewaySession>>
 GatewaySession::make(Connection&& client, std::shared_ptr<std::string const> directory, Shard& shard,
 					 std::shared_ptr<Endpoint> endpoint) {
-	auto ownMemory = shard.buffers().reserve(sizeof(GatewaySession));
+	auto ownMemory = shard.buffers().reserve(sizeof(GatewaySession) + endpoint->memoryOfPlace());
 	if (!ownMemory) {
 		return ownMemory.moveError();
 	}
@@ -371,6 +371,10 @@ GatewaySession::shakeHands() {
 	if (!isSocketName(_connection.user()) || pathOfBackend().size() > MaxSocketPathLength) {
 		log().warning("Forwarding refused: a user can not have this name");
 		count(ClientEvent::Failed);
+		terminate();
+		return;
+	}
+	if (!takePlace(log())) {
 		terminate();
 		return;
 	}

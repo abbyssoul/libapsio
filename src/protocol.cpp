@@ -1381,7 +1381,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		// A new name needs write permission to the directory and a name that is free.
-		Optional<StringView> oldName;
+		Optional<NameCopy> oldName;	 // The VFS changes its own one before it tells others what was renamed
 		if (!stat.name.empty()) {
 			if (fidEntry.isRoot()) {
 				if (!stat.name.equals("/")) {
@@ -1407,7 +1407,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 						return responseNAK(GenericError::EXIST, "wstat: rename");
 					}
 
-					oldName = *maybeName;
+					oldName = NameCopy{*maybeName};
 				}
 			}
 		}
@@ -1420,7 +1420,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		if (oldName) {
-			auto renamed = vfs.rename(user, fidEntry.parentId, *oldName, stat.name);
+			auto renamed = vfs.rename(user, fidEntry.parentId, (*oldName).view(), stat.name);
 			if (!renamed) {
 				return responseNAK(renamed.getError());
 			}

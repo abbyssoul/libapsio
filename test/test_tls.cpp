@@ -758,6 +758,69 @@ TEST_F(TestTls, stalledHandshakeIsEnded) {
 	EXPECT_EQ(Outcome::Attached, attachWith(issueFor(_me), _me));  // Its place is free again
 }
 
+TEST_F(TestTls, clientsWithoutCertificateTakeNoPlace) {
+	_config.maxConnections = 2;
+	listen();
+	auto const mine		 = issueFor(_me);
+	auto	   strangers = std::vector<asio::ip::tcp::socket>{};
+	for (int i = 0; i < 8; ++i) {
+		strangers.emplace_back(_iocontext).connect({asio::ip::address_v4::loopback(), _port});
+	}
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == strangers.size(); }));
+
+	auto first = connect(&mine);
+	EXPECT_EQ(Outcome::Attached, first.attach(_me));
+	{
+		auto second = connect(&mine);
+		EXPECT_EQ(Outcome::Attached, second.attach(_me));
+		EXPECT_EQ(Outcome::NoSession, attachWith(mine, _me));  // At once, as there is no place
+		EXPECT_EQ(1, _metrics.count(ClientEvent::RefusedFull));
+	}
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == strangers.size() + 1; }));
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+}
+
+TEST_F(TestTls, placeCanBeGoneWhenTheHandshakeIsDone) {
+	_config.maxConnections = 1;
+	listen();
+	auto const mine = issueFor(_me);
+
+	auto context = asio::ssl::context{asio::ssl::context::tls_client};
+	SSL_CTX_use_certificate(context.native_handle(), mine.certificate.get());
+	SSL_CTX_use_PrivateKey(context.native_handle(), mine.key.get());
+	auto slow = asio::ssl::stream<asio::ip::tcp::socket>{_iocontext, context};
+	slow.next_layer().connect({asio::ip::address_v4::loopback(), _port});
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == 1; }));
+
+	auto fast = connect(&mine);
+	EXPECT_EQ(Outcome::Attached, fast.attach(_me));
+	ASSERT_TRUE(
+		succeeds(_iocontext, [&](auto handler) { slow.async_handshake(asio::ssl::stream_base::client, handler); }));
+	char	   buffer;
+	auto const end =
+		outcomeOf(_iocontext, [&](auto handler) { slow.async_read_some(asio::buffer(&buffer, 1), handler); });
+	ASSERT_TRUE(end);
+	EXPECT_TRUE(*end);
+	EXPECT_EQ(1, _metrics.count(ClientEvent::RefusedFull));
+	EXPECT_TRUE(fast.isAlive());
+}
+
+TEST_F(TestTls, placesOfOneUserAreLimited) {
+	_config.maxConnectionsPerUser = 2;
+	listen();
+	auto const mine	 = issueFor(_me);
+	auto	   first = connect(&mine);
+	EXPECT_EQ(Outcome::Attached, first.attach(_me));
+	{
+		auto second = connect(&mine);
+		EXPECT_EQ(Outcome::Attached, second.attach(_me));
+		EXPECT_EQ(Outcome::NoSession, attachWith(issueFor(_me), _me));  // Another certificate, but the same user
+		EXPECT_TRUE(_log.has(LogLevel::Warning, "user '" + _me + "' has too many"));
+	}
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == 1; }));
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
+}
+
 namespace {
 
 struct LittleMemory {
@@ -1608,6 +1671,25 @@ TEST_P(TestForwardingTo, eachSideNoticesTheEndOfTheOther) {
 	ASSERT_EQ(Outcome::Attached, client.attach(_me));
 	EXPECT_EQ(0, client.call(styxe::Request::Version{16, styxe::kProtocolVersion}));  // Ends the session of the user
 	EXPECT_TRUE(runUntil(_iocontext, areAllEnded));
+}
+
+TEST_P(TestForwardingTo, oneUserCanNotTakeAllPlaces) {
+	_config.maxConnections		  = 3;
+	_config.maxConnectionsPerUser = 1;
+	serve(_me);
+	serve("other");
+	listen();
+	auto const mine = issueFor(_me);
+	{
+		auto client = connect(&mine);
+		ASSERT_EQ(Outcome::Attached, client.attach(_me));
+		EXPECT_EQ(Outcome::NoSession, attachWith(mine, _me));
+		EXPECT_EQ(1, _metrics.count(ClientEvent::RefusedFull));
+		EXPECT_EQ(Outcome::Attached, attachWith(issueFor("other"), _me));  // The server there lets me in
+		EXPECT_TRUE(client.isAlive());
+	}
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions == 0; }));
+	EXPECT_EQ(Outcome::Attached, attachWith(mine, _me));
 }
 
 TEST_P(TestForwardingTo, reloadEndsSessionsOfRevokedCertificates) {

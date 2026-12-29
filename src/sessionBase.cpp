@@ -23,6 +23,8 @@
 #include "outOfMemory.hpp"
 #include "shard.hpp"
 
+#include <utility>  // std::exchange
+
 
 using namespace Solace;
 using namespace apsio;
@@ -36,7 +38,10 @@ SessionBase::SessionBase(Shard& shard, std::shared_ptr<Endpoint> endpoint, Conne
 	, _connection{mv(connection)}
 	, _ownMemory{mv(ownMemory)}
 {
-	_endpoint->clientCount += 1;
+	if (!_connection.isInHandshake()) {
+		_endpoint->clientCount += 1;
+		_hasPlace = true;
+	}
 	_shard.onSessionMade(*this);
 }
 
@@ -55,9 +60,43 @@ SessionBase::join() {
 }
 
 
+bool
+SessionBase::takePlace(Log const& log) {
+	auto const& config = _endpoint->config;
+	if (_endpoint->clientCount >= config.maxConnections) {
+		log.error("Connection refused: '{}' has too many clients", _endpoint->name);
+		count(ClientEvent::RefusedFull);
+		return false;
+	}
+
+	if (config.maxConnectionsPerUser != 0) {
+		auto& places = *_endpoint->userPlaces.try_emplace(_connection.user(), 0).first;
+		if (places.second >= config.maxConnectionsPerUser) {
+			log.warning("Connection refused: user '{:.100}' has too many", places.first);
+			count(ClientEvent::RefusedFull);
+			return false;
+		}
+		places.second += 1;
+		_userPlaces = &places;
+	}
+
+	_endpoint->clientCount += 1;
+	_hasPlace = true;
+	return true;
+}
+
+
 void
 SessionBase::leave() noexcept {
-	_endpoint->clientCount -= 1;
+	if (std::exchange(_hasPlace, false)) {
+		_endpoint->clientCount -= 1;
+	}
+	if (auto* const places = std::exchange(_userPlaces, nullptr)) {
+		places->second -= 1;
+		if (places->second == 0) {
+			_endpoint->userPlaces.erase(_endpoint->userPlaces.find(places->first));
+		}
+	}
 	_shard.onSessionEnded(*this);
 	if (_isStarted) {
 		_shard.remove(*this);
