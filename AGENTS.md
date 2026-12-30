@@ -70,6 +70,10 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - Locks are kept for a client that lost its connection, see `docs/kept-locks.md`. *Success* to a reclaim promises that
   nobody else had the lock in between. When in doubt answer *failed*: the program then opens its file again, while a wrong
   *success* damages files. Clients count on the 30 seconds, so never make them shorter.
+- A `Tlock` that waits is held for `lockWait` at most, and that must stay short: Linux can not interrupt a program while a
+  request has no answer. Whoever releases or downgrades a lock in `LockTable` has to call `tellWaiters`.
+- Linux asks for attributes with the fid of the name, even for a program that has the file open with another one, and copies
+  open fids of files with several names. So use `requiresFile` for attributes, and let `Twalk` without names copy open fids.
 - Measure with `RequestTiming`, see `src/levels.hpp`, and only if there is a `MetricsSink`. Every way in which a request
   can end has to report it and to give back what it counted, or a queue seems to grow for ever.
 - Keep requests in their order of arrival, except reads, writes and `fsync`. `fsync`, `setattr` and `wstat` come after

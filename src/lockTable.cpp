@@ -106,6 +106,13 @@ LockTable::acquire(Lock wanted, size_t maxLocks) {
 		fidNodes.reserve(fidNodes.size() + 1);
 	}
 
+	// Sharing what the same owner had for itself lets others have it too
+	auto const range	   = wanted.range;
+	auto const isDowngrade = !wanted.isExclusive && _waits.contains(key) &&
+							 std::ranges::any_of(nodeLocks, [&wanted](Lock const& held) noexcept {
+								 return held.isExclusive && overlaps(held.range, wanted.range);
+							 });
+
 	auto released = releaseIn(nodeLocks, wanted.range, wanted.owner, maxLocks, session);
 	if (!released) {
 		if (nodeLocks.empty()) {
@@ -127,6 +134,9 @@ LockTable::acquire(Lock wanted, size_t maxLocks) {
 	if (isNewFidNode) {
 		fidNodes.push_back(key);
 	}
+	if (isDowngrade) {
+		tellWaiters(key, range);
+	}
 
 	return Ok(true);
 }
@@ -142,6 +152,9 @@ LockTable::release(kasofs::INode::Id nodeId, Range range, Owner const& owner, si
 	auto result = releaseIn(nodeIt->second, range, owner, maxLocks, 0);
 	if (result && nodeIt->second.empty()) {
 		_byNode.erase(nodeIt);
+	}
+	if (result) {
+		tellWaiters(nodeKey(nodeId), range);
 	}
 
 	return result;
@@ -235,8 +248,62 @@ LockTable::releaseThrough(uint64 node, SessionId session, styxe::Fid fid) noexce
 	if (removed > 0) {
 		_totalLocks -= removed;
 		decrementSessionCount(session, removed);
+		tellWaiters(node, {0, std::numeric_limits<uint64>::max()});
 	}
 	return removed;
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Waiting for locks
+//----------------------------------------------------------------------------------------------------------------------
+
+LockTable::Wait::Wait(LockTable& table, Lock wanted, Waiter& waiter)
+	: _table{table}
+	, _wanted{mv(wanted)}
+	, _waiter{waiter} {
+	auto const key = nodeKey(_wanted.nodeId);
+	try {
+		_table._waits[key].push_back(this);
+	} catch (...) {
+		if (auto const it = _table._waits.find(key); it != _table._waits.end() && it->second.empty()) {
+			_table._waits.erase(it);
+		}
+		throw;
+	}
+}
+
+
+LockTable::Wait::~Wait() {
+	auto const it = _table._waits.find(nodeKey(_wanted.nodeId));
+	if (it == _table._waits.end()) {
+		return;
+	}
+	std::erase(it->second, this);
+	if (it->second.empty()) {
+		_table._waits.erase(it);
+	}
+}
+
+
+bool
+LockTable::hasRoomToWait(kasofs::INode::Id nodeId) const noexcept {
+	auto const it = _waits.find(nodeKey(nodeId));
+	return it == _waits.end() || it->second.size() < MaxWaits;
+}
+
+
+void
+LockTable::tellWaiters(uint64 node, Range released) const noexcept {
+	auto const it = _waits.find(node);
+	if (it == _waits.end()) {
+		return;
+	}
+	for (auto const* const wait : it->second) {
+		if (overlaps(wait->wanted().range, released) && !findConflict(wait->wanted())) {
+			wait->_waiter.onLockFree();
+		}
+	}
 }
 
 

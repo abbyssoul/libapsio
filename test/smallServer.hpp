@@ -135,8 +135,9 @@ struct Client {
 	Client(Client const&)			  = delete;
 	Client& operator= (Client const&) = delete;
 
+	/// Send a request. @return Its tag.
 	template <typename Request>
-	void post(Request const& request) {
+	styxe::Tag post(Request const& request) {
 		byte buffer[1024];
 		auto stream	 = ByteWriter{wrapMemory(buffer)};
 		auto message = styxe::RequestWriter{stream, ++_tag};
@@ -149,6 +150,7 @@ struct Client {
 		if (send(data.dataAddress(), data.size()) != static_cast<ssize_t>(data.size())) {
 			throw std::runtime_error("send");
 		}
+		return _tag;
 	}
 
 	/// Wait for a response. @return Size of its payload, or -1 if it is an error.

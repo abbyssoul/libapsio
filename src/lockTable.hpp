@@ -84,6 +84,38 @@ struct LockTable {
 		Solace::uint64		path{0};  //!< Of the file's qid. Unlike the node's id, it is the same after a restart
 	};
 
+	/// Most requests that can wait for locks of one file: each lock that is released is compared with all of them.
+	static constexpr size_t MaxWaits = 256;
+
+	/// Who waits for a lock.
+	struct Waiter {
+		/// The lock could be taken now. Others may be told as well, so it can be gone. Nothing may be done at once.
+		virtual void onLockFree() noexcept = 0;
+
+	protected:
+		~Waiter() = default;
+	};
+
+	/// While this exists, a waiter is told when a lock can be taken.
+	class Wait {
+	public:
+		/// @throws std::bad_alloc if there is no memory to take note of it. @see hasRoomToWait
+		Wait(LockTable& table, Lock wanted, Waiter& waiter);
+		~Wait();
+
+		Wait(Wait const&)			  = delete;
+		Wait& operator= (Wait const&) = delete;
+
+		Lock const& wanted() const noexcept { return _wanted; }
+
+	private:
+		friend struct LockTable;
+
+		LockTable& _table;
+		Lock	   _wanted;
+		Waiter&	   _waiter;
+	};
+
 	explicit LockTable(TimePoint now = {}) noexcept
 		: _startedAt{now}
 	{}
@@ -118,6 +150,9 @@ struct LockTable {
 	releaseFid(SessionId session, styxe::Fid fid) noexcept;
 
 	size_t size() const noexcept { return _totalLocks; }
+
+	/// Whether one more request can wait for locks of a file.
+	bool hasRoomToWait(kasofs::INode::Id nodeId) const noexcept;
 
 	/**
 	 * The session of a fid ends. If all its locks are of owners who can return, they are kept for a while. Otherwise,
@@ -195,6 +230,9 @@ private:
 	bool
 	isHeld(Lock const& wanted) const noexcept;
 
+	/// Locks in a range of a node were released: tell those who can have them now, in the order in which they came.
+	void tellWaiters(Solace::uint64 node, Range released) const noexcept;
+
 	/// Release what a session has locked in a node through a fid. Returns how many locks that were.
 	size_t
 	releaseThrough(Solace::uint64 node, SessionId session, styxe::Fid fid) noexcept;
@@ -204,6 +242,7 @@ private:
 	std::unordered_map<FidKey, std::vector<Solace::uint64>, FidKeyHash>	_fidNodes;
 	size_t														_totalLocks{0};
 	SessionId													_nextSession{1};
+	std::unordered_map<Solace::uint64, std::vector<Wait const*>>		_waits{};
 
 	std::deque<Kept>											_kept{};  //!< In the order in which they expire
 	size_t														_keptCount{0};  //!< At most so many locks

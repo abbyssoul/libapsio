@@ -189,6 +189,7 @@ ClientSession::release() noexcept {
 	_kept = {};
 	_unsent = {};
 	_connection.endHandshake();
+	_lockWaits.clear();
 	runsOutOfMemory([this]() { switchState(UnversionedSessionHandler{config().maxMessageSize}); });
 
 	if (_isRegistered) {
@@ -362,7 +363,8 @@ ClientSession::advance(Event const& event) {
 	}
 
 	answerNews();
-	if (_waits == Waits::Slot) {  // An answer that has waited for the news has left one
+	answerLocks();
+	if (_waits == Waits::Slot) {  // An answer that has waited for the news or a lock has left one
 		handleRequests(text);
 	}
 	flush();
@@ -455,7 +457,17 @@ ClientSession::onClock(TimePoint now) {
 			return;
 		}
 	}
+	if (!_lockWaits.empty() && _lockWaits.front().until <= now) {
+		onLockFree();
+	}
 	setClock();
+}
+
+
+void
+ClientSession::onLockFree() noexcept {
+	_areLocksDue = true;
+	markReady();
 }
 
 
@@ -717,6 +729,7 @@ ClientSession::handleRequests(Text& text) {
 		if (_newsWait) {  // It may be over now, and others wait for its answer
 			answerNews();
 		}
+		answerLocks();
 		sendQueue();
 	}
 }
@@ -886,6 +899,11 @@ ClientSession::handleRequest(Request const& request) {
 	if (!maybeOutcome) {
 		end(maybeOutcome.getError());
 		return;
+	}
+
+	if (header.type == styxe::messageCodeOf<styxe::Request::Clunk>() ||
+		header.type == styxe::messageCodeOf<styxe::Request::Remove>()) {
+		_areLocksDue = true;  // It can have been the fid of one
 	}
 
 	auto& outcome = *maybeOutcome;
@@ -1335,6 +1353,68 @@ ClientSession::answerNews() {
 
 
 void
+ClientSession::answerLocks() {
+	while (_areLocksDue && !_isTerminated && !isSendBlocked()) {
+		_areLocksDue = false;
+		for (auto it = _lockWaits.begin(); it != _lockWaits.end();) {
+			if (isSendBlocked()) {  // Nobody would know that the lock was taken
+				_areLocksDue = true;
+				return;
+			}
+			auto const maybeOutcome = tryLock(*it);
+			if (!maybeOutcome) {
+				++it;
+				continue;
+			}
+
+			auto const tag	 = it->tag;
+			it				 = _lockWaits.erase(it);
+			auto const space = answerSpace();
+			if (_isTerminated) {
+				return;
+			}
+			auto writer		   = ByteWriter{space};
+			auto maybeResponse = writeLockAnswer(tag, *maybeOutcome, writer);
+			if (!maybeResponse) {
+				end(maybeResponse.getError());
+				return;
+			}
+
+			_isBusy = true;
+			answer(*maybeResponse, tag, {});  // Not measured: it is not the server that took the time
+			if (_isTerminated) {
+				return;
+			}
+		}
+	}
+}
+
+
+std::optional<apsio::Result<bool>>
+ClientSession::tryLock(LockWait const& waiting) {
+	auto const& wanted	   = waiting.wait.wanted();
+	auto* const handler	   = std::get_if<SessionProtocolHandler>(&_protocolHandler);
+	auto const	maybeEntry = handler ? handler->entryByFid(wanted.fid) : none;
+	auto const	isGone	   = !maybeEntry || (*maybeEntry).nodeId != wanted.nodeId || !handler->findOpened(wanted.fid);
+	if (waiting.isOver || isGone) {
+		return apsio::Result<bool>{types::okTag, false};
+	}
+
+	auto&	   locks = _shard.locks();
+	auto const now	 = _shard.now();
+	if (locks.findConflict(wanted)) {
+		return now >= waiting.until ? std::optional{apsio::Result<bool>{types::okTag, false}} : std::nullopt;
+	}
+
+	auto maybeAcquired = locks.acquire(wanted, config().maxLocks);
+	if (maybeAcquired && *maybeAcquired) {
+		locks.noteTaken(wanted, now);
+	}
+	return maybeAcquired;
+}
+
+
+void
 ClientSession::flush() {
 	if (_isTerminated) {
 		return;
@@ -1608,6 +1688,14 @@ ClientSession::switchState(SessionHandler&& newHandler) {
 	} else {
 		_newsWait.reset();
 	}
+	if (isAttached()) {
+		for (auto& waiting : _lockWaits) {
+			waiting.isOver = true;
+		}
+		_areLocksDue = true;
+	} else {
+		_lockWaits.clear();
+	}
 }
 
 
@@ -1619,7 +1707,39 @@ ClientSession::isPending(styxe::Tag tag) const noexcept {
 			return true;
 		}
 	}
-	return _newsWait && _newsWait->tag == tag;
+	auto const isLockWait = [tag](LockWait const& waiting) noexcept { return waiting.tag == tag; };
+	return (_newsWait && _newsWait->tag == tag) || std::ranges::any_of(_lockWaits, isLockWait);
+}
+
+
+bool
+ClientSession::awaitLock(styxe::Tag tag, LockTable::Lock const& wanted) {
+	if (config().lockWait <= Timeout{0} || _lockWaits.size() >= MaxLockWaits ||
+		!_shard.locks().hasRoomToWait(wanted.nodeId)) {
+		return false;
+	}
+
+	// Also what the heap and the lists take that it is in
+	auto const size		   = sizeof(LockWait) + wanted.owner.clientId.size() + 8 * sizeof(void*);
+	auto	   maybeMemory = _shard.buffers().reserveForWork(size);
+	if (!maybeMemory) {
+		return false;
+	}
+
+	_lockWaits.emplace_back(tag, _shard.now() + config().lockWait, maybeMemory.moveResult(), _shard.locks(), wanted,
+							*this);
+	return true;
+}
+
+
+void
+ClientSession::endLockWait(styxe::Tag tag) noexcept {
+	for (auto& waiting : _lockWaits) {
+		if (waiting.tag == tag) {
+			waiting.isOver = true;
+			_areLocksDue   = true;
+		}
+	}
 }
 
 
@@ -1731,7 +1851,7 @@ ClientSession::updateLimits() noexcept {
 		break;
 	case Expects::Request:
 		if (isNew) {  // A client that waits for a response is not idle
-			auto const isIdle = _jobCount == 0 && !isSendBlocked();
+			auto const isIdle = _jobCount == 0 && !isSendBlocked() && _lockWaits.empty();
 			_receiveBy = after(!isAttached() ? config().requestTimeout
 							   : isIdle ? config().idleTimeout : Timeout{0});
 		}
@@ -1757,7 +1877,8 @@ ClientSession::updateLimits() noexcept {
 void
 ClientSession::setClock() noexcept {
 	auto earliest = TimePoint{};
-	for (auto const limit : {_attachBy, _receiveBy, _sendBy}) {
+	auto const lockBy	= _lockWaits.empty() || isSendBlocked() ? TimePoint{} : _lockWaits.front().until;
+	for (auto const limit : {_attachBy, _receiveBy, _sendBy, lockBy}) {
 		if (limit != TimePoint{} && (earliest == TimePoint{} || limit < earliest)) {
 			earliest = limit;
 		}

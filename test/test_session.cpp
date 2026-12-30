@@ -1412,6 +1412,24 @@ TEST_F(TestSession, walkFromOpenFidFails) {
 	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2)));
 	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::READ})));
 	EXPECT_TRUE(isError(client.walk(2, 3, "dir")));
+	EXPECT_TRUE(isError(client.walk(2, 2)));
+}
+
+TEST_F(TestSession, openFidCanBeCopied) {
+	listen();
+	auto client = connect();
+	createInRoot(client, "notes");
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{2, styxe::OpenMode::RDWR})));
+	ASSERT_TRUE(is<styxe::Response::Write>(client.call(styxe::Request::Write{{2, 0}, wrapMemory("hello", 5)})));
+
+	// As Linux does if a file has several names. The copy names the file, and is not open
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(2, 3)));
+	EXPECT_TRUE(isError(client.call(styxe::Request::Read{3, 0, 5})));
+	ASSERT_TRUE(is<styxe::Response::Open>(client.call(styxe::Request::Open{3, styxe::OpenMode::READ})));
+	EXPECT_EQ("hello", readAll(client, 3));
+	ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+	EXPECT_EQ("hello", readAll(client, 3));
 }
 
 TEST_F(TestSession, attachSelectsTreeByPath) {
@@ -2447,6 +2465,234 @@ TEST_F(TestSession, locksAreKeptForAClientThatReturns) {
 		EXPECT_EQ(LockStatus::Failed, ask(client, "a", LockType::WriteLock, Reclaim));
 	}
 }
+
+
+namespace {
+
+using namespace std::chrono_literals;
+
+struct TestLockWaits : public TestSession {
+	static constexpr styxe::Fid File = 2;
+
+	void SetUp() override {
+		_config.lockWait = 60s;	 // Only for a test that wants it to end
+	}
+
+	void begin() {
+		listen();
+		auto base = connect();
+		createInRoot(base, "shared", 0666);
+	}
+
+	Client connectToFile() {
+		auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+		openShared(client);
+		return client;
+	}
+
+	static styxe::_9P2000L::Request::Lock waitingFor(byte type, uint32 process = 42, uint64 start = 0,
+													 uint64 length = 0) {
+		return {File, type, styxe::_9P2000L::LockFlags::BLOCK, start, length, process, "host"};
+	}
+
+	bool isAnswered(Client const& client) {
+		runServer();
+		return client.hasResponse();
+	}
+
+	static bool isServed(Client& client) {
+		return is<styxe::_9P2000L::Response::GetAttr>(
+			client.call(styxe::_9P2000L::Request::GetAttr{File, styxe::_9P2000L::AttributesMask::GET_ALL}));
+	}
+
+	/// Receive the answer to a request for a lock.
+	static byte statusOf(Client& client, styxe::Tag tag) {
+		auto const response = client.receive();
+		auto const status	= std::get_if<styxe::_9P2000L::Response::Lock>(&response);
+		return (status && client.receivedTag() == tag) ? status->status : byte{0xFF};
+	}
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestLockWaits, lockIsHandedOver) {
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+	EXPECT_EQ(LockStatus::BLOCKED, lock(client, LockType::WriteLock));  // It has not said that it waits
+
+	auto const tag = client.post(waitingFor(LockType::WriteLock));
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_TRUE(isServed(client));  // Other requests do not wait for it
+	EXPECT_FALSE(isAnswered(client));
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_TRUE(isAnswered(client));
+	EXPECT_EQ(LockStatus::SUCCESS, statusOf(client, tag));
+	EXPECT_EQ(LockStatus::BLOCKED, lock(holder, LockType::ReadLock));
+}
+
+TEST_F(TestLockWaits, itDoesNotMatterHowTheLockIsReleased) {
+	begin();
+	auto	   client		= connectToFile();
+	auto	   holder		= std::optional<Client>{connectToFile()};
+	auto const isHandedOver = [&](byte type, auto release) {
+		if (lock(*holder, LockType::WriteLock) != LockStatus::SUCCESS) {
+			return false;
+		}
+		auto const tag = client.post(waitingFor(type));
+		if (isAnswered(client)) {
+			return false;
+		}
+		release();
+		return isAnswered(client) && statusOf(client, tag) == LockStatus::SUCCESS &&
+			   lock(client, LockType::Unlock) == LockStatus::SUCCESS;
+	};
+
+	EXPECT_TRUE(isHandedOver(LockType::ReadLock, [&]() { lock(*holder, LockType::ReadLock); }));  // Shared from now on
+	EXPECT_TRUE(isHandedOver(LockType::WriteLock, [&]() { holder->call(styxe::Request::Clunk{File}); }));
+	openShared(*holder);
+	EXPECT_TRUE(isHandedOver(LockType::WriteLock, [&]() { holder.reset(); }));
+}
+
+TEST_F(TestLockWaits, severalWait) {
+	begin();
+	auto holder = connectToFile();
+	auto first	= connectToFile();
+	auto second = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock, 0, 20));
+
+	// Two of one client, and one of another
+	auto const tag	 = first.post(waitingFor(LockType::WriteLock, 1, 0, 10));
+	auto const other = first.post(waitingFor(LockType::WriteLock, 2, 10, 10));
+	auto const last	 = second.post(waitingFor(LockType::WriteLock, 3, 0, 10));
+	EXPECT_FALSE(isAnswered(first));
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock, 10, 10));
+	EXPECT_EQ(LockStatus::SUCCESS, statusOf(first, other));
+	EXPECT_FALSE(isAnswered(first));
+	EXPECT_FALSE(isAnswered(second));
+
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_EQ(LockStatus::SUCCESS, statusOf(first, tag));
+	EXPECT_FALSE(isAnswered(second));
+	EXPECT_TRUE(is<styxe::_9P2000L::Response::Lock>(
+		first.call(styxe::_9P2000L::Request::Lock{File, LockType::Unlock, 0, 0, 10, 1, "host"})));
+	EXPECT_EQ(LockStatus::SUCCESS, statusOf(second, last));
+}
+
+TEST_F(TestLockWaits, waitingEnds) {
+	_config.lockWait = 100ms;
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+
+	auto const startedAt = std::chrono::steady_clock::now();
+	auto const tag		 = client.post(waitingFor(LockType::WriteLock));
+	EXPECT_EQ(LockStatus::BLOCKED, statusOf(client, tag));
+	EXPECT_LE(100ms, std::chrono::steady_clock::now() - startedAt);
+
+	// Nothing is left of it
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+}
+
+TEST_F(TestLockWaits, noWaitingIfThatIsTurnedOff) {
+	_config.lockWait = 0ms;
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+	EXPECT_EQ(LockStatus::BLOCKED, statusOf(client, client.post(waitingFor(LockType::WriteLock))));
+}
+
+TEST_F(TestLockWaits, clientCanGiveUp) {
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+
+	// The answer to the flush comes last: the client can use the tag again then
+	auto	   tag	 = client.post(waitingFor(LockType::WriteLock));
+	auto const flush = client.post(styxe::Request::Flush{tag});
+	EXPECT_EQ(LockStatus::BLOCKED, statusOf(client, tag));
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.receive()));
+	EXPECT_EQ(flush, client.receivedTag());
+
+	// Without the file, there can be no lock of it
+	tag = client.post(waitingFor(LockType::WriteLock));
+	client.post(styxe::Request::Clunk{File});
+	auto isOver	  = false;
+	auto isClosed = false;
+	for (int i = 0; i < 2; ++i) {
+		auto const response = client.receive();
+		auto const status	= std::get_if<styxe::_9P2000L::Response::Lock>(&response);
+		isOver				= isOver || (status && status->status == LockStatus::BLOCKED);
+		isClosed			= isClosed || is<styxe::Response::Clunk>(response);
+	}
+	EXPECT_TRUE(isOver);
+	EXPECT_TRUE(isClosed);
+
+	{
+		auto gone = connectToFile();
+		gone.post(waitingFor(LockType::WriteLock));
+		EXPECT_FALSE(isAnswered(gone));
+	}
+	runServer();
+	EXPECT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));  // None of them has got it
+}
+
+TEST_F(TestLockWaits, newSessionEndsThem) {
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+	client.post(waitingFor(LockType::WriteLock));
+	EXPECT_FALSE(isAnswered(client));
+
+	ASSERT_TRUE(is<styxe::Response::Attach>(client.attach("owner")));  // It proposes a version first
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+}
+
+TEST_F(TestLockWaits, theirNumberIsLimited) {
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+	for (uint32 i = 0; i < impl::ClientSession::MaxLockWaits; ++i) {
+		client.post(waitingFor(LockType::ReadLock, i));
+	}
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(LockStatus::BLOCKED, statusOf(client, client.post(waitingFor(LockType::ReadLock, 1000))));
+
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	for (uint32 i = 0; i < impl::ClientSession::MaxLockWaits; ++i) {
+		EXPECT_TRUE(is<styxe::_9P2000L::Response::Lock>(client.receive()));
+	}
+}
+
+TEST_F(TestLockWaits, waitingIsNotIdle) {
+	_config.idleTimeout = 200ms;
+	_config.lockWait	= 500ms;
+	begin();
+	auto holder = connectToFile();
+	auto client = connectToFile();
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::WriteLock));
+	auto const tag = client.post(waitingFor(LockType::WriteLock));
+	auto const end = std::chrono::steady_clock::now() + 400ms;
+	while (std::chrono::steady_clock::now() < end) {
+		ASSERT_TRUE(isServed(holder));
+		_iocontext.run_for(20ms);
+	}
+	ASSERT_EQ(LockStatus::SUCCESS, lock(holder, LockType::Unlock));
+	EXPECT_EQ(LockStatus::SUCCESS, statusOf(client, tag));
+}
+
 
 TEST_F(TestSession, invalidLockRequestsFail) {
 	_config.maxLocks = 2;
@@ -4267,6 +4513,49 @@ TEST_F(TestDiskSession, wstatTellsTheOldName) {
 		EXPECT_EQ((std::vector<News>{{ChangeKind::Name, root, oldName}, {ChangeKind::Name, root, newName}}),
 				  nextNews(watcher));
 		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+	}
+}
+
+TEST_F(TestDiskSession, attributesOfRemovedFileThatIsOpen) {
+	auto	   client	  = connectToDisk();
+	auto	   other	  = connectToDisk();
+	auto const attributes = [](Client& from, styxe::Fid fid) {
+		return from.call(styxe::_9P2000L::Request::GetAttr{fid, styxe::_9P2000L::AttributesMask::GET_ALL});
+	};
+	for (auto const isReplaced : {false, true}) {
+		put("notes", "hello");
+		put("new", "newer");
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 2, "notes")));
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(2, 3)));
+		ASSERT_TRUE(is<styxe::Response::Walk>(other.walk(RootFid, 2, "notes")));
+		ASSERT_TRUE(
+			is<styxe::_9P2000L::Response::LOpen>(client.call(styxe::_9P2000L::Request::LOpen{3, LinuxReadWrite})));
+		if (isReplaced) {
+			ASSERT_TRUE(is<styxe::_9P2000L::Response::RenameAt>(
+				client.call(styxe::_9P2000L::Request::RenameAt{RootFid, "new", RootFid, "notes"})));
+		} else {
+			ASSERT_TRUE(is<styxe::_9P2000L::Response::UnlinkAt>(
+				client.call(styxe::_9P2000L::Request::UnlinkAt{RootFid, "notes", 0})));
+		}
+
+		// Linux asks with the fid that is not open
+		auto const attr = attributes(client, 2);
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::GetAttr>(attr));
+		EXPECT_EQ(0U, std::get<styxe::_9P2000L::Response::GetAttr>(attr).nlink);
+		EXPECT_EQ(5U, std::get<styxe::_9P2000L::Response::GetAttr>(attr).size);
+		styxe::_9P2000L::Request::SetAttr change{};
+		change.fid	 = 2;
+		change.valid = styxe::_9P2000L::SetAttributesMaks::SET_MODE;
+		change.mode	 = 0600;
+		EXPECT_TRUE(is<styxe::_9P2000L::Response::SetAttr>(client.call(change)));
+		EXPECT_EQ(0100600U, attributesOf(client, 3).mode);
+
+		// It is gone for those who do not have it open, and for all when it is closed
+		EXPECT_NE(0U, lerror(attributes(other, 2)));
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{3})));
+		EXPECT_NE(0U, lerror(attributes(client, 2)));
+		ASSERT_TRUE(is<styxe::Response::Clunk>(client.call(styxe::Request::Clunk{2})));
+		ASSERT_TRUE(is<styxe::Response::Clunk>(other.call(styxe::Request::Clunk{2})));
 	}
 }
 

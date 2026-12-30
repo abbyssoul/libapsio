@@ -12,7 +12,7 @@ moment, gives them back to the same client only, and says so if it could not.
 
 | Flag | Name | Meaning |
 | --- | --- | --- |
-| 1 | block | Of 9P2000.L. libapsio never waits, and ignores it |
+| 1 | block | Of 9P2000.L. The client waits for the lock, see [below](#waiting-for-a-lock) |
 | 2 | reclaim | Of 9P2000.L, "reserved for future use". The client had this lock on an earlier connection |
 | 4 | keep | Keep the lock if the connection ends |
 | 8 | recent | With *reclaim*: the client certainly had the lock less than 30 seconds ago |
@@ -50,7 +50,24 @@ unlock that got no answer can just be sent again.
 
 If a client never comes back, others wait for its locks for 30 seconds longer than before.
 
+## Waiting for a lock
+
+This is not a part of the extension: Linux sends *block* for a program that waits, such as with `flock` or `F_SETLKW`. If
+the answer is *blocked* (1), it sleeps for 30 seconds before it asks again, even if the lock is free a moment later.
+
+So libapsio keeps such a request until the lock is free, and then answers *success*. After 5 seconds at most, it answers
+*blocked* (`Server::BaseConfig::lockWait`, 0 turns waiting off). The limit is there because a program in Linux can not be
+interrupted while a request has no answer: `flock --timeout` ends late by up to that time. A lock that is held for longer
+is noticed late as before.
+
+- Later requests of the connection do not wait for it, whatever the order that [`ordered`](ordered-requests.md) promises.
+- Several who wait for the same part of a file get it in no particular order.
+- A `Tflush`, a `Tclunk` of the fid and a new `Tattach` end it: the answer is *blocked*, before that of the `Tflush`.
+- 64 requests of a connection and 256 for a file can wait. Those beyond that are answered at once.
+
 ## In libapsio
+
+`LockTable::Wait` and `ClientSession::awaitLock` are for waiting, with the tests `TestLockWaits` in `test/test_session.cpp`.
 
 `LockTable::keep`, `reclaim` and `noteTaken`. Tests are `TestKeptLocks` in `test/test_lockTable.cpp`, and
 `locksAreKeptForAClientThatReturns` in `test/test_session.cpp`. The client is

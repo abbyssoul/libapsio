@@ -166,6 +166,14 @@ public:
 		/// Maximum number of byte-range locks a session may hold.
 		Solace::uint32		maxLocks{256};
 
+		/**
+		 * How long the answer to a client that waits for a lock is held back until the lock is free. After that, the
+		 * client hears that the lock is still taken. Linux only asks again 30 seconds later then, so this is what lets
+		 * it have a lock in time. But a program on Linux can not be interrupted by most signals meanwhile, such as the
+		 * one that ends `flock --timeout`. Zero means that nothing is held back.
+		 */
+		std::chrono::milliseconds lockWait{5000};
+
 		/// Maximum number of authentication exchanges a session may have, complete ones included, until it clunks them.
 		Solace::uint16		maxExchanges{8};
 

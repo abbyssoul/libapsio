@@ -41,6 +41,8 @@
 #include <functional>  // std::reference_wrapper
 #include <memory>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <variant>
@@ -236,7 +238,12 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 			_feed->unwatch(fid);
 		}
 		locks().releaseFid(_lockSession, fid);
-		_fidToEntry.erase(fid);
+		if (auto const it = _fidToEntry.find(fid); it != _fidToEntry.end()) {
+			if (it->second.opened) {
+				_openedNodes.erase({it->second.entry.nodeId.index, it->second.entry.nodeId.gen, fid});
+			}
+			_fidToEntry.erase(it);
+		}
 	}
 
 	/**
@@ -279,10 +286,23 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 	}
 
 
-	void addOpened(styxe::Fid fid, kasofs::File&& file, kasofs::NodeKind kind) noexcept {
+	/// @throws std::bad_alloc without a change.
+	void addOpened(styxe::Fid fid, kasofs::File&& file, kasofs::NodeKind kind) {
 		if (auto const it = _fidToEntry.find(fid); it != _fidToEntry.end() && !it->second.opened) {
+			_openedNodes.insert({it->second.entry.nodeId.index, it->second.entry.nodeId.gen, fid});
 			it->second.opened.emplace(OpenedFile{Solace::mv(file), kind});
 		}
+	}
+
+	/// A file of this session that is open and has the same node as a fid, by whatever name it was reached.
+	Solace::Optional<OpenedFile*> findOpenedLike(FidEntry entry) noexcept {
+		auto const it = _openedNodes.lower_bound({entry.nodeId.index, entry.nodeId.gen, 0});
+		if (it == _openedNodes.end() || std::get<0>(*it) != entry.nodeId.index ||
+			std::get<1>(*it) != entry.nodeId.gen) {
+			return Solace::none;
+		}
+
+		return findOpened(std::get<2>(*it));
 	}
 
 	Solace::Optional<OpenedFile*>
@@ -307,6 +327,9 @@ private:
 
 	// Cache
 	std::unordered_map<styxe::Fid, HeldEntry>		_fidToEntry;
+
+	/// Index, generation and fid of all nodes that are open, @see findOpenedLike.
+	std::set<std::tuple<Solace::uint32, Solace::uint32, styxe::Fid>> _openedNodes{};
 
 	std::unique_ptr<ChangeFeed>						_feed;
 	std::optional<styxe::Fid>						_changesFid;
@@ -405,6 +428,15 @@ struct RequestContext {
 	virtual std::optional<NewsWait>&
 	newsWait() noexcept = 0;
 
+	/**
+	 * Have a request for a lock answered when the lock is free, or after a while.
+	 * @return False if it can not wait: it has to be answered now.
+	 */
+	virtual bool awaitLock(styxe::Tag tag, LockTable::Lock const& wanted) = 0;
+
+	/// A request for a lock is not to wait any longer. Its answer follows this. No effect on other requests.
+	virtual void endLockWait(styxe::Tag tag) noexcept = 0;
+
 	/// Names of the owners of files.
 	virtual OwnerNames&
 	ownerNames() noexcept = 0;
@@ -435,7 +467,7 @@ struct SessionStateTransition {
 	std::optional<SessionHandler>	newHandler{};  //!< The state to enter, or nothing to stay in the current one
 	std::optional<styxe::Tag>		sendAfter{};  //!< The request that has to be answered first
 	std::optional<FileWork>			work{};  //!< To be done instead of sending a response
-	bool							isHeld{false};  //!< It is answered later on, @see NewsWait
+	bool isHeld{false};						 //!< It is answered later on, @see NewsWait, RequestContext::awaitLock
 };
 
 
@@ -454,6 +486,9 @@ handleMessage(SessionHandler& state, styxe::MessageHeader header, Solace::Memory
 Result<SessionStateTransition>
 finishWork(SessionProtocolHandler& state, styxe::Tag tag, FileWork& work, FileWork::Outcome&& outcome,
 		   Solace::ByteWriter& output, RequestEnvironment const& environment);
+
+/// Write the response of a request for a lock that has waited. It is an error if there can not be one.
+Result<Solace::MemoryView> writeLockAnswer(styxe::Tag tag, Result<bool> const& hasLock, Solace::ByteWriter& output);
 
 /// Name of a type of message in the dialect of the session. For the log.
 Solace::StringView

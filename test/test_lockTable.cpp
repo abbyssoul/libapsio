@@ -124,6 +124,36 @@ TEST_F(TestLockTable, releaseTrimsAndSplits) {
 	EXPECT_EQ(0U, table.size());
 }
 
+TEST_F(TestLockTable, waitersAreTold) {
+	struct Counter final : public LockTable::Waiter {
+		void onLockFree() noexcept override { count += 1; }
+		int	 count{0};
+	};
+	auto first	= Counter{};
+	auto second = Counter{};
+
+	ASSERT_TRUE(acquire(lock(a, 0, 19)));
+	{
+		auto const wait		  = LockTable::Wait{table, lock(b, 0, 9), first};
+		auto const sharedWait = LockTable::Wait{table, lock(b, 10, 19, false), second};
+		ASSERT_TRUE(table.release(File, {0, 4}, lock(a, 0, 0).owner, MaxLocks).isOk());
+		EXPECT_EQ(0, first.count);  // Only a part of it
+		ASSERT_TRUE(table.release(File, {5, 9}, lock(a, 0, 0).owner, MaxLocks).isOk());
+		EXPECT_EQ(1, first.count);
+		EXPECT_EQ(0, second.count);
+		ASSERT_TRUE(acquire(lock(a, 10, 19, false)));  // It is shared from now on
+		EXPECT_EQ(1, second.count);
+		table.releaseFid(a, 1);
+		EXPECT_EQ(2, second.count);
+	}
+
+	auto const count = first.count;
+	ASSERT_TRUE(acquire(lock(a, 0, 19)));
+	table.releaseFid(a, 1);
+	EXPECT_EQ(count, first.count);
+	EXPECT_EQ(2, second.count);
+}
+
 TEST_F(TestLockTable, numberOfLocksIsLimited) {
 	for (uint64 i = 0; i < MaxLocks; ++i) {
 		ASSERT_TRUE(acquire(lock(a, i * 10, i * 10 + 4)));

@@ -474,6 +474,20 @@ useDisk(Client& client, std::string const& notes) {
 		client.post(styxe::_9P2000L::Request::Lock{File, styxe::_9P2000L::LockType::WriteLock, flags, 0, 10, 1, "me"});
 		client.receive();
 	}
+
+	// Another process waits for a lock, and gives up. When it waits again, the lock is released
+	auto const waiting = styxe::_9P2000L::Request::Lock{File, styxe::_9P2000L::LockType::WriteLock,		   1, 20, 10,
+														2,	  "another name of a client that is not short"};
+	client.post(styxe::_9P2000L::Request::Lock{File, styxe::_9P2000L::LockType::WriteLock, 0, 20, 10, 1, "me"});
+	client.receive();
+	auto const tag = client.post(waiting);
+	client.post(styxe::Request::Flush{tag});
+	client.receive();
+	client.receive();
+	client.post(waiting);
+	client.post(styxe::_9P2000L::Request::Lock{File, styxe::_9P2000L::LockType::Unlock, 0, 20, 10, 1, "me"});
+	client.receive();
+	client.receive();
 	changeNames(client, Disk);
 }
 

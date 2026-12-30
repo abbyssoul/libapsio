@@ -685,7 +685,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return walkToChanges(req.newfid);
 		}
 
-		if (sessionHandler.findOpened(req.fid)) {
+		// 9P does not allow to walk from a fid that is open. But Linux copies one if a file has several names: it takes
+		// any fid of the file then. The copy is not open, so it is just another fid of the file
+		auto const isCopy = req.path.empty() && req.newfid != req.fid;
+		if (!isCopy && sessionHandler.findOpened(req.fid)) {
 			return responseNAK(GenericError::BADF, "walk: fid is open");
 		}
 
@@ -879,14 +882,14 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 
 	MaybeTransition operator()(styxe::Request::Stat const& req) {
-		auto maybeOk = requiresNode(req.fid, "stat");
+		auto maybeOk = requiresFile(req.fid, "stat");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
 
 		auto& vfs = sessionHandler.vfs();
 		auto const& [entry, node, user] = *maybeOk;
 		auto const maybeName = sessionHandler.linkName(entry);
-		if (!maybeName && !sessionHandler.findOpened(req.fid)) {  // Another session removed the link
+		if (!maybeName && !sessionHandler.findOpenedLike(entry)) {  // Another session removed the link
 			return responseNAK(GenericError::NOENT, "stat");
 		}
 
@@ -919,6 +922,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseAfterNews();
 		}
 
+		session.endLockWait(req.oldtag);
 		auto maybeTransition = responseOk();
 		if (maybeTransition && session.isPending(req.oldtag)) {
 			(*maybeTransition).sendAfter = req.oldtag;
@@ -1699,7 +1703,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			}
 		}
 
-		auto maybeOk = requiresNode(req.fid, "getattr");
+		auto maybeOk = requiresFile(req.fid, "getattr");
 		if (!maybeOk) {
 			if (isWatched) {
 				feed->unwatch(req.fid);
@@ -1738,7 +1742,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	 */
 	MaybeTransition operator()(styxe::_9P2000L::Request::SetAttr const& req) {
 		using Mask = styxe::_9P2000L::SetAttributesMaks;
-		auto maybeOk = requiresNode(req.fid, "setattr");
+		auto maybeOk = requiresFile(req.fid, "setattr");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
 
@@ -1777,7 +1781,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		if (sets(Mask::SET_MODE) || changesTimes) {
-			auto maybeNow = requiresNode(req.fid, "setattr");  // As it is now: resizing changed it
+			auto maybeNow = requiresFile(req.fid, "setattr");  // As it is now: resizing changed it
 			if (!maybeNow) {
 				return responseNAK(maybeNow.getError());
 			}
@@ -2003,9 +2007,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	}
 
 	/**
-	 * Advisory byte-range locks, @see LockTable. A request never waits: a lock that another process holds is reported
-	 * as blocked, and the client asks again. Locks are released with the fid they were taken through. They can be kept for
-	 * a client that has lost its connection, see docs/kept-locks.md.
+	 * Advisory byte-range locks, @see LockTable. A lock that another process holds is reported as blocked, and the
+	 * client asks again. If it says that it waits, that is only done after a while, @see BaseConfig::lockWait. Locks
+	 * are released with the fid they were taken through. They can be kept for a client that has lost its connection,
+	 * see docs/kept-locks.md.
 	 */
 	MaybeTransition operator()(styxe::_9P2000L::Request::Lock const& req) {
 		using styxe::_9P2000L::LockStatus;
@@ -2046,6 +2051,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 		if (*maybeAcquired) {
 			locks.noteTaken(lock, now);
+		} else if ((req.flags & styxe::_9P2000L::LockFlags::BLOCK) != 0 && session.awaitLock(tag(), lock)) {
+			auto held	= SessionStateTransition{};
+			held.isHeld = true;
+			return held;
 		}
 
 		reply() << styxe::_9P2000L::Response::Lock{*maybeAcquired ? LockStatus::SUCCESS : LockStatus::BLOCKED};
@@ -2213,6 +2222,30 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		return Ok(std::make_tuple(entry, *maybeNode, sessionHandler.user()));
 	}
 
+	/**
+	 * The same for requests about attributes, which also work if the session has the removed file open with another
+	 * fid. Linux asks with the one that it has for the name, even for a program that has the file open.
+	 */
+	apsio::Result<std::tuple<SessionProtocolHandler::FidEntry, kasofs::INode, kasofs::User>>
+	requiresFile(styxe::Fid fid, StringLiteral tag) {
+		auto	   maybeOk	  = requiresNode(fid, tag);
+		auto const maybeEntry = sessionHandler.entryByFid(fid);
+		if (maybeOk || !maybeEntry) {
+			return maybeOk;
+		}
+
+		auto const maybeOpened = sessionHandler.findOpenedLike(*maybeEntry);
+		if (!maybeOpened) {
+			return maybeOk;
+		}
+		auto maybeStats = (*maybeOpened)->file.stat();
+		if (!maybeStats) {
+			return maybeStats.moveError();
+		}
+
+		return Ok(std::make_tuple(*maybeEntry, *maybeStats, sessionHandler.user()));
+	}
+
 
 	StyxeRequestVisiter(styxe::Tag tag, ByteWriter& outputStream, SessionProtocolHandler& handler, Shard& shard,
 						Server::BaseConfig const& sessionConfig, ClientRecord& client, RequestContext& thisSession)
@@ -2316,6 +2349,21 @@ impl::finishWork(SessionProtocolHandler& state, styxe::Tag tag, FileWork& work, 
 									   environment.context};
 	return work.names ? static_cast<AnsweredWork&>(*work.names).finish(visiter)
 					  : visiter.finish(work.reply, mv(outcome));
+}
+
+
+apsio::Result<MemoryView>
+impl::writeLockAnswer(styxe::Tag tag, Result<bool> const& hasLock, ByteWriter& output) {
+	using styxe::_9P2000L::LockStatus;
+
+	auto response = styxe::ResponseWriter{output, tag};
+	if (hasLock) {
+		response << styxe::_9P2000L::Response::Lock{*hasLock ? LockStatus::SUCCESS : LockStatus::BLOCKED};
+	} else {  // No other dialect has locks
+		response << styxe::_9P2000L::Response::LError{errnoOf(hasLock.getError())};
+	}
+
+	return response.finish();
 }
 
 

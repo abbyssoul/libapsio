@@ -37,6 +37,7 @@
 #include <solace/memoryResource.hpp>
 
 #include <chrono>
+#include <list>
 #include <memory>
 #include <optional>
 
@@ -56,6 +57,7 @@ class ClientSession final
 	, public ChangeFeed::Listener
 	, public BufferPool::Receiver
 	, public SendGate::Sender
+	, public LockTable::Waiter
 	, public RequestContext {
 public:
 	/// Messages up to this size use memory of the shard. For others, a session borrows a buffer.
@@ -63,6 +65,9 @@ public:
 
 	/// At least the size of a read or a write, or of its response, without the data.
 	static constexpr size_t MaxFixedPart = 24;
+
+	/// Requests for locks that can wait at once. More are answered at once.
+	static constexpr size_t MaxLockWaits = 64;
 
 	/// Largest answer to a read of news.
 	static constexpr styxe::size_type MaxNewsSize = SmallMessageSize;
@@ -122,6 +127,7 @@ public:
 	void onBuffer(Result<LentBuffer>&& result) override;
 	void onRoom() noexcept override;
 	void onSendTurn() noexcept override;
+	void onLockFree() noexcept override;
 	bool hasArrived() noexcept override;
 
 	// For handlers of requests:
@@ -130,6 +136,8 @@ public:
 	Result<void> prepareNews() override;
 	bool awaitNews(styxe::Tag tag, Solace::uint32 count) noexcept override;
 	std::optional<NewsWait>& newsWait() noexcept override { return _newsWait; }
+	bool					 awaitLock(styxe::Tag tag, LockTable::Lock const& wanted) override;
+	void					 endLockWait(styxe::Tag tag) noexcept override;
 	OwnerNames& ownerNames() noexcept override;
 	std::optional<PipedData> takePipe(size_t size) noexcept override;
 
@@ -190,6 +198,22 @@ private:
 
 		bool isActive() const noexcept { return !buffer.empty(); }
 		size_t missing() const noexcept { return header.payloadSize() - size; }
+	};
+
+	/// A request for a lock that is not answered yet.
+	struct LockWait {
+		styxe::Tag		tag;
+		TimePoint		until;
+		ReservedMemory	ownMemory;
+		LockTable::Wait wait;
+		bool			isOver{false};  //!< Answer it without a lock
+
+		LockWait(styxe::Tag requestTag, TimePoint end, ReservedMemory&& memory, LockTable& table,
+				 LockTable::Lock const& wanted, LockTable::Waiter& waiter)
+			: tag{requestTag}
+			, until{end}
+			, ownMemory{Solace::mv(memory)}
+			, wait{table, wanted, waiter} {}
 	};
 
 	/// A request that is handled now.
@@ -290,6 +314,13 @@ private:
 
 	void answerNews();
 
+	/// Answer requests for locks that are free now, or that have waited for long enough.
+	void answerLocks();
+
+	/// Take the lock of a request that has waited. False if it is taken still, or nothing if the request goes on
+	/// waiting.
+	std::optional<Result<bool>> tryLock(LockWait const& waiting);
+
 	bool isSendBlocked() const noexcept { return !_unsent.empty() || _firstToSend != nullptr; }
 
 	void flush();
@@ -361,6 +392,9 @@ private:
 	/// A read of news is no job, as it can wait for a long time. There is one at a time, and one answer.
 	std::optional<NewsWait>						_newsWait{};
 
+	/// They are no jobs either. In the order in which their time ends.
+	std::list<LockWait> _lockWaits{};
+
 	TimePoint									_attachBy{};  //!< The beginning of time stands for no limit
 	TimePoint									_receiveBy{};
 	TimePoint									_sendBy{};
@@ -380,6 +414,7 @@ private:
 	bool										_isAdvancing{false};
 	bool										_isBusy{false};  //!< Something was handled or sent since the limits were set
 	bool										_isNamesWorkPending{false};
+	bool _areLocksDue{false};  //!< Something has happened that they may have waited for
 	bool										_isMemoryRefused{false};
 	bool										_isThreadSending{false};
 	bool										_hasSendTurn{false};

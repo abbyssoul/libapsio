@@ -29,7 +29,7 @@ Rversion msize "9P2000" or "unknown"   it does not know promises: send Tversion 
 For the requests of one connection:
 
 1. Requests take effect in the order in which they arrive, except for `Tread`, `Twrite` and `Tfsync`, which can overlap
-   each other and what follows them. A `Tclunk` does not break a read or write before it.
+   each other and what follows them, and a `Tlock` that [waits](kept-locks.md#waiting-for-a-lock). A `Tclunk` does not break a read or write before it.
 2. `Tfsync` and `Tsetattr` take effect after all `Twrite`s that arrived before them, of any fid.
 3. A request for a fid that does not exist is answered with an error, and the session goes on. This is what happens to
    the requests after a `Twalk` that failed. Requests that are ill-formed can still end the session.
