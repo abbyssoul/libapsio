@@ -165,6 +165,10 @@ SessionProtocolHandler::clunk(styxe::Fid fid) {
 
 void
 SessionProtocolHandler::clunkAll(LockTable::TimePoint now) {
+	if (_connectionName) {  // While the fids still hold what was made
+		_creations.get().close(*_connectionName, _creationCount > 0, vfs(), now);
+		_connectionName.reset();
+	}
 	while (!_fidToEntry.empty()) {
 		auto const fid = _fidToEntry.begin()->first;
 		locks().keep(_lockSession, fid, _fidToEntry.begin()->second.node, now);
@@ -192,7 +196,7 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 			return refuseVersion(messageSize);
 		}
 
-		auto const [version, sessionDialect, announced, tellsChanges] = *negotiated;
+		auto const [version, sessionDialect, announced, tellsChanges, tellsCreations] = *negotiated;
 		auto versionedParser = styxe::createRequestParser(version, messageSize - styxe::headerSize());
 		if (!versionedParser) {
 			return refuseVersion(messageSize);
@@ -202,7 +206,7 @@ struct UnversionedRequestVisiter : public BaseRequestVisiter {
 		reply() << styxe::Response::Version{messageSize, announced};
 		return transitTo<UnauthenticatedSessionHandler>(versionedParser.moveResult(), authPolicy,
 														UnversionedSessionHandler{unversionedHandler.maxMessageSize},
-														sessionDialect, tellsChanges);
+														sessionDialect, tellsChanges, tellsCreations);
 	}
 
 	/// The version or message size proposed is not supported: reply with 'unknown' and wait for another proposal.
@@ -582,8 +586,8 @@ protected:
 
 		reply() << styxe::Response::Attach{nodeToQid(treeId, *maybeTreeNode)};
 
-		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _shard.locks(), _shard.changes(),
-												 mv(_unauthenticatedHandler));
+		return transitTo<SessionProtocolHandler>(*user, _vfs, fid, treeId, _shard.locks(), _shard.creations(),
+												 _shard.changes(), mv(_unauthenticatedHandler));
 	}
 
 protected:
@@ -592,6 +596,9 @@ protected:
 	bool hasFileThreads() const noexcept { return _shard.hasThreadsForFiles(); }
 
 	LockTable::TimePoint now() const noexcept { return _shard.now(); }
+
+	CreationLog& creations() const noexcept { return _shard.creations(); }
+	BufferPool& buffers() const noexcept { return _shard.buffers(); }
 
 	Server::BaseConfig const&		config;
 
@@ -684,6 +691,14 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (sessionHandler.changeFeed() && req.path.size() == 1 && ChangesName.equals(*req.path.begin())) {
 			return walkToChanges(req.newfid);
 		}
+		if (sessionHandler.tellsCreations() && req.path.size() == 1) {
+			if ((*req.path.begin()).startsWith(ConnectionPrefix)) {
+				return nameConnection(req);
+			}
+			if ((*req.path.begin()).startsWith(MadePrefix)) {
+				return walkToMade(*maybeEntry, req);
+			}
+		}
 
 		// 9P does not allow to walk from a fid that is open. But Linux copies one if a file has several names: it takes
 		// any fid of the file then. The copy is not open, so it is just another fid of the file
@@ -731,6 +746,96 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 		reply() << resp;
 		return responseOk();
+	}
+
+
+	/**
+	 * Remember what the client makes, under a name that it has chosen for its connection. The fid stays what it is.
+	 * With the name of an earlier connection behind it, nothing of that one can happen any more afterwards. As long as
+	 * it can, the client has to ask again.
+	 */
+	MaybeTransition
+	nameConnection(styxe::Request::Walk const& req) {
+		auto const names = (*req.path.begin()).substring(ConnectionPrefix.size());
+		auto const isAgain = names.size() > CreationLog::NameSize && names[CreationLog::NameSize] == '/';
+		auto const name = CreationLog::parseName(isAgain ? names.substring(0, CreationLog::NameSize) : names);
+		auto const earlier = isAgain ? CreationLog::parseName(names.substring(CreationLog::NameSize + 1)) : std::nullopt;
+		if (!name || (isAgain && !earlier) || req.newfid != req.fid || sessionHandler.connectionName()
+			|| name == earlier) {
+			return responseNAK(GenericError::INVAL, "walk: name of the connection");
+		}
+		if (earlier && !creations().isOver(*earlier, sessionHandler.user())) {
+			return responseNAK(GenericError::BUSY, "walk: earlier connection");
+		}
+		if (auto opened = creations().open(*name, sessionHandler.user(), session, buffers()); !opened) {
+			return responseNAK(opened.getError());
+		}
+
+		sessionHandler.setConnectionName(*name);
+		reply() << styxe::Response::Walk{};
+		return responseOk();
+	}
+
+	/// Walk to a name in a directory, but only if a request of an earlier connection has made the file that has it now.
+	MaybeTransition
+	walkToMade(SessionProtocolHandler::FidEntry const& directory, styxe::Request::Walk const& req) {
+		auto const maybeQuestion = parseQuestion((*req.path.begin()).substring(MadePrefix.size()));
+		if (!maybeQuestion || !isValidName((*maybeQuestion).name)) {
+			return responseNAK(GenericError::INVAL, "walk: what was made");
+		}
+		if (req.newfid == req.fid || req.newfid == styxe::kNoFID || sessionHandler.isInUse(req.newfid)) {
+			return responseNAK("Fid already in use");
+		}
+		if (sessionHandler.fidCount() >= config.maxFids) {
+			return responseNAK(GenericError::MFILE, "walk: too many fids");
+		}
+
+		auto const made = creations().find((*maybeQuestion).request, sessionHandler.user());
+		if (!made) {
+			return responseNAK(GenericError::NOENT, "walk: what was made");
+		}
+
+		StringView const	  path[] = {(*maybeQuestion).name};
+		styxe::Response::Walk response{};
+		auto				  walked = walkFrom(directory, path, response);
+		if (!walked) {
+			return responseNAK(walked.getError());
+		}
+		if (!((*walked).nodeId == *made)) {	 // Somebody has replaced it
+			return responseNAK(GenericError::NOENT, "walk: what was made");
+		}
+
+		sessionHandler.hashFid(req.newfid, *walked);
+		reply() << response;
+		return responseOk();
+	}
+
+	/// Whether a request has made what has a name now.
+	struct MadeQuestion {
+		CreationLog::Request request{};
+		StringView			 name{};
+	};
+
+	/// Read "<name of the connection>/<number of the request>/<name of the file>".
+	static std::optional<MadeQuestion>
+	parseQuestion(StringView text) noexcept {
+		constexpr auto MaxDigits = StringView::size_type{19};  // So that it fits
+
+		if (text.size() <= CreationLog::NameSize || text[CreationLog::NameSize] != '/') {
+			return std::nullopt;
+		}
+		auto question = MadeQuestion{};
+		question.request.connection = CreationLog::parseName(text.substring(0, CreationLog::NameSize));
+		auto at = CreationLog::NameSize + 1;
+		auto const first = at;
+		for (; at < text.size() && text[at] >= '0' && text[at] <= '9' && at - first < MaxDigits; ++at) {
+			question.request.number = question.request.number * 10 + static_cast<uint64>(text[at] - '0');
+		}
+		if (!question.request.connection || at == first || at >= text.size() || text[at] != '/') {
+			return std::nullopt;
+		}
+		question.name = text.substring(at + 1);
+		return question;
 	}
 
 
@@ -1172,6 +1277,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	template <typename Response>
 	MaybeTransition
 	createInFid(styxe::Request::Create const& req) {
+		auto const creation = sessionHandler.nextCreation();
 		auto maybeOk = requiresNode(req.fid, "create");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
@@ -1212,12 +1318,15 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto const created = NewFile{req.fid, dirId, req.name, modeToOp(req.mode),
-									 (openMode & styxe::OpenMode::RCLOSE) != 0};
+									 (openMode & styxe::OpenMode::RCLOSE) != 0, creation};
 		if (isInTree && !isDir) {
 			// If the session has ended, there is no fid any more to remove the file with
-			auto onEnded = [&vfs, user, created](kasofs::Result<kasofs::File>&& maybeFile) {
+			auto onEnded = [&vfs, &log = creations(), &memory = buffers(), user, created](
+									kasofs::Result<kasofs::File>&& maybeFile) {
 				if (maybeFile && created.removesOnClunk) {
 					vfs.unlink(user, created.dirId, created.name);
+				} else if (maybeFile) {
+					log.note(created.creation, maybeFile.unwrap().nodeId(), vfs, memory);
 				}
 			};
 			return whenDone(vfs.beginCreateFile(dirId, req.name, user, perms, created.op),
@@ -1244,6 +1353,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		StringView			name;
 		kasofs::Permissions	op;
 		bool				removesOnClunk{false};
+		CreationLog::Request creation{};
 	};
 
 	template <typename Response>
@@ -1281,6 +1391,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		if (created.removesOnClunk) {  // The creator may remove what it created
 			sessionHandler.removeOnClunk(created.fid);
 		}
+		creations().note(created.creation, nodeId, vfs, buffers());
 
 		reply() << Response{nodeToQid(nodeId, *maybeStats), 0};
 		return responseOk();
@@ -1652,6 +1763,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	/// Create a directory. Unlike create, the fid keeps naming the parent directory.
 	MaybeTransition operator()(styxe::_9P2000L::Request::MkDir const& req) {
+		auto const creation = sessionHandler.nextCreation();
 		auto maybeOk = requiresNode(req.dfid, "mkdir");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
@@ -1664,10 +1776,26 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::INVAL, "mkdir: invalid name");
 		}
 
-		return whenDone(sessionHandler.vfs().beginCreateDirectory(dirEntry.nodeId, req.name, user,
-																  kasofs::FilePermissions{req.mode & 0777}),
-						[](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
-			return visiter.onNodeCreated<styxe::_9P2000L::Response::MkDir>(mv(maybeId));
+		return makeNode<styxe::_9P2000L::Response::MkDir>(
+				sessionHandler.vfs().beginCreateDirectory(dirEntry.nodeId, req.name, user,
+														  kasofs::FilePermissions{req.mode & 0777}), creation);
+	}
+
+	/// Do an operation that makes a node which is not opened, and remember which request that was.
+	template <typename Response>
+	MaybeTransition
+	makeNode(kasofs::Vfs::Operation<kasofs::INode::Id>&& operation, CreationLog::Request creation) {
+		return whenDone(mv(operation),
+						[creation](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
+			if (maybeId) {
+				visiter.creations().note(creation, *maybeId, visiter.sessionHandler.vfs(), visiter.buffers());
+			}
+			return visiter.onNodeCreated<Response>(mv(maybeId));
+		}, [creation, &log = creations(), &vfs = sessionHandler.vfs(), &memory = buffers()](
+				kasofs::Result<kasofs::INode::Id>&& maybeId) {
+			if (maybeId) {
+				log.note(creation, *maybeId, vfs, memory);
+			}
 		});
 	}
 
@@ -2133,6 +2261,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 
 	/// Make a symbolic link, in a mounted tree only. The client resolves links: the server never follows them.
 	MaybeTransition operator()(styxe::_9P2000L::Request::Symlink const& req) {
+		auto const creation = sessionHandler.nextCreation();
 		auto maybeOk = requiresNode(req.fid, "symlink");
 		if (!maybeOk)
 			return responseNAK(maybeOk.getError());
@@ -2140,11 +2269,9 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::INVAL, "symlink: invalid name");
 		}
 
-		return whenDone(sessionHandler.vfs().beginCreateSymlink(std::get<0>(*maybeOk).nodeId, req.name, req.symtgt,
-																std::get<2>(*maybeOk)),
-						[](StyxeRequestVisiter& visiter, kasofs::Result<kasofs::INode::Id>&& maybeId) {
-			return visiter.onNodeCreated<styxe::_9P2000L::Response::Symlink>(mv(maybeId));
-		});
+		return makeNode<styxe::_9P2000L::Response::Symlink>(
+				sessionHandler.vfs().beginCreateSymlink(std::get<0>(*maybeOk).nodeId, req.name, req.symtgt,
+														std::get<2>(*maybeOk)), creation);
 	}
 
 	// The VFS has no device nodes or extended attributes.

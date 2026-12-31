@@ -130,6 +130,8 @@ public:
 	void onLockFree() noexcept override;
 	bool hasArrived() noexcept override;
 
+	void onReplaced() noexcept override;
+
 	// For handlers of requests:
 
 	bool isPending(styxe::Tag tag) const noexcept override;
@@ -411,6 +413,7 @@ private:
 	bool										_isRegistered{false};
 	bool										_hasProgress{false};  //!< Something has arrived since the limits were set
 	bool										_isDisconnected{false};  //!< There is nothing to receive any more
+	bool										_isReplaced{false};	 //!< The client uses another connection now
 	bool										_isAdvancing{false};
 	bool										_isBusy{false};  //!< Something was handled or sent since the limits were set
 	bool										_isNamesWorkPending{false};

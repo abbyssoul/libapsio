@@ -70,6 +70,11 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - Locks are kept for a client that lost its connection, see `docs/kept-locks.md`. *Success* to a reclaim promises that
   nobody else had the lock in between. When in doubt answer *failed*: the program then opens its file again, while a wrong
   *success* damages files. Clients count on the 30 seconds, so never make them shorter.
+- What a client has made is known by the id of its node, never by its inode number, see `CreationLog`: ext4 uses the
+  number of a removed file at once, and a wrong "you have made it" gives two programs the same lock file. Each request that
+  makes something must call `nextCreation` before anything can fail, as the client counts them too.
+- A connection can end while threads still work for it. The client repeats its requests on a new one only after that work:
+  see `CreationLog::isOver`. Without that, a late removal took away lock files that the new connection had just made.
 - A `Tlock` that waits is held for `lockWait` at most, and that must stay short: Linux can not interrupt a program while a
   request has no answer. Whoever releases or downgrades a lock in `LockTable` has to call `tellWaiters`.
 - Linux asks for attributes with the fid of the name, even for a program that has the file open with another one, and copies

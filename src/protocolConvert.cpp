@@ -25,6 +25,21 @@ using namespace apsio::impl;
 
 namespace /*anonymous*/ {
 
+/**
+ * What a client is told, for each set of promises: that requests are ordered, @see docs/ordered-requests.md, that it is
+ * told of changes, @see docs/change-news.md, and of what it has made, @see docs/lost-answers.md.
+ */
+constexpr StringLiteral VersionsWithPromises[] = {
+	"9P2000.L",
+	"9P2000.L+ordered",
+	"9P2000.L+changes",
+	"9P2000.L+ordered+changes",
+	"9P2000.L+creations",
+	"9P2000.L+ordered+creations",
+	"9P2000.L+changes+creations",
+	"9P2000.L+ordered+changes+creations",
+};
+
 /// Tell whether a client asks for a promise: "9P2000.L+a+b" asks for 'a' and 'b'.
 bool
 asksForPromise(StringView requestedVersion, StringView promise) noexcept {
@@ -176,10 +191,10 @@ apsio::impl::selectProtocol(StringView requestedVersion) noexcept {
 		auto const version = StringView{styxe::_9P2000L::kProtocolVersion};
 		auto const isOrdered = asksForPromise(requestedVersion, "ordered");
 		auto const tellsChanges = asksForPromise(requestedVersion, "changes");
-		auto const announced = (isOrdered && tellsChanges) ? StringView{OrderedChangesVersion}
-							 : isOrdered ? StringView{OrderedVersion}
-							 : tellsChanges ? StringView{ChangesVersion} : version;
-		return NegotiatedVersion{version, Dialect::Linux, announced, tellsChanges};
+		auto const tellsCreations = asksForPromise(requestedVersion, "creations");
+		auto const announced = VersionsWithPromises[(isOrdered ? 1U : 0U) | (tellsChanges ? 2U : 0U)
+													| (tellsCreations ? 4U : 0U)];
+		return NegotiatedVersion{version, Dialect::Linux, announced, tellsChanges, tellsCreations};
 	}
 	if (requestedVersion.startsWith(styxe::kProtocolVersion)) {
 		return NegotiatedVersion{styxe::kProtocolVersion, Dialect::Base};

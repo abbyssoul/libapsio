@@ -320,6 +320,12 @@ ClientSession::advance(Event const& event) {
 		return;
 	}
 
+	if (_isReplaced) {  // Nothing of it may happen any more, not even what has arrived
+		log().info("The client has a new connection. This one will be closed");
+		terminate();
+		return;
+	}
+
 	struct Advancing {
 		explicit Advancing(bool& flag) noexcept
 			: isAdvancing{flag} { isAdvancing = true; }
@@ -1189,6 +1195,11 @@ ClientSession::abandonWork(bool isEnd) noexcept {
 		auto const isWithThread = current.state == Job::State::Working || (_isThreadSending && &current == _firstToSend);
 		if (current.state == Job::State::Working) {
 			current.isAbandoned = true;
+			if (auto const* const handler = std::get_if<SessionProtocolHandler>(&_protocolHandler);
+				handler != nullptr && handler->connectionName()) {
+				current.endedFor = handler->connectionName();
+				_shard.creations().beginWork(*current.endedFor);
+			}
 		}
 		if (!isEnd) {
 			if (current.state == Job::State::Held || current.state == Job::State::Waiting) {
@@ -1729,6 +1740,13 @@ ClientSession::awaitLock(styxe::Tag tag, LockTable::Lock const& wanted) {
 	_lockWaits.emplace_back(tag, _shard.now() + config().lockWait, maybeMemory.moveResult(), _shard.locks(), wanted,
 							*this);
 	return true;
+}
+
+
+void
+ClientSession::onReplaced() noexcept {
+	_isReplaced = true;
+	_shard.markReady(*this);
 }
 
 

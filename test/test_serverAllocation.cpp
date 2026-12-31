@@ -502,8 +502,13 @@ useServer(TestServer& server) {
 		client.receive();
 	};
 
-	call(styxe::Request::Version{1024 * 1024, "9P2000.L+changes"});
+	call(styxe::Request::Version{1024 * 1024, "9P2000.L+changes+creations"});
 	call(styxe::_9P2000U::Request::Attach{{1, styxe::kNoFID, "any", ""}, styxe::_9P2000U::kNonUid});
+	// The server remembers what the last client has made, which had the same name for its connection
+	client.postWalk(1, 1, "/connection/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdee");
+	client.receive();
+	client.postWalk(1, 21, "/made/0123456789abcdef0123456789abcdef/1/a new file with a name that is not short");
+	client.receive();
 	client.postWalk(1, 2, "file");
 	client.receive();
 	call(styxe::_9P2000L::Request::LOpen{2, 2});

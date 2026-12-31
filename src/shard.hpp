@@ -27,6 +27,7 @@
 #include "changeFeed.hpp"
 #include "clock.hpp"
 #include "connection.hpp"
+#include "creationLog.hpp"
 #include "handshakeGate.hpp"
 #include "hostAccounts.hpp"
 #include "intrusiveList.hpp"
@@ -129,6 +130,9 @@ public:
 
 	/// Byte-range locks that clients hold on the files served.
 	LockTable& locks() noexcept { return _locks; }
+
+	/// What clients have made, for those that lose their connection.
+	CreationLog& creations() noexcept { return _creations; }
 
 	/// What sessions need to tell their clients of changes that others make.
 	ChangeHub& changes() noexcept { return _changes; }
@@ -257,6 +261,7 @@ private:
 	std::shared_ptr<PipePool>			_pipes{std::make_shared<PipePool>()};
 	std::shared_ptr<BufferPool>			_buffers;
 	LockTable							_locks;
+	CreationLog							_creations{};
 	ChangeHub							_changes;
 	SendGate							_gate;
 	OwnerNames							_ownerNames{};

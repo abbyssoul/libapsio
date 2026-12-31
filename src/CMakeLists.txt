@@ -5,6 +5,7 @@ set(SOURCE_FILES
     changeFeed.cpp
     clock.cpp
     connection.cpp
+    creationLog.cpp
     handOver.cpp
     hostAccounts.cpp
     job.cpp

@@ -78,14 +78,13 @@ inline constexpr size_t MaxShortReadSize = 8192;
 /// Largest part of a directory that a 9P2000.L readdir returns. More takes longer to make, and others wait for that.
 inline constexpr size_t MaxListingSize = 64 * 1024;
 
-/// Versions with the promises that a client can ask for: that requests are ordered, @see docs/ordered-requests.md, and
-/// that it is told of changes, @see docs/change-news.md.
-inline constexpr Solace::StringLiteral OrderedVersion{"9P2000.L+ordered"};
-inline constexpr Solace::StringLiteral ChangesVersion{"9P2000.L+changes"};
-inline constexpr Solace::StringLiteral OrderedChangesVersion{"9P2000.L+ordered+changes"};
 
 /// Name to walk to for news about changes. No file can have it.
 inline constexpr Solace::StringLiteral ChangesName{"/changes"};
+
+/// What names start with that give a connection a name, or ask what it has made, @see docs/lost-answers.md.
+inline constexpr Solace::StringLiteral ConnectionPrefix{"/connection/"};
+inline constexpr Solace::StringLiteral MadePrefix{"/made/"};
 
 /// Bit of the masks of getattr: the client asks to be told of changes of the file, and the server agrees.
 inline constexpr Solace::uint64 WatchAttribute = Solace::uint64{1} << 63;
@@ -96,6 +95,7 @@ struct NegotiatedVersion {
 	Dialect				dialect{Dialect::Base};
 	Solace::StringView	announced{version};  //!< What the client is told: the version, and promises that it has asked for
 	bool				tellsChanges{false};
+	bool				tellsCreations{false};
 };
 
 /// 9P wstat leaves a field unchanged when all of its bits are set, or when a string is empty.

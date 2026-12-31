@@ -1555,6 +1555,11 @@ TEST_F(TestSession, announcesPromisesThatAreAskedFor) {
 										   Example{"9P2000.L+later+ordered+ordered", "9P2000.L+ordered"},
 										   Example{"9P2000.L+changes", "9P2000.L+changes"},
 										   Example{"9P2000.L+changes+ordered", "9P2000.L+ordered+changes"},
+										   Example{"9P2000.L+creations", "9P2000.L+creations"},
+										   Example{"9P2000.L+creations+changes+ordered",
+												   "9P2000.L+ordered+changes+creations"},
+										   Example{"9P2000.L+creations+ordered", "9P2000.L+ordered+creations"},
+										   Example{"9P2000.L+creations+changes", "9P2000.L+changes+creations"},
 										   Example{"9P2000.L+later", "9P2000.L"},
 										   Example{"9P2000.L+", "9P2000.L"},
 										   Example{"9P2000.L+orderedx", "9P2000.L"},
@@ -4516,6 +4521,168 @@ TEST_F(TestDiskSession, wstatTellsTheOldName) {
 	}
 }
 
+namespace {
+
+/// Clients that ask what they have made on a connection that they have lost, see docs/lost-answers.md.
+struct TestLostAnswers : public TestDiskSession {
+	static constexpr StringLiteral Version{"9P2000.L+ordered+creations"};
+	static constexpr styxe::Fid	   File = 2;
+	static constexpr styxe::Fid	   Found = 3;
+
+	static std::string idOf(char digit) { return std::string(32, digit); }
+
+	static bool walks(Client& client, styxe::Fid from, styxe::Fid to, std::string const& name) {
+		auto const response = client.walk(from, to, StringView{name.data(), static_cast<uint32>(name.size())});
+		return is<styxe::Response::Walk>(response);
+	}
+
+	static uint32 errorOf(Client& client, std::string const& name, styxe::Fid to = Found) {
+		return lerror(client.walk(RootFid, to, StringView{name.data(), static_cast<uint32>(name.size())}));
+	}
+
+	/// A client whose connection has a name.
+	Client connectAs(char digit) {
+		auto client = connectToDisk(Version);
+		EXPECT_TRUE(walks(client, RootFid, RootFid, "/connection/" + idOf(digit)));
+		return client;
+	}
+
+	static bool makes(Client& client, StringView name) {
+		return is<styxe::_9P2000L::Response::MkDir>(
+				client.call(styxe::_9P2000L::Request::MkDir{RootFid, name, 0777, 0}));
+	}
+
+	static bool createsFile(Client& client, StringView name) {
+		return is<styxe::Response::Walk>(client.call(styxe::Request::Walk{{RootFid, File}, {}}))
+				&& is<styxe::_9P2000L::Response::LCreate>(
+						client.call(styxe::_9P2000L::Request::LCreate{File, name, 2, 0666, 0}));
+	}
+
+	static std::string question(char digit, int number, std::string const& name) {
+		return "/made/" + idOf(digit) + "/" + std::to_string(number) + "/" + name;
+	}
+
+	static constexpr auto NotFound = static_cast<uint32>(GenericError::NOENT);
+	static constexpr auto Invalid = static_cast<uint32>(GenericError::INVAL);
+};
+
+}  // namespace
+
+TEST_F(TestLostAnswers, clientLearnsWhichRequestHasMadeAFile) {
+	{
+		auto client = connectAs('a');
+		ASSERT_TRUE(createsFile(client, "file"));
+		ASSERT_FALSE(makes(client, "file"));  // It counts, although it makes nothing
+		ASSERT_TRUE(makes(client, "directory"));
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::Symlink>(
+				client.call(styxe::_9P2000L::Request::Symlink{RootFid, "link", "target", 0})));
+	}
+	auto client = connectAs('b');
+	EXPECT_TRUE(walks(client, RootFid, 10, question('a', 1, "file")));
+	EXPECT_TRUE(walks(client, RootFid, 11, question('a', 3, "directory")));
+	EXPECT_TRUE(walks(client, RootFid, 12, question('a', 4, "link")));
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, 13, "directory")));
+	EXPECT_EQ(attributesOf(client, 13).qid.path, attributesOf(client, 11).qid.path);
+
+	EXPECT_EQ(NotFound, errorOf(client, question('a', 2, "file"))) << "another request";
+	EXPECT_EQ(NotFound, errorOf(client, question('a', 1, "directory"))) << "another file";
+	EXPECT_EQ(NotFound, errorOf(client, question('a', 5, "file")));
+	EXPECT_EQ(NotFound, errorOf(client, question('b', 1, "file"))) << "another connection";
+	EXPECT_EQ(NotFound, errorOf(client, question('c', 1, "file")));
+}
+
+TEST_F(TestLostAnswers, clientCanAskBeforeTheServerNoticesThatItHasGone) {
+	auto lost = connectAs('a');
+	ASSERT_TRUE(makes(lost, "directory"));
+	auto client = connectAs('b');
+	EXPECT_TRUE(walks(client, RootFid, Found, question('a', 1, "directory")));
+}
+
+TEST_F(TestLostAnswers, fileOfSomebodyElseIsNeverTakenForOnesOwn) {
+	for (auto const isConnected : {true, false}) {
+		auto lost = std::optional<Client>{connectAs(isConnected ? 'a' : 'b')};
+		ASSERT_TRUE(createsFile(*lost, "lock"));
+		if (!isConnected) {
+			lost.reset();
+			runServer();
+		}
+		// The disk may give the new file the inode number of the old one, once nobody holds that
+		for (int i = 0; i < 20; ++i) {
+			fs::remove(_disk / "lock");
+			put("lock", "of somebody else");
+		}
+		auto client = connectToDisk(Version);
+		EXPECT_EQ(NotFound, errorOf(client, question(isConnected ? 'a' : 'b', 1, "lock")));
+		fs::remove(_disk / "lock");
+	}
+}
+
+TEST_F(TestLostAnswers, earlierConnectionEndsBeforeTheNewOneBegins) {
+	auto lost = connectAs('a');
+	ASSERT_TRUE(makes(lost, "directory"));
+	auto	   client = connectToDisk(Version);
+	auto const name = "/connection/" + idOf('b') + "/" + idOf('a');
+	auto	   refusals = 0;
+	while (true) {
+		auto const response = client.walk(RootFid, RootFid, StringView{name.c_str()});
+		if (is<styxe::Response::Walk>(response)) {
+			break;
+		}
+		ASSERT_EQ(static_cast<uint32>(GenericError::BUSY), lerror(response));
+		ASSERT_LT(++refusals, 1000);
+	}
+	EXPECT_GT(refusals, 0) << "it was still there";
+	EXPECT_ANY_THROW(lost.walk(RootFid, 9, "directory"));
+	EXPECT_TRUE(walks(client, RootFid, Found, question('a', 1, "directory")));
+
+	// One that is not known, such as after a restart, can not do anything either
+	auto another = connectToDisk(Version);
+	EXPECT_TRUE(walks(another, RootFid, RootFid, "/connection/" + idOf('c') + "/" + idOf('d')));
+}
+
+TEST_F(TestLostAnswers, onlyTheLastFilesAreKnown) {
+	{
+		auto client = connectAs('a');
+		for (int i = 0; i <= 64; ++i) {
+			auto const name = "d" + std::to_string(i);
+			ASSERT_TRUE(makes(client, StringView{name.c_str()}));
+		}
+	}
+	auto client = connectToDisk(Version);
+	EXPECT_EQ(NotFound, errorOf(client, question('a', 1, "d0")));
+	EXPECT_TRUE(walks(client, RootFid, 10, question('a', 2, "d1")));
+	EXPECT_TRUE(walks(client, RootFid, 11, question('a', 65, "d64")));
+}
+
+TEST_F(TestLostAnswers, namesOfConnections) {
+	auto client = connectAs('a');
+	auto other	= connectToDisk(Version);
+	auto const refused = [&](Client& asking, std::string const& name, styxe::Fid to = RootFid) {
+		return errorOf(asking, name, to);
+	};
+	EXPECT_EQ(Invalid, refused(client, "/connection/" + idOf('b')));
+	EXPECT_EQ(Invalid, refused(other, "/connection/" + idOf('b') + "/"));
+	EXPECT_EQ(Invalid, refused(other, "/connection/" + idOf('b') + "/" + idOf('b')));
+	EXPECT_EQ(static_cast<uint32>(GenericError::EXIST), refused(other, "/connection/" + idOf('a')));
+	EXPECT_EQ(Invalid, refused(other, "/connection/" + idOf('b'), Found));
+	EXPECT_EQ(Invalid, refused(other, "/connection/" + idOf('B')));
+	EXPECT_EQ(Invalid, refused(other, "/connection/" + idOf('b') + "b"));
+	EXPECT_EQ(Invalid, refused(other, "/connection/"));
+
+	for (auto const& bad : {std::string{"/made/"}, "/made/" + idOf('a'), "/made/" + idOf('a') + "/",
+							"/made/" + idOf('a') + "/1", "/made/" + idOf('a') + "/1/", "/made/" + idOf('a') + "//x",
+							"/made/" + idOf('a') + "/x/x", "/made/" + idOf('A') + "/1/x", question('a', 1, ".."),
+							question('a', 1, "a/b"), "/made/" + idOf('a') + "/12345678901234567890/x"}) {
+		EXPECT_EQ(Invalid, errorOf(other, bad)) << bad;
+	}
+
+	// Without the promise, these are names like others, which no file can have
+	auto plain = connectToDisk();
+	EXPECT_EQ(Invalid, refused(plain, "/connection/" + idOf('c'), Found));
+	ASSERT_TRUE(makes(client, "d"));
+	EXPECT_EQ(Invalid, refused(plain, question('a', 1, "d"), Found));
+}
+
 TEST_F(TestDiskSession, attributesOfRemovedFileThatIsOpen) {
 	auto	   client	  = connectToDisk();
 	auto	   other	  = connectToDisk();
@@ -5583,6 +5750,37 @@ TEST_F(TestSlowNames, happenAndAreToldWhenTheirSessionHasEnded) {
 	EXPECT_EQ((News{ChangeKind::Name, root, "temporary"}), news.front());
 	runServer();
 	EXPECT_FALSE(fs::exists(_disk / "temporary"));  // It is removed with the fid, which went with the session
+}
+
+TEST_F(TestSlowNames, newConnectionWaitsForWorkOfTheEarlierOne) {
+	auto const walk = [](Client& client, styxe::Fid to, std::string const& name) {
+		auto const response = client.walk(RootFid, to, StringView{name.data(), static_cast<uint32>(name.size())});
+		return is<styxe::Response::Walk>(response) ? 0U : lerror(response);
+	};
+	auto const	   first = std::string(32, 'a');
+	constexpr auto Version = StringLiteral{"9P2000.L+ordered+creations"};
+	{
+		auto lost = connectToDisk(Version);
+		ASSERT_EQ(0U, walk(lost, RootFid, "/connection/" + first));
+		lost.post(styxe::_9P2000L::Request::MkDir{RootFid, "dir", 0755, 0});
+		lost.post(styxe::_9P2000L::Request::MkDir{RootFid, "too late", 0755, 0});
+		waitFor(Kind::CreateDirectory);
+	}
+	auto	   client = connectToDisk(Version);
+	auto const name = "/connection/" + std::string(32, 'b') + "/" + first;
+	for (int i = 0; i < 20; ++i) {
+		ASSERT_EQ(static_cast<uint32>(GenericError::BUSY), walk(client, RootFid, name));
+	}
+
+	release(Kind::CreateDirectory);
+	auto result = walk(client, RootFid, name);
+	for (int i = 0; result != 0 && i < 1000; ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		result = walk(client, RootFid, name);
+	}
+	ASSERT_EQ(0U, result);
+	EXPECT_EQ(0U, walk(client, 5, "/made/" + first + "/1/dir"));
+	EXPECT_FALSE(fs::exists(_disk / "too late"));
 }
 
 TEST_F(TestSlowNames, serverCanEndMeanwhile) {

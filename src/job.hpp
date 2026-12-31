@@ -104,6 +104,7 @@ struct Job final
 	Kind							kind{Kind::File};
 	bool							isReturning{false};  //!< The thread is done with it
 	bool							isBegun{false};  //!< Whether some of the response may have been sent
+	std::optional<CreationLog::Name> endedFor{};  //!< The connection that has ended while a thread did this
 	RequestTiming					timing{};
 	ReservedMemory					ownMemory{};
 };

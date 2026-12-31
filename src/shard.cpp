@@ -93,6 +93,7 @@ Shard::end() noexcept {
 		runTasks();
 	}
 	_locks.releaseKept();
+	_creations.releaseClosed();
 	while (_callerCount.load() > 0) {  // Such as the thread that has just returned the last job
 		std::this_thread::yield();
 	}
@@ -275,6 +276,7 @@ Shard::turn(std::chrono::milliseconds limit) {
 		guarded(member, [&]() { member.onClock(_now); });
 	});
 	_locks.expire(_now);
+	_creations.expire(_now);
 	askSilentClients();
 	return true;
 }
@@ -304,6 +306,9 @@ Shard::timeToSleep(std::chrono::milliseconds limit) noexcept {
 		next = next ? std::min(*next, look) : look;
 	}
 	if (auto const expiry = _locks.nextExpiry()) {
+		next = next ? std::min(*next, *expiry) : *expiry;
+	}
+	if (auto const expiry = _creations.nextExpiry()) {
 		next = next ? std::min(*next, *expiry) : *expiry;
 	}
 	if (!next) {
@@ -494,10 +499,14 @@ Shard::onJobDone(std::unique_ptr<Job>&& job) noexcept {
 		}
 	}
 
+	auto const endedFor = std::exchange(job->endedFor, std::nullopt);
 	if (job->session) {
 		session->onJobDone(*job.release());
 	} else {
 		finishEnded(*job);
+	}
+	if (endedFor) {
+		_creations.endWork(*endedFor);
 	}
 }
 

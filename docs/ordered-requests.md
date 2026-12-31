@@ -20,7 +20,8 @@ Rversion msize "9P2000" or "unknown"   it does not know promises: send Tversion 
 ```
 
 - A server answers only with promises that were asked for, that it keeps, and that it knows, each once. The dialect is
-  9P2000.L in every other respect. The other promise is [`changes`](change-news.md), which comes after `ordered`.
+  9P2000.L in every other respect. The other promises are [`changes`](change-news.md) and [`creations`](lost-answers.md), which come after
+  `ordered`, in this order.
 - A client that proposes `9P2000.L` gets exactly that. Existing clients see no difference.
 - Only the exact answer counts. The client pays one more round trip when it mounts from a server without promises.
 

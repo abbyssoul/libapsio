@@ -26,6 +26,7 @@
 #include "authFile.hpp"
 #include "changeFeed.hpp"
 #include "hostAccounts.hpp"
+#include "creationLog.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
 #include "protocolConvert.hpp"
@@ -76,18 +77,22 @@ struct UnauthenticatedSessionHandler : public UnversionedSessionHandler {
 
 	UnauthenticatedSessionHandler(styxe::RequestParser&& parser, Auth::Policy const& auth,
 								  UnversionedSessionHandler&& baseHandler, Dialect sessionDialect = Dialect::Base,
-								  bool tellsOfChanges = false) noexcept
+								  bool tellsOfChanges = false, bool tellsOfCreations = false) noexcept
 		: UnversionedSessionHandler{Solace::mv(baseHandler)}
 		, _parser{Solace::mv(parser)}
 		, _authPolicy{auth}
 		, _dialect{sessionDialect}
-		, _tellsChanges{tellsOfChanges} {}
+		, _tellsChanges{tellsOfChanges}
+		, _tellsCreations{tellsOfCreations} {}
 
 	/// The dialect of 9P the session speaks.
 	Dialect dialect() const noexcept { return _dialect; }
 
 	/// Whether the client was promised to be told of changes.
 	bool tellsChanges() const noexcept { return _tellsChanges; }
+
+	/// Whether the client was promised that it can ask what it has made.
+	bool tellsCreations() const noexcept { return _tellsCreations; }
 
 	styxe::RequestParser&			parser() noexcept			{ return _parser; }
 	styxe::RequestParser const&		parser() const noexcept		{ return _parser; }
@@ -119,6 +124,7 @@ protected:
 	std::reference_wrapper<Auth::Policy const>	_authPolicy;  //!< Owned by the enclosing Session
 	Dialect										_dialect;
 	bool										_tellsChanges;
+	bool										_tellsCreations;
 
 	/// Active auth 'files'
 	std::unordered_map<styxe::Fid, AuthFile>   _fidToAuth;
@@ -182,7 +188,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	SessionProtocolHandler(kasofs::User user, kasofs::Vfs& vfs,
 						   styxe::Fid fid, kasofs::INode::Id id,
-						   LockTable& locks, ChangeHub& changes,
+						   LockTable& locks, CreationLog& creations, ChangeHub& changes,
 						   UnauthenticatedSessionHandler&& handler)
 		: UnauthenticatedSessionHandler{Solace::mv(handler)}
 		, _vfs{vfs}
@@ -191,6 +197,7 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 		, _treeHold{vfs.hold(id)}
 		, _locks{locks}
 		, _lockSession{locks.newSession()}
+		, _creations{creations}
 		, _feed{tellsChanges() ? std::make_unique<ChangeFeed>(changes, vfs, user) : nullptr}
 	{
 		hashFid(fid, FidEntry{id, id, kasofs::NoLink});
@@ -230,6 +237,15 @@ struct SessionProtocolHandler final : public UnauthenticatedSessionHandler {
 
 	LockTable& locks() noexcept { return _locks; }
 	LockTable::SessionId lockSession() const noexcept { return _lockSession; }
+
+	/// The name that the client has given to its connection. What it makes from now on is remembered.
+	std::optional<CreationLog::Name> connectionName() const noexcept { return _connectionName; }
+	void setConnectionName(CreationLog::Name name) noexcept { _connectionName = name; }
+
+	/// To be called for each request to make something, in the order in which they arrive.
+	CreationLog::Request nextCreation() noexcept {
+		return _connectionName ? CreationLog::Request{_connectionName, ++_creationCount} : CreationLog::Request{};
+	}
 
 	/// Make a fid mean nothing: its file is closed and the locks taken through it are released.
 	void
@@ -325,6 +341,10 @@ private:
 	std::reference_wrapper<LockTable>		_locks;
 	LockTable::SessionId					_lockSession;
 
+	std::reference_wrapper<CreationLog>		_creations;
+	std::optional<CreationLog::Name>		_connectionName{};
+	Solace::uint64							_creationCount{0};
+
 	// Cache
 	std::unordered_map<styxe::Fid, HeldEntry>		_fidToEntry;
 
@@ -405,7 +425,7 @@ struct NewsWait {
  * What handlers of requests need from the session that got the request. This is all that they know of it: the state that
  * they work on is a SessionHandler.
  */
-struct RequestContext {
+struct RequestContext : public CreationLog::Session {
 	/**
 	 * Reads of fewer bytes are copied. That is quicker than to use a pipe, which also takes another thread. For the same
 	 * reason, the thread of the server sends smaller responses itself.
