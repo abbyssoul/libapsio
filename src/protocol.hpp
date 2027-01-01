@@ -24,9 +24,12 @@
 #include "apsio/server.hpp"
 
 #include "authFile.hpp"
+#include "buffers.hpp"
 #include "changeFeed.hpp"
+#include "descriptorWatch.hpp"
 #include "hostAccounts.hpp"
 #include "creationLog.hpp"
+#include "levels.hpp"
 #include "lockTable.hpp"
 #include "pipes.hpp"
 #include "protocolConvert.hpp"
@@ -422,6 +425,79 @@ struct NewsWait {
 
 
 /**
+ * A request that waits for a file without a thread, as the file's driver supports that. @see kasofs::Filesystem::wait
+ * It does not count as one that is worked on, and has no buffers.
+ */
+struct ParkedRequest final : public kasofs::FileWait::Listener {
+	struct What {
+		styxe::Tag			tag;
+		styxe::Fid			fid;
+		kasofs::WaitKind	kind;
+		Solace::uint64		offset{0};  //!< These two are for reads
+		Solace::uint32		count{0};
+	};
+
+	/// Why nobody wants to have it any more.
+	enum class End : Solace::byte {
+		None,
+		Flushed,  //!< By the client
+		Closed  //!< Its fid, or the session it belongs to
+	};
+
+	/// Gets to know that a wait is over. It outlives the request.
+	struct Owner {
+		virtual void onWaitOver() noexcept = 0;
+
+	protected:
+		~Owner() = default;
+	};
+
+	ParkedRequest(What const& request, Owner& session, LevelCounter& counter, ReservedMemory&& memory,
+				  std::shared_ptr<DescriptorWatch> descriptor, std::unique_ptr<kasofs::FileWait>&& fileWait) noexcept
+		: what{request}
+		, owner{session}
+		, level{counter}
+		, ownMemory{Solace::mv(memory)}
+		, watch{Solace::mv(descriptor)}
+		, wait{Solace::mv(fileWait)}
+	{
+		level.add();
+	}
+
+	~ParkedRequest() { level.remove(); }
+
+	ParkedRequest(ParkedRequest const&) = delete;
+	ParkedRequest& operator= (ParkedRequest const&) = delete;
+
+	/// Whether there is something to answer.
+	bool isOver() const noexcept { return isReady || end != End::None; }
+
+	/// Wait once more, as another reader was faster.
+	void
+	restart(std::unique_ptr<kasofs::FileWait>&& next) noexcept {
+		isReady = false;
+		wait = Solace::mv(next);
+		wait->start(*this);
+	}
+
+	void
+	onReady() noexcept override {
+		isReady = true;
+		owner.onWaitOver();
+	}
+
+	What								what;
+	Owner&								owner;
+	LevelCounter&						level;
+	ReservedMemory						ownMemory;
+	std::shared_ptr<DescriptorWatch>	watch;  //!< Without this, nobody would notice that it is over
+	std::unique_ptr<kasofs::FileWait>	wait;
+	bool								isReady{false};
+	End									end{End::None};
+};
+
+
+/**
  * What handlers of requests need from the session that got the request. This is all that they know of it: the state that
  * they work on is a SessionHandler.
  */
@@ -457,6 +533,20 @@ struct RequestContext : public CreationLog::Session {
 	/// A request for a lock is not to wait any longer. Its answer follows this. No effect on other requests.
 	virtual void endLockWait(styxe::Tag tag) noexcept = 0;
 
+	/**
+	 * Have a request answered when its file is ready. A sync begins to wait when all earlier writes are done.
+	 * @param descriptor The one of the file's driver, @see kasofs::File::readyDescriptor
+	 * @return False if it can not wait, as there are too many: it has to be refused now.
+	 */
+	virtual bool
+	awaitFile(ParkedRequest::What const& what, int descriptor, std::unique_ptr<kasofs::FileWait>&& wait) = 0;
+
+	/// A request is not to wait for its file any longer. Its answer follows this. No effect on other requests.
+	virtual void endFileWait(styxe::Tag tag) noexcept = 0;
+
+	/// The same for all reads of a fid that is clunked. @return The last one to be answered, or nothing if there is none.
+	virtual std::optional<styxe::Tag> endReadWaits(styxe::Fid fid) noexcept = 0;
+
 	/// Names of the owners of files.
 	virtual OwnerNames&
 	ownerNames() noexcept = 0;
@@ -487,7 +577,7 @@ struct SessionStateTransition {
 	std::optional<SessionHandler>	newHandler{};  //!< The state to enter, or nothing to stay in the current one
 	std::optional<styxe::Tag>		sendAfter{};  //!< The request that has to be answered first
 	std::optional<FileWork>			work{};  //!< To be done instead of sending a response
-	bool isHeld{false};						 //!< It is answered later on, @see NewsWait, RequestContext::awaitLock
+	bool isHeld{false};						 //!< It is answered later on, @see NewsWait, RequestContext::awaitLock, awaitFile
 };
 
 
@@ -506,6 +596,14 @@ handleMessage(SessionHandler& state, styxe::MessageHeader header, Solace::Memory
 Result<SessionStateTransition>
 finishWork(SessionProtocolHandler& state, styxe::Tag tag, FileWork& work, FileWork::Outcome&& outcome,
 		   Solace::ByteWriter& output, RequestEnvironment const& environment);
+
+/**
+ * Write the response of a request that has waited for its file.
+ * @return It is held if the request waits again, as another reader was faster. An error if there can not be a response.
+ */
+Result<SessionStateTransition>
+finishWait(SessionProtocolHandler& state, ParkedRequest& request, Solace::ByteWriter& output,
+		   RequestEnvironment const& environment);
 
 /// Write the response of a request for a lock that has waited. It is an error if there can not be one.
 Result<Solace::MemoryView> writeLockAnswer(styxe::Tag tag, Result<bool> const& hasLock, Solace::ByteWriter& output);

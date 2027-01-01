@@ -38,6 +38,7 @@
 #include <solace/memoryView.hpp>
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <optional>
 
@@ -94,6 +95,7 @@ struct Job final
 	PipedMessage					message{};  //!< What is left of the response otherwise
 
 	std::optional<FileWork>			work{};
+	std::list<ParkedRequest>		parked{};  //!< One, or none: a sync that waits for its file once earlier writes are done
 	FileWork::Outcome				outcome{Solace::types::okTag, Solace::uint64{0}};
 	std::atomic<bool>				isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	asio::error_code				sendError{};

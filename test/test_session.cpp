@@ -24,6 +24,9 @@
 #include "session.hpp"
 #include "authFile.hpp"
 #include "buffers.hpp"
+#ifndef _WIN32
+#include "deviceFs.hpp"
+#endif
 #include "hostUser.hpp"
 #include "recordedLog.hpp"
 #include "recordedMetrics.hpp"
@@ -2950,6 +2953,453 @@ TEST_F(TestSession, serverClosesFilesWhenItEnds) {
 	}
 	EXPECT_TRUE(client->isClosed());
 }
+
+
+#if !defined(_WIN32)  // There are no descriptors to wait for there
+
+//----------------------------------------------------------------------------------------------------------------------
+// Requests that wait for a device, without a thread
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr auto const InterruptedError = static_cast<uint32>(GenericError::INTR);
+constexpr auto const CanceledError = static_cast<uint32>(SystemErrors::CANCELED);
+constexpr auto const BusyError = static_cast<uint32>(GenericError::BUSY);
+
+struct TestParked : public TestSession {
+	static constexpr styxe::Fid File = 2;
+	static constexpr size_t MaxWaits = impl::ClientSession::MaxFileWaits;
+
+	void SetUp() override {
+		auto const maybeFs = _vfs.registerFilesystem<deviceFs::DeviceFs>(_device);
+		ASSERT_TRUE(maybeFs.isOk());
+		ASSERT_TRUE(_vfs.mknode(_vfs.rootId(), "device", *maybeFs, 1, Owner, kasofs::FilePermissions{0666}).isOk());
+	}
+
+	void TearDown() override {
+		_device->holdWrites(false);
+		TestSession::TearDown();
+		EXPECT_EQ(0U, _device->waiting());  // Nothing is left of a session
+		EXPECT_EQ(0, _device->threads());
+	}
+
+	static void openDevice(Client& client, styxe::Fid fid = File) {
+		ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, fid, "device")));
+		ASSERT_TRUE(is<styxe::_9P2000L::Response::LOpen>(
+						client.call(styxe::_9P2000L::Request::LOpen{fid, LinuxReadWrite})));
+	}
+
+	Client open() {
+		auto client = connect("owner", styxe::_9P2000L::kProtocolVersion);
+		openDevice(client);
+		return client;
+	}
+
+	static styxe::Tag postRead(Client& client, uint32 count = 64, styxe::Fid fid = File) {
+		return client.post(styxe::Request::Read{fid, 0, count});
+	}
+
+	static styxe::Tag postWrite(Client& client) {
+		return client.post(styxe::Request::Write{{File, 0}, StringView{"x"}.view()});
+	}
+
+	static styxe::Tag postSync(Client& client) { return client.post(styxe::_9P2000L::Request::FSync{File, 0}); }
+
+	bool isAnswered(Client const& client) {
+		runServer();
+		return client.hasResponse();
+	}
+
+	static bool isServed(Client& client) {
+		return is<styxe::_9P2000L::Response::GetAttr>(
+			client.call(styxe::_9P2000L::Request::GetAttr{RootFid, styxe::_9P2000L::AttributesMask::GET_ALL}));
+	}
+
+	/// Receive the answer to a read.
+	static std::string dataOf(Client& client, styxe::Tag tag) {
+		auto const response = client.receive();
+		auto const* const read = std::get_if<styxe::Response::Read>(&response);
+		return read && client.receivedTag() == tag
+				? std::string{static_cast<char const*>(read->data.dataAddress()), read->data.size()}
+				: std::string{"no data"};
+	}
+
+	/// Receive an error. @return Its number, or 0 if it is another answer.
+	static uint32 errorOf(Client& client, styxe::Tag tag) {
+		auto const response = client.receive();
+		auto const* const error = std::get_if<styxe::_9P2000L::Response::LError>(&response);
+		return error && client.receivedTag() == tag ? error->ecode : 0;
+	}
+
+	template <typename Response>
+	static bool receives(Client& client, styxe::Tag tag) {
+		return is<Response>(client.receive()) && client.receivedTag() == tag;
+	}
+
+	std::shared_ptr<deviceFs::Device>	_device{std::make_shared<deviceFs::Device>()};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestParked, readWaitsForData) {
+	listen();
+	auto client = open();
+	auto tag = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_TRUE(isServed(client));  // It holds nothing up
+	EXPECT_EQ(1U, server().takeStats().parked.now);
+	EXPECT_EQ(0U, server().takeStats().fileWork.now);
+
+	_device->arrive("news");
+	EXPECT_EQ("news", dataOf(client, tag));
+	EXPECT_EQ(0U, server().takeStats().parked.now);
+
+	_device->arrive("more");
+	EXPECT_EQ("more", dataOf(client, postRead(client)));  // At once
+	tag = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	_device->arrive("again");
+	EXPECT_EQ("again", dataOf(client, tag));
+}
+
+TEST_F(TestParked, dataFromAnotherThreadWakesTheServer) {
+	listen();
+	auto client = open();
+	auto source = std::thread{[this]() {
+		for (auto i = 0; i < 100; ++i) {
+			_device->arrive("x");
+			std::this_thread::yield();
+		}
+	}};
+	auto size = size_t{0};
+	while (size < 100) {
+		size += dataOf(client, postRead(client)).size();
+	}
+	source.join();
+	EXPECT_EQ(100U, size);
+}
+
+/// More than there are threads, and than a session can have worked on at once.
+TEST_F(TestParked, waitsTakeNeitherThreadsNorRequests) {
+	_config.maxRequests = 2;
+	listen();
+	auto client = open();
+	auto other = open();
+	auto tags = std::vector<styxe::Tag>{};
+	for (size_t i = 0; i < MaxWaits; ++i) {
+		tags.push_back(postRead(client, 1));
+	}
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(MaxWaits, server().takeStats().parked.now);
+	EXPECT_TRUE(isServed(client));
+	EXPECT_TRUE(receives<styxe::Response::Write>(other, postWrite(other)));  // This needs a thread
+
+	EXPECT_EQ(BusyError, errorOf(client, postRead(client, 1)));  // There is a limit
+	EXPECT_TRUE(isServed(client));
+	_device->arrive(std::string(MaxWaits, 'x'));
+	for (auto const tag : tags) {
+		EXPECT_EQ("x", dataOf(client, tag));
+	}
+}
+
+TEST_F(TestParked, noThreadsAreNeeded) {
+	auto server = TestServer{_iocontext, _vfs};
+	listen(server, true);
+	auto client = open();
+	auto const read = postRead(client);
+	EXPECT_TRUE(isServed(client));
+	_device->arrive("x");
+	EXPECT_EQ("x", dataOf(client, read));
+
+	EXPECT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));
+	auto const sync = postSync(client);
+	EXPECT_TRUE(isServed(client));
+	_device->complete(1);
+	EXPECT_TRUE(receives<styxe::_9P2000L::Response::FSync>(client, sync));
+	server.terminate();
+}
+
+TEST_F(TestParked, anotherReaderCanBeFaster) {
+	listen();
+	auto first = open();
+	auto second = open();
+	auto const firstTag = postRead(first);
+	runServer();
+	auto const secondTag = postRead(second);
+	runServer();
+	_device->arrive("one");
+	EXPECT_EQ("one", dataOf(first, firstTag));
+	EXPECT_FALSE(isAnswered(second));  // It waits again
+	_device->arrive("two");
+	EXPECT_EQ("two", dataOf(second, secondTag));
+}
+
+TEST_F(TestParked, flushEndsAWait) {
+	listen();
+	auto client = open();
+	auto const read = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	auto const flush = client.post(styxe::Request::Flush{read});
+	auto const flushOfFlush = client.post(styxe::Request::Flush{flush});
+	EXPECT_EQ(InterruptedError, errorOf(client, read));
+	EXPECT_TRUE(receives<styxe::Response::Flush>(client, flush));
+	EXPECT_TRUE(receives<styxe::Response::Flush>(client, flushOfFlush));
+
+	ASSERT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));
+	auto const sync = postSync(client);
+	auto const flushOfSync = client.post(styxe::Request::Flush{sync});
+	EXPECT_EQ(InterruptedError, errorOf(client, sync));  // Not a success
+	EXPECT_TRUE(receives<styxe::Response::Flush>(client, flushOfSync));
+
+	// Nothing was read for the one that was given up, even if there is data by then
+	auto const late = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	client.post(styxe::Request::Flush{late});
+	_device->arrive("kept");
+	EXPECT_EQ(InterruptedError, errorOf(client, late));
+	EXPECT_TRUE(is<styxe::Response::Flush>(client.receive()));
+	EXPECT_EQ("kept", dataOf(client, postRead(client)));
+}
+
+TEST_F(TestParked, clunkEndsReads) {
+	listen();
+	auto client = open();
+	openDevice(client, 3);
+	auto const first = postRead(client);
+	auto const second = postRead(client);
+	auto const other = postRead(client, 64, 3);
+	auto const clunk = client.post(styxe::Request::Clunk{File});
+	EXPECT_EQ(CanceledError, errorOf(client, first));
+	EXPECT_EQ(CanceledError, errorOf(client, second));
+	EXPECT_TRUE(receives<styxe::Response::Clunk>(client, clunk));
+
+	EXPECT_FALSE(isAnswered(client));
+	_device->arrive("x");
+	EXPECT_EQ("x", dataOf(client, other));
+
+	// A removal clunks too, whatever comes of it
+	auto const last = postRead(client, 64, 3);
+	client.post(styxe::Request::Remove{3});
+	auto isCanceled = false;
+	for (int i = 0; i < 2; ++i) {
+		auto const response = client.receive();
+		auto const* const error = std::get_if<styxe::_9P2000L::Response::LError>(&response);
+		isCanceled = isCanceled || (error && error->ecode == CanceledError && client.receivedTag() == last);
+	}
+	EXPECT_TRUE(isCanceled);
+}
+
+TEST_F(TestParked, syncWaitsForEarlierWrites) {
+	listen();
+	auto client = open();
+	ASSERT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));
+	auto const sync = postSync(client);
+	EXPECT_FALSE(isAnswered(client));
+	ASSERT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));  // It is not put off by this
+	_device->complete(1);
+	EXPECT_TRUE(receives<styxe::_9P2000L::Response::FSync>(client, sync));
+	_device->complete(1);
+	EXPECT_TRUE(receives<styxe::_9P2000L::Response::FSync>(client, postSync(client)));
+}
+
+/// All in one flight, as a client does that does not wait.
+TEST_F(TestParked, writeSyncAndClunkCanBeSentTogether) {
+	_device->holdWrites(true);
+	listen();
+	auto client = open();
+	auto const write = postWrite(client);
+	auto const sync = postSync(client);
+	auto const clunk = client.post(styxe::Request::Clunk{File});
+	EXPECT_TRUE(receives<styxe::Response::Clunk>(client, clunk));
+	_device->complete(1);  // Nothing was accepted yet
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(0U, _device->waiting());  // A sync must not begin to wait before the write
+
+	_device->holdWrites(false);
+	EXPECT_TRUE(receives<styxe::Response::Write>(client, write));
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(1U, _device->waiting());
+	_device->complete(1);
+	EXPECT_TRUE(receives<styxe::_9P2000L::Response::FSync>(client, sync));
+}
+
+TEST_F(TestParked, clunkDoesNotEndASync) {
+	listen();
+	auto client = open();
+	ASSERT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));
+	auto const sync = postSync(client);
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_TRUE(receives<styxe::Response::Clunk>(client, client.post(styxe::Request::Clunk{File})));
+	EXPECT_FALSE(isAnswered(client));
+	_device->complete(1);
+	EXPECT_TRUE(receives<styxe::_9P2000L::Response::FSync>(client, sync));
+}
+
+TEST_F(TestParked, flushOfASyncThatIsHeldForWrites) {
+	_device->holdWrites(true);
+	listen();
+	auto client = open();
+	auto const write = postWrite(client);
+	auto const sync = postSync(client);
+	auto const flush = client.post(styxe::Request::Flush{sync});
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_TRUE(isServed(client));
+	_device->holdWrites(false);
+	EXPECT_TRUE(receives<styxe::Response::Write>(client, write));
+	EXPECT_EQ(InterruptedError, errorOf(client, sync));
+	EXPECT_TRUE(receives<styxe::Response::Flush>(client, flush));
+}
+
+TEST_F(TestParked, deviceThatIsRemovedEndsThem) {
+	listen();
+	auto client = open();
+	ASSERT_TRUE(receives<styxe::Response::Write>(client, postWrite(client)));
+	auto const read = postRead(client);
+	auto const sync = postSync(client);
+	EXPECT_FALSE(isAnswered(client));
+	_device->remove();
+	auto const noDevice = static_cast<uint32>(GenericError::NODEV);
+	EXPECT_EQ(noDevice, errorOf(client, read));
+	EXPECT_EQ(noDevice, errorOf(client, sync));
+	EXPECT_EQ("", dataOf(client, postRead(client)));
+}
+
+TEST_F(TestParked, newSessionEndsThem) {
+	listen();
+	auto client = open();
+	postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_TRUE(is<styxe::Response::Attach>(client.attach("owner")));  // It proposes a version first, which drops them
+	EXPECT_FALSE(isAnswered(client));
+	EXPECT_EQ(0U, _device->waiting());
+
+	// Another attach on its own answers them
+	openDevice(client);
+	auto const read = postRead(client);
+	client.post(styxe::_9P2000U::Request::Attach{{RootFid, styxe::kNoFID, "owner", ""}, styxe::_9P2000U::kNonUid});
+	auto isCanceled = false;
+	for (int i = 0; i < 2; ++i) {
+		auto const response = client.receive();
+		auto const* const error = std::get_if<styxe::_9P2000L::Response::LError>(&response);
+		isCanceled = isCanceled || (error && error->ecode == CanceledError && client.receivedTag() == read);
+	}
+	EXPECT_TRUE(isCanceled);
+}
+
+TEST_F(TestParked, clientsCanGoAway) {
+	_device->holdWrites(true);
+	listen();
+	auto bystander = open();
+	{
+		auto client = open();
+		postRead(client);
+		postWrite(client);
+		postSync(client);
+		EXPECT_FALSE(isAnswered(client));
+		EXPECT_EQ(1U, _device->waiting());
+	}
+	runServer();
+	EXPECT_EQ(0U, _device->waiting());
+	EXPECT_EQ(0U, server().takeStats().parked.now);
+	_device->arrive("x");
+	EXPECT_EQ("x", dataOf(bystander, postRead(bystander)));
+}
+
+TEST_F(TestParked, serverEndsAtOnce) {
+	listen();
+	auto client = open();
+	for (int i = 0; i < 10; ++i) {
+		postRead(client);
+	}
+	EXPECT_FALSE(isAnswered(client));
+	auto const begunAt = std::chrono::steady_clock::now();
+	server().terminate();
+	EXPECT_GT(1s, std::chrono::steady_clock::now() - begunAt);
+	EXPECT_EQ(0U, _device->waiting());
+}
+
+TEST_F(TestParked, tagOfAWaitIsInUse) {
+	listen();
+	auto client = open();
+	auto const tag = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	client.setNextTag(tag);
+	EXPECT_TRUE(client.isClosedBy(styxe::Request::Read{File, 0, 64}));
+}
+
+TEST_F(TestParked, waitingIsNotIdle) {
+	_config.idleTimeout = 100ms;
+	listen();
+	auto client = open();
+	auto const tag = postRead(client);
+	_iocontext.run_for(300ms);
+	_device->arrive("x");
+	EXPECT_EQ("x", dataOf(client, tag));
+}
+
+/// Events can not be read twice. So none may be taken while there is no room for an answer.
+TEST_F(TestParked, clientThatDoesNotReadLosesNothing) {
+	listen();
+	auto client = open();
+	auto expected = std::vector<styxe::Tag>{};
+	for (size_t i = 0; i < MaxWaits; ++i) {
+		expected.push_back(postRead(client, 4));
+	}
+	EXPECT_FALSE(isAnswered(client));
+
+	// Large answers fill the connection, as the client does not receive them yet. Requests are small, and all fit into it
+	constexpr styxe::Fid Ram = 5;
+	constexpr auto Count = 100;
+	auto const data = std::string(7000, '-');
+	ASSERT_TRUE(is<styxe::Response::Walk>(client.walk(RootFid, Ram)));
+	ASSERT_TRUE(is<styxe::_9P2000L::Response::LCreate>(
+					client.call(styxe::_9P2000L::Request::LCreate{Ram, "large", LinuxReadWrite, 0644, 0})));
+	ASSERT_TRUE(is<styxe::Response::Write>(
+					client.call(styxe::Request::Write{{Ram, 0}, wrapMemory(data.data(), data.size())})));
+	for (int i = 0; i < Count; ++i) {
+		postRead(client, 7000, Ram);
+	}
+	runServer();
+
+	auto sent = std::string{};
+	for (int i = 0; i < 20; ++i) {
+		auto const text = std::to_string(1000 + i);
+		_device->arrive(text);
+		sent += text;
+		runServer();
+	}
+	EXPECT_LT(MaxWaits - 20, server().takeStats().parked.now);  // Some are ready, and have to wait for room
+
+	auto received = std::string{};
+	for (int i = 0; i < Count + 20; ++i) {
+		auto const response = client.receive();
+		if (auto const* const read = std::get_if<styxe::Response::Read>(&response)) {
+			if (read->data.size() < data.size()) {
+				received.append(static_cast<char const*>(read->data.dataAddress()), read->data.size());
+			}
+		}
+	}
+	EXPECT_EQ(sent, received);
+}
+
+TEST_F(TestParked, theyAreNotMeasured) {
+	auto metrics = RecordedMetrics{};
+	auto thread = ThreadPool{1};
+	auto server = TestServer{_iocontext, _vfs, getSystemHeapMemoryManager(), Workers{&thread, nullptr}, nullptr, &metrics};
+	listen(server, true);
+	auto client = open();
+	auto const tag = postRead(client);
+	EXPECT_FALSE(isAnswered(client));
+	_device->arrive("x");
+	EXPECT_EQ("x", dataOf(client, tag));
+	runServer();
+	EXPECT_EQ(0U, metrics.of("TRead").size());
+	server.terminate();
+}
+
+#endif  // _WIN32
 
 
 //----------------------------------------------------------------------------------------------------------------------

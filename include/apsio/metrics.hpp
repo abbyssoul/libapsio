@@ -85,7 +85,8 @@ struct RequestReport {
 struct MetricsSink {
 	virtual ~MetricsSink();
 
-	/// A request was answered. Reads of news about changes are left out, as they wait until there is some.
+	/// A request was answered. Those that have waited for something are left out, as it is not the server
+	/// that took the time: reads of news about changes, locks, and files that have to be waited for.
 	virtual void onRequest(RequestReport const& report) noexcept = 0;
 
 	/// A client has completed the TLS handshake. @param duration Since it was accepted.
@@ -107,6 +108,7 @@ struct ServerStats {
 	size_t		   sessions{0};		 //!< Connections, also those that have not attached yet
 	Level		   fileWork{};		 //!< Given to Workers::files and not done: what is worked on, and what waits
 	Level		   sendWork{};		 //!< The same for Workers::sends
+	Level		   parked{};		 //!< Requests that wait for a file without a thread, @see kasofs::Filesystem::wait
 	Level		   waitForMemory{};	 //!< Sessions that wait for a buffer for a large message
 	Level		   waitForTurn{};	 //!< Sessions that wait to send a large answer, as many others do that
 	Solace::uint64 memoryUsed{0};	 //!< Counted towards the limit, without what is only kept for further messages

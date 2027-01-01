@@ -1028,6 +1028,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		session.endLockWait(req.oldtag);
+		session.endFileWait(req.oldtag);
 		auto maybeTransition = responseOk();
 		if (maybeTransition && session.isPending(req.oldtag)) {
 			(*maybeTransition).sendAfter = req.oldtag;
@@ -1071,6 +1072,80 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 	}
 
 
+	/**
+	 * Have a request wait for its file without a thread, if the driver supports that.
+	 * @return What to do with the request then, or nothing if it has to be done in another way.
+	 */
+	std::optional<MaybeTransition>
+	waitFor(kasofs::File& file, ParkedRequest::What const& what) {
+		if (!DescriptorWatch::IsSupported) {
+			return std::nullopt;
+		}
+
+		auto maybeWait = file.wait(what.kind);
+		if (!maybeWait) {
+			return responseNAK(maybeWait.getError());
+		}
+		if (!*maybeWait) {
+			return std::nullopt;
+		}
+		if (!session.awaitFile(what, file.readyDescriptor(), maybeWait.moveResult())) {
+			return responseNAK(GenericError::BUSY, "wait: too many requests");
+		}
+
+		auto held = SessionStateTransition{};
+		held.isHeld = true;
+		return MaybeTransition{types::okTag, mv(held)};
+	}
+
+	/// Reply to a request that has waited for its file, or have it wait again.
+	MaybeTransition
+	finishWait(ParkedRequest& request) {
+		if (request.end == ParkedRequest::End::Flushed) {
+			return responseNAK(makeError(GenericError::INTR, "wait"));
+		}
+		auto const& what = request.what;
+		auto maybeOpened = sessionHandler.findOpened(what.fid);
+		auto const isSync = what.kind == kasofs::WaitKind::Sync;
+		if (request.end == ParkedRequest::End::Closed || (!isSync && !maybeOpened)) {
+			return responseNAK(makeError(SystemErrors::CANCELED, "wait"));
+		}
+
+		if (auto outcome = request.wait->take(); !outcome) {
+			return responseNAK(outcome.getError());
+		}
+		if (isSync) {
+			reply() << styxe::_9P2000L::Response::FSync{};
+			return responseOk();
+		}
+
+		auto& file = (*maybeOpened)->file;
+		auto dataWriter = reply() << styxe::Response::Partial::Read{};
+		auto const dest = dataWriter.viewRemainder().slice(0, std::min<size_t>(what.count, maxDataSize()));
+		auto const maybeRead = file.readAtOnce(what.offset, dest);
+		if (!maybeRead) {
+			return responseNAK(maybeRead.getError());
+		}
+		if (auto const& bytesRead = *maybeRead) {
+			dataWriter.update(*bytesRead);
+			return responseOk();
+		}
+
+		auto maybeWait = file.wait(what.kind);
+		if (!maybeWait) {
+			return responseNAK(maybeWait.getError());
+		}
+		if (!*maybeWait) {
+			return responseNAK(GenericError::IO, "wait: not supported any more");
+		}
+		request.restart(maybeWait.moveResult());
+
+		auto held = SessionStateTransition{};
+		held.isHeld = true;
+		return MaybeTransition{types::okTag, mv(held)};
+	}
+
+
 	MaybeTransition operator()(styxe::Request::Clunk const& req) {
 		if (sessionHandler.isChangesFid(req.fid)) {
 			sessionHandler.dropChangesFid();
@@ -1082,12 +1157,17 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseAfterNews();
 		}
 
+		auto const lastRead = session.endReadWaits(req.fid);  // They need the fid to read, unlike all that is with a thread
 		if (!sessionHandler.clunk(req.fid)) {
 			return responseNAK(GenericError::BADF, "unknown fid");
 		}
 
 		reply() << styxe::Response::Clunk{};
-		return responseOk();
+		auto maybeTransition = responseOk();
+		if (maybeTransition) {
+			(*maybeTransition).sendAfter = lastRead;
+		}
+		return maybeTransition;
 	}
 
 
@@ -1142,6 +1222,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			if (auto const& bytesRead = *maybeAtOnce) {
 				dataWriter.update(*bytesRead);
 				return responseOk();
+			}
+
+			if (auto waiting = waitFor(file, {tag(), req.fid, kasofs::WaitKind::Data, req.offset, req.count})) {
+				return mv(*waiting);
 			}
 		}
 
@@ -1406,6 +1490,7 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 			return responseNAK(GenericError::BADF, "remove");
 		}
 
+		session.endReadWaits(req.fid);
 		auto const fidEntry = *maybeEntry;
 		if (fidEntry.isRoot()) {  // The attached root has no directory to be removed from
 			sessionHandler.forget(req.fid);
@@ -2022,6 +2107,10 @@ struct StyxeRequestVisiter final : public UnauthenticatedRequestVisiter {
 		}
 
 		auto& file = (*maybeOpened)->file;
+		if (auto waiting = waitFor(file, {tag(), req.fid, kasofs::WaitKind::Sync})) {
+			return mv(*waiting);
+		}
+
 		auto maybeContent = shareContent(file, file.mode());
 		if (!maybeContent) {
 			return responseNAK(maybeContent.getError());
@@ -2476,6 +2565,15 @@ impl::finishWork(SessionProtocolHandler& state, styxe::Tag tag, FileWork& work, 
 									   environment.context};
 	return work.names ? static_cast<AnsweredWork&>(*work.names).finish(visiter)
 					  : visiter.finish(work.reply, mv(outcome));
+}
+
+
+apsio::Result<SessionStateTransition>
+impl::finishWait(SessionProtocolHandler& state, ParkedRequest& request, ByteWriter& output,
+				 RequestEnvironment const& environment) {
+	auto visiter = StyxeRequestVisiter{request.what.tag, output, state, environment.shard, environment.config,
+									   environment.client, environment.context};
+	return visiter.finishWait(request);
 }
 
 

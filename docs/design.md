@@ -94,6 +94,29 @@ To close a file can take as long as to remove it: the disk frees a removed file 
 driver is not part of this library, so the application has to give `kasofs::HostFS::make` a function that closes files on
 its threads. Without one, that is done on the server's thread.
 
+### Files that are waited for
+
+A file can have nothing to give for as long as it takes, such as the next event of a device. A thread for each `Tread` of it
+would soon be all of them. So a driver can let requests wait without one, with `kasofs::Filesystem::wait`:
+
+- **A `Tread`** waits if `readAtOnce` has nothing, and **a `Tfsync`** until the driver has done what it accepted before. If
+  there are writes of the session that threads still work on, the sync begins to wait after them.
+- **Such a request is a `ParkedRequest`** in its session. It uses no thread and no message buffer, and is none of the
+  `maxRequests`. A session can have 64, and what is beyond that fails with `EBUSY`. Its memory is counted, with 256 bytes
+  for what the driver keeps.
+- **The driver has a descriptor** that is readable when waits are over. `DescriptorWatch` has the Reactor wait for it, as long
+  as there are requests that wait for that driver. Everything else is done by the server's thread.
+- **The answer to a `Tread`** has 8 KiB at most, whatever was asked for. Nothing is read before there is room to send it, as an
+  event can not be read twice. If another reader was faster, the request waits again.
+- **They end early** with `EINTR` by a `Tflush`, which is answered after them, and with `ECANCELED` by another `Tattach`. A
+  `Tclunk` or `Tremove` of its fid does that to a `Tread` only: a client can send write, sync and clunk together. When the
+  session ends, they are dropped at once, and do not hold up the end of the server.
+- **There is no time limit,** and a session that waits is not idle. `ServerStats::parked` has their number.
+
+On Linux, a program can only be interrupted in such a request by a signal that ends it. Windows can not wait for descriptors
+of drivers, so there the driver is not asked, and threads are used. See the
+[proposal](proposals/parked-requests.md) for the reasons.
+
 ## Configuration
 
 `Server::Config` is given to `listen`, so each listener of a server has its own.
@@ -153,7 +176,8 @@ who come, are refused or fail. Without one, nothing is measured, and the clock i
 - **Queues are counted, not reported.** `Server::takeStats` tells how many sessions there are, what waits for threads,
   memory or its turn, and the most since it was last asked. Call it on the thread of the server, and from one place
   only, as it begins the peaks anew.
-- **Reads of news about changes are left out.** They wait until something changes, which can take days.
+- **Requests that have waited are left out:** reads of news about changes, locks, and files that are waited for. That can
+  take days.
 - **A connection that a gateway handed over is not a handshake** of the server that gets it. The gateway counts it.
 
 ## Listening

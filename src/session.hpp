@@ -58,6 +58,7 @@ class ClientSession final
 	, public BufferPool::Receiver
 	, public SendGate::Sender
 	, public LockTable::Waiter
+	, public ParkedRequest::Owner
 	, public RequestContext {
 public:
 	/// Messages up to this size use memory of the shard. For others, a session borrows a buffer.
@@ -68,6 +69,12 @@ public:
 
 	/// Requests for locks that can wait at once. More are answered at once.
 	static constexpr size_t MaxLockWaits = 64;
+
+	/// Requests that can wait for their files at once. More are refused.
+	static constexpr size_t MaxFileWaits = 64;
+
+	/// Counted for what a driver keeps for each of those.
+	static constexpr size_t MaxFileWaitSize = 256;
 
 	/// Largest answer to a read of news.
 	static constexpr styxe::size_type MaxNewsSize = SmallMessageSize;
@@ -128,6 +135,7 @@ public:
 	void onRoom() noexcept override;
 	void onSendTurn() noexcept override;
 	void onLockFree() noexcept override;
+	void onWaitOver() noexcept override;
 	bool hasArrived() noexcept override;
 
 	void onReplaced() noexcept override;
@@ -140,6 +148,10 @@ public:
 	std::optional<NewsWait>& newsWait() noexcept override { return _newsWait; }
 	bool					 awaitLock(styxe::Tag tag, LockTable::Lock const& wanted) override;
 	void					 endLockWait(styxe::Tag tag) noexcept override;
+	bool					 awaitFile(ParkedRequest::What const& what, int descriptor,
+									   std::unique_ptr<kasofs::FileWait>&& wait) override;
+	void					 endFileWait(styxe::Tag tag) noexcept override;
+	std::optional<styxe::Tag> endReadWaits(styxe::Fid fid) noexcept override;
 	OwnerNames& ownerNames() noexcept override;
 	std::optional<PipedData> takePipe(size_t size) noexcept override;
 
@@ -342,6 +354,16 @@ private:
 	void onAnswerSent();
 	void limitSending() noexcept;
 
+	/// Answer requests whose files are ready, or that are given up.
+	void answerWaits();
+
+	/// Have a request wait for its file, unless it was given up already.
+	void park(std::list<ParkedRequest>&& request) noexcept;
+
+	/// Call a function for each request that waits for its file, or will when earlier writes are done.
+	template <typename F>
+	void forEachParked(F&& function) noexcept;
+
 	// State
 
 	void switchState(SessionHandler&& newHandler);
@@ -397,6 +419,9 @@ private:
 	/// They are no jobs either. In the order in which their time ends.
 	std::list<LockWait> _lockWaits{};
 
+	/// Nor these, as that can take for ever.
+	std::list<ParkedRequest>					_parked{};
+
 	TimePoint									_attachBy{};  //!< The beginning of time stands for no limit
 	TimePoint									_receiveBy{};
 	TimePoint									_sendBy{};
@@ -418,6 +443,7 @@ private:
 	bool										_isBusy{false};  //!< Something was handled or sent since the limits were set
 	bool										_isNamesWorkPending{false};
 	bool _areLocksDue{false};  //!< Something has happened that they may have waited for
+	bool										_areWaitsDue{false};  //!< Some are over
 	bool										_isMemoryRefused{false};
 	bool										_isThreadSending{false};
 	bool										_hasSendTurn{false};

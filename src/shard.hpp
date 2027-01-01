@@ -28,6 +28,7 @@
 #include "clock.hpp"
 #include "connection.hpp"
 #include "creationLog.hpp"
+#include "descriptorWatch.hpp"
 #include "handshakeGate.hpp"
 #include "hostAccounts.hpp"
 #include "intrusiveList.hpp"
@@ -136,6 +137,11 @@ public:
 
 	/// What sessions need to tell their clients of changes that others make.
 	ChangeHub& changes() noexcept { return _changes; }
+
+	/// What sessions need to notice that files are ready that they wait for.
+	WaitHub& waits() noexcept { return _waits; }
+
+	Levels& levels() noexcept { return _levels; }
 
 	/// Pipes that carry the content of files to clients without copying it.
 	PipePool& pipes() noexcept { return *_pipes; }
@@ -263,6 +269,7 @@ private:
 	LockTable							_locks;
 	CreationLog							_creations{};
 	ChangeHub							_changes;
+	WaitHub								_waits;
 	SendGate							_gate;
 	OwnerNames							_ownerNames{};
 	Levels								_levels{};

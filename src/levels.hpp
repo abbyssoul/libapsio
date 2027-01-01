@@ -55,6 +55,7 @@ struct Levels {
 	size_t		 sessions{0};
 	LevelCounter fileWork{};
 	LevelCounter sendWork{};
+	LevelCounter parked{};
 };
 
 

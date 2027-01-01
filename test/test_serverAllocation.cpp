@@ -19,6 +19,7 @@
  * Each allocation that serving a client takes fails in turn.
  */
 #include "failAllocation.hpp"
+#include "deviceFs.hpp"
 #include "hostUser.hpp"
 #include "smallServer.hpp"
 #include "tempDirectory.hpp"
@@ -233,6 +234,11 @@ struct TestServer {
 		if (!maybeFs || !_vfs.mknode(_vfs.rootId(), "file", *maybeFs, 0, Owner, kasofs::FilePermissions{0666})) {
 			return false;
 		}
+		auto maybeDevices = _vfs.registerFilesystem<deviceFs::DeviceFs>(_device);
+		if (!maybeDevices
+			|| !_vfs.mknode(_vfs.rootId(), "device", *maybeDevices, 1, Owner, kasofs::FilePermissions{0666})) {
+			return false;
+		}
 #if defined(__linux__)
 		auto maybeDisk = kasofs::HostFS::make(StringView{_environment.directory.file("disk").c_str()});
 		auto maybeId   = _vfs.registerFilesystem(maybeDisk.moveResult());
@@ -322,6 +328,8 @@ struct TestServer {
 
 	Environment const& environment() const noexcept { return _environment; }
 
+	deviceFs::Device& device() noexcept { return *_device; }
+
 	std::atomic<bool> hasFailed{false};
 
 private:
@@ -410,6 +418,7 @@ private:
 	kasofs::VfsId		_ram{0};
 	kasofs::Vfs			_vfs{Owner, kasofs::FilePermissions{0777}};
 	LengthOnly			_log;
+	std::shared_ptr<deviceFs::Device>	_device{std::make_shared<deviceFs::Device>()};
 	CountOnly			_metrics;
 	ThreadPool			_files{1};
 	ThreadPool			_sends{1};
@@ -492,6 +501,42 @@ useDisk(Client& client, std::string const& notes) {
 }
 
 
+/// Wait for a file without a thread, with each way for that to end.
+void
+useDevice(Client& client, deviceFs::Device& device) {
+	constexpr styxe::Fid Device = 30;
+	client.postWalk(1, Device, "device");
+	client.receive();
+	client.post(styxe::_9P2000L::Request::LOpen{Device, 2});
+	if (client.receive() < 0) {
+		return;
+	}
+
+	device.complete(1000);  // Of earlier tries
+	auto const read = styxe::Request::Read{Device, 0, 100};
+	auto const write = styxe::Request::Write{{Device, 0}, StringView{"x"}.view()};
+	auto const sync = styxe::_9P2000L::Request::FSync{Device, 0};
+	client.post(read);
+	device.arrive("data");
+	client.receive();
+
+	// The sync is held until the write is done, and waits then
+	auto const syncTag = (client.post(write), client.post(sync));
+	client.receive();
+	client.post(styxe::Request::Flush{syncTag});
+	client.receive();
+	client.receive();
+	client.post(sync);
+	device.complete(1000);
+	client.receive();
+
+	client.post(read);
+	client.post(styxe::Request::Clunk{Device});
+	client.receive();
+	client.receive();
+}
+
+
 /// Use most of what allocates. Any request can be refused, and the connection can be closed.
 void
 useServer(TestServer& server) {
@@ -533,6 +578,7 @@ useServer(TestServer& server) {
 	call(styxe::_9P2000L::Request::ReadDir{4, 0, 4096});
 	call(styxe::Request::Clunk{4});
 	call(styxe::Request::Remove{3});
+	useDevice(client, server.device());
 #if defined(__linux__)
 	useDisk(client, server.environment().notes);
 #endif

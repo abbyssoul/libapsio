@@ -21,6 +21,8 @@
 #ifndef APSIO_SRC_CHANGEFEED_HPP
 #define APSIO_SRC_CHANGEFEED_HPP
 
+#include "descriptorWatch.hpp"
+
 #include <kasofs/kasofs.hpp>
 #include <styxe/styxe.hpp>
 
@@ -42,9 +44,6 @@ namespace impl {
 struct ChangeFeed;
 class Shard;
 
-/// Makes the VFS report what others change in a mounted tree, as long as somebody holds it.
-struct TreeNews;
-
 
 /// What the sessions of a server share to learn of changes. It is used by the server's thread only.
 struct ChangeHub {
@@ -58,7 +57,7 @@ struct ChangeHub {
 	ChangeHub& operator= (ChangeHub const&) = delete;
 
 	/// Have changes reported when a descriptor is readable. A null pointer if that is not possible.
-	std::shared_ptr<TreeNews>
+	std::shared_ptr<DescriptorWatch>
 	newsOf(int descriptor);
 
 	/// Tell clients to forget what they know of all files, as some changes were lost.
@@ -70,7 +69,7 @@ private:
 
 	Shard&									_shard;
 	kasofs::Vfs&							_vfs;
-	std::map<int, std::weak_ptr<TreeNews>>	_trees;
+	std::map<int, std::weak_ptr<DescriptorWatch>>	_trees;
 	std::vector<ChangeFeed*>				_feeds;
 };
 
@@ -156,7 +155,7 @@ private:
 	};
 
 	struct WatchedFid {
-		std::shared_ptr<TreeNews>	news;  //!< Null for nodes in memory
+		std::shared_ptr<DescriptorWatch>	news;  //!< Null for nodes in memory
 		kasofs::Vfs::Watch			watch;
 	};
 

@@ -190,6 +190,7 @@ ClientSession::release() noexcept {
 	_unsent = {};
 	_connection.endHandshake();
 	_lockWaits.clear();
+	_parked.clear();
 	runsOutOfMemory([this]() { switchState(UnversionedSessionHandler{config().maxMessageSize}); });
 
 	if (_isRegistered) {
@@ -376,7 +377,8 @@ ClientSession::advance(Event const& event) {
 
 	answerNews();
 	answerLocks();
-	if (_waits == Waits::Slot) {  // An answer that has waited for the news or a lock has left one
+	answerWaits();
+	if (_waits == Waits::Slot) {  // An answer that has waited for the news, a lock or a file has left one
 		handleRequests(text);
 	}
 	flush();
@@ -484,6 +486,13 @@ ClientSession::onClock(TimePoint now) {
 void
 ClientSession::onLockFree() noexcept {
 	_areLocksDue = true;
+	markReady();
+}
+
+
+void
+ClientSession::onWaitOver() noexcept {
+	_areWaitsDue = true;
 	markReady();
 }
 
@@ -747,6 +756,7 @@ ClientSession::handleRequests(Text& text) {
 			answerNews();
 		}
 		answerLocks();
+		answerWaits();
 		sendQueue();
 	}
 }
@@ -1099,7 +1109,13 @@ ClientSession::startHeldWork() {
 		auto* const next = _jobs.after(*job);
 		hasWrite = job->isUnfinished() && job->isOfKind(FileWork::Reply::Write);
 		if (job->state == Job::State::Held) {
-			hand(*job);
+			if (job->parked.empty()) {
+				hand(*job);
+			} else {
+				auto request = mv(job->parked);
+				drop(*job);  // It is no work from now on
+				park(mv(request));
+			}
 			if (_isTerminated) {
 				return;
 			}
@@ -1412,6 +1428,58 @@ ClientSession::answerLocks() {
 }
 
 
+void
+ClientSession::answerWaits() {
+	while (_areWaitsDue && !_isTerminated && !isSendBlocked()) {
+		_areWaitsDue = false;
+		for (auto it = _parked.begin(); it != _parked.end();) {
+			if (!it->isOver()) {
+				++it;
+				continue;
+			}
+
+			// What is read from some files can not be read again. So there has to be room for the answer before
+			auto const space = answerSpace();
+			if (_isTerminated) {
+				return;
+			}
+			if (isSendBlocked()) {
+				_areWaitsDue = true;
+				return;
+			}
+			auto* const handler = std::get_if<SessionProtocolHandler>(&_protocolHandler);
+			if (!handler) {
+				return;
+			}
+
+			auto writer = ByteWriter{MutableMemoryView{space}.slice(
+					0, std::min<size_t>({space.size(), SmallMessageSize, maxMessageSize()}))};
+			auto const maybeOutcome = [&]() {
+				auto const own = ChangeFeed::OwnChanges{changeFeed()};
+				return finishWait(*handler, *it, writer, environment());
+			}();
+			if (!maybeOutcome) {
+				end(maybeOutcome.getError());
+				return;
+			}
+			if ((*maybeOutcome).isHeld) {
+				++it;
+				continue;
+			}
+
+			auto const tag = it->what.tag;
+			it = _parked.erase(it);
+			logHeader((*maybeOutcome).responseHeader, "←");
+			_isBusy = true;
+			answer((*maybeOutcome).response, tag, {});  // Not measured: it is not the server that took the time
+			if (_isTerminated) {
+				return;
+			}
+		}
+	}
+}
+
+
 std::optional<apsio::Result<bool>>
 ClientSession::tryLock(LockWait const& waiting) {
 	auto const& wanted	   = waiting.wait.wanted();
@@ -1715,8 +1783,13 @@ ClientSession::switchState(SessionHandler&& newHandler) {
 			waiting.isOver = true;
 		}
 		_areLocksDue = true;
+		forEachParked([this](ParkedRequest& request) noexcept {
+			request.end = ParkedRequest::End::Closed;
+			_areWaitsDue = true;
+		});
 	} else {
 		_lockWaits.clear();
+		_parked.clear();
 	}
 }
 
@@ -1730,7 +1803,94 @@ ClientSession::isPending(styxe::Tag tag) const noexcept {
 		}
 	}
 	auto const isLockWait = [tag](LockWait const& waiting) noexcept { return waiting.tag == tag; };
-	return (_newsWait && _newsWait->tag == tag) || std::ranges::any_of(_lockWaits, isLockWait);
+	auto const isFileWait = [tag](ParkedRequest const& request) noexcept { return request.what.tag == tag; };
+	return (_newsWait && _newsWait->tag == tag) || std::ranges::any_of(_lockWaits, isLockWait)
+			|| std::ranges::any_of(_parked, isFileWait);
+}
+
+
+template <typename F>
+void
+ClientSession::forEachParked(F&& function) noexcept {
+	for (auto& request : _parked) {
+		function(request);
+	}
+	for (auto* job = _jobs.front(); job != nullptr; job = _jobs.after(*job)) {
+		for (auto& request : job->parked) {
+			function(request);
+		}
+	}
+}
+
+
+bool
+ClientSession::awaitFile(ParkedRequest::What const& what, int descriptor, std::unique_ptr<kasofs::FileWait>&& wait) {
+	auto count = size_t{0};
+	forEachParked([&count](ParkedRequest const&) noexcept { count += 1; });
+	if (count >= MaxFileWaits) {
+		return false;
+	}
+
+	// Also what the heap and the list take that it is in
+	auto maybeMemory = _shard.buffers().reserveForWork(sizeof(ParkedRequest) + MaxFileWaitSize + 8 * sizeof(void*));
+	if (!maybeMemory) {
+		return false;
+	}
+	auto watch = _shard.waits().watch(descriptor);
+	if (!watch) {
+		return false;
+	}
+
+	auto request = std::list<ParkedRequest>{};
+	request.emplace_back(what, *this, _shard.levels().parked, maybeMemory.moveResult(), mv(watch), mv(wait));
+	if (what.kind == kasofs::WaitKind::Sync && hasUnfinished(FileWork::Reply::Write)) {
+		auto job = takeJob();  // That keeps its place behind them
+		job->tag = what.tag;
+		job->state = Job::State::Held;
+		job->work.emplace(FileWork{.reply = FileWork::Reply::FSync, .content = {}});
+		job->parked = mv(request);
+		adopt(mv(job));
+	} else {
+		park(mv(request));
+	}
+	return true;
+}
+
+
+void
+ClientSession::park(std::list<ParkedRequest>&& request) noexcept {
+	_parked.splice(_parked.end(), request);
+	auto& parked = _parked.back();
+	if (parked.end == ParkedRequest::End::None) {
+		parked.wait->start(parked);
+	} else {
+		onWaitOver();
+	}
+}
+
+
+void
+ClientSession::endFileWait(styxe::Tag tag) noexcept {
+	forEachParked([this, tag](ParkedRequest& request) noexcept {
+		if (request.what.tag == tag) {
+			request.end = ParkedRequest::End::Flushed;
+			_areWaitsDue = true;
+		}
+	});
+}
+
+
+std::optional<styxe::Tag>
+ClientSession::endReadWaits(styxe::Fid fid) noexcept {
+	auto last = std::optional<styxe::Tag>{};
+	for (auto& request : _parked) {
+		if (request.what.fid == fid && request.what.kind == kasofs::WaitKind::Data) {
+			request.end = ParkedRequest::End::Closed;
+			_areWaitsDue = true;
+			last = request.what.tag;
+		}
+	}
+	return last;
 }
 
 
@@ -1880,7 +2040,7 @@ ClientSession::updateLimits() noexcept {
 		break;
 	case Expects::Request:
 		if (isNew) {  // A client that waits for a response is not idle
-			auto const isIdle = _jobCount == 0 && !isSendBlocked() && _lockWaits.empty();
+			auto const isIdle = _jobCount == 0 && !isSendBlocked() && _lockWaits.empty() && _parked.empty();
 			_receiveBy = after(!isAttached() ? config().requestTimeout
 							   : isIdle ? config().idleTimeout : Timeout{0});
 		}

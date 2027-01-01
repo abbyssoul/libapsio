@@ -6,6 +6,7 @@ set(SOURCE_FILES
     clock.cpp
     connection.cpp
     creationLog.cpp
+    descriptorWatch.cpp
     handOver.cpp
     hostAccounts.cpp
     job.cpp

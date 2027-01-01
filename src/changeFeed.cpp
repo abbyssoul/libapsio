@@ -27,8 +27,6 @@ using namespace apsio;
 using namespace apsio::impl;
 
 
-#if !defined(_WIN32)
-
 namespace {
 
 /// Has its turn when a descriptor that reports changes can be read.
@@ -51,66 +49,16 @@ private:
 }  // anonymous namespace
 
 
-struct apsio::impl::TreeNews {
-	/// @param descriptor It belongs to the driver of the tree.
-	TreeNews(Shard& shard, std::shared_ptr<ShardMember> reader, int descriptor)
-		: _shard{shard}
-		, _reader{mv(reader)}
-		, _descriptor{descriptor}
-	{
-		_shard.add(_reader);
-	}
-
-	~TreeNews() {
-		if (_isWaiting) {
-			_shard.reactor().remove(_descriptor);
-		}
-		_shard.remove(*_reader);
-	}
-
-	TreeNews(TreeNews const&) = delete;
-	TreeNews& operator= (TreeNews const&) = delete;
-
-	/// @return False if the system does not allow that.
-	bool
-	wait() noexcept {
-		_isWaiting = !_shard.reactor().add(_descriptor, _reader->handle, {.read = true});
-		return _isWaiting;
-	}
-
-private:
-	Shard&							_shard;
-	std::shared_ptr<ShardMember>	_reader;
-	int								_descriptor;
-	bool							_isWaiting{false};
-};
-
-
-std::shared_ptr<TreeNews>
+std::shared_ptr<DescriptorWatch>
 ChangeHub::newsOf(int descriptor) {
 	auto& known = _trees[descriptor];
-	if (auto news = known.lock()) {
-		return news;
+	auto news = known.lock();
+	if (!news) {
+		news = DescriptorWatch::make(_shard, std::make_shared<NewsReader>(*this, _vfs), descriptor);
+		known = news;
 	}
-
-	auto news = std::make_shared<TreeNews>(_shard, std::make_shared<NewsReader>(*this, _vfs), descriptor);
-	if (!news->wait()) {
-		return nullptr;
-	}
-	known = news;
 	return news;
 }
-
-#else
-
-struct apsio::impl::TreeNews {};
-
-std::shared_ptr<TreeNews>
-ChangeHub::newsOf(int) {
-	return nullptr;
-}
-
-#endif  // _WIN32
 
 
 void

@@ -45,6 +45,7 @@ Shard::Shard(std::unique_ptr<Reactor>&& reactor, kasofs::Vfs& vfs, MemoryManager
 	, _buffers{std::make_shared<BufferPool>(*this, memManager)}
 	, _locks{Clock::Source::now()}
 	, _changes{*this, vfs}
+	, _waits{*this, vfs}
 	, _gate{*this}
 	, _clock{Clock::Source::now()}
 	, _handshakes{*_buffers}
@@ -160,6 +161,7 @@ Shard::takeStats() noexcept {
 		.sessions	   = _levels.sessions,
 		.fileWork	   = _levels.fileWork.take(),
 		.sendWork	   = _levels.sendWork.take(),
+		.parked		   = _levels.parked.take(),
 		.waitForMemory = _buffers->takeWaiting(),
 		.waitForTurn   = _gate.takeWaiting(),
 		.memoryUsed	   = _memManager.size() - _buffers->idleSize() + _buffers->reservedSize(),
