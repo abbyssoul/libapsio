@@ -101,5 +101,8 @@ echo "$(openssl x509 -in user.crt -noout -pubkey | openssl pkey -pubin -outform 
   intermediate ones included. A list expires. Then all certificates of that authority are refused, so renew it in time.
 
 Then call `ConnectionListener::reloadCredentials`, which the example does on `SIGHUP`. It ends the sessions of users who
-would no longer be accepted. If a file can not be read, nothing changes and the call fails. Sessions are not ended when
-a certificate expires, only at the next reload.
+would no longer be accepted. If a file can not be read, nothing changes and the call fails.
+
+**When a certificate expires,** its sessions end by themselves, at the same time as new ones are refused. That is also so if
+an authority above it expires. It does not matter for listed keys. The server looks at the computer's time for that, at least
+once a minute. But an expired list of revoked certificates only refuses new clients until the next reload.

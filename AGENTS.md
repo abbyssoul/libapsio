@@ -55,6 +55,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   connected took half of the thread's time at 100,000.
 - Before work on speed, count the requests of the operation and multiply by the round trip: that explained the whole gap
   to NFS, and no change in the server could have closed it. See `docs/proposals/fewer-round-trips.md`.
+- A session ends when a certificate of its client expires, see `SessionBase::hasExpiredCertificate`. That is by the computer's
+  time, which can be changed, and the `Clock` is steady. So it is looked at again after a minute at most. Every kind of
+  session has to ask in `setClock` and `onClock`.
 - OpenSSL only does the TLS handshake, in memory. `TlsConnection` then decrypts, and the kernel only ever encrypts. Never
   let it decrypt: it keeps parts of records that nobody counts, and it was slower. Do not add small receive windows: they
   were built and measured, and made no difference.

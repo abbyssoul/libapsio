@@ -682,6 +682,58 @@ TEST_F(TestTls, reloadEndsSessionsOfKeysNoLongerListed) {
 	EXPECT_FALSE(reassigned.isAlive());  // It is someone else's key now
 }
 
+TEST_F(TestTls, sessionsEndWhenTheirCertificateExpires) {
+	auto const issueShort = [&]() {
+		auto spec = userSpec(_me);
+		spec.validUntil = 2;
+		return pki::issue(spec, &_authority);
+	};
+	auto const lasting = issueFor(_me);
+	auto const expiring = issueShort();
+	auto const listed = issueShort();
+	auto const listedLater = issueShort();
+	_tls.pinnedKeysFile = file("keys");
+	std::ofstream{file("keys")} << listed.keyDigest() << ' ' << _me << '\n';
+	listen();
+
+	std::vector<TlsClient> clients;
+	for (auto const* const identity : {&lasting, &expiring, &listed, &listedLater}) {
+		clients.push_back(connect(identity));
+		ASSERT_EQ(Outcome::Attached, clients.back().attach(_me));
+	}
+	std::ofstream{file("keys"), std::ios::app} << listedLater.keyDigest() << ' ' << _me << '\n';
+	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
+	EXPECT_EQ(4U, _apsio.takeStats().sessions);
+
+	// None of them says anything: the server has to find out by itself
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions < 4; }));
+	EXPECT_TRUE(_log.has(LogLevel::Warning, "the certificate of '" + _me + "' has expired"));
+	EXPECT_FALSE(clients[1].isAlive());
+	EXPECT_EQ(Outcome::NoSession, attachWith(expiring, _me));
+	_iocontext.run_for(std::chrono::milliseconds{1500});
+	EXPECT_TRUE(clients[0].isAlive());
+	EXPECT_TRUE(clients[2].isAlive());  // It does not matter for keys that are listed
+	EXPECT_TRUE(clients[3].isAlive());
+}
+
+TEST_F(TestTls, clientCanNotSendLargeCertificates) {
+	// A key that is listed is accepted with any certificate, so nothing but the size can matter
+	_tls.pinnedKeysFile = file("keys");
+	auto const issueWith = [&](size_t size) {
+		auto spec = pki::Spec{};
+		spec.emails = {std::string(size, 'a') + "@example.org"};
+		auto identity = pki::issue(spec);
+		std::ofstream{file("keys"), std::ios::app} << identity.keyDigest() << ' ' << _me << '\n';
+		return identity;
+	};
+	auto const large = issueWith(24 * 1024);
+	auto const tooLarge = issueWith(40 * 1024);
+	listen();
+	EXPECT_EQ(Outcome::Attached, attachWith(large, _me));
+	EXPECT_EQ(Outcome::NoSession, attachWith(tooLarge, _me));
+	EXPECT_EQ(1, _metrics.count(ClientEvent::HandshakeFailed));
+}
+
 TEST_F(TestTls, failedReloadChangesNothing) {
 	listen();
 	auto const mine = issueFor(_me);
@@ -1708,6 +1760,25 @@ TEST_P(TestForwardingTo, reloadEndsSessionsOfRevokedCertificates) {
 	std::remove(file("revoked").c_str());
 	pki::writeRevoked(file("revoked"), _authority, {revoked.certificate.get()});
 	ASSERT_TRUE(_apsio->reloadCredentials().isOk());
+	EXPECT_FALSE(first.isAlive());
+	EXPECT_TRUE(second.isAlive());
+}
+
+TEST_P(TestForwardingTo, sessionsEndWhenTheirCertificateExpires) {
+	auto spec = userSpec(_me);
+	spec.validUntil = 2;
+	auto const expiring = pki::issue(spec, &_authority);
+	auto const lasting = issueFor(_me);
+	serve(_me);
+	listen();
+
+	auto first = connect(&expiring);
+	auto second = connect(&lasting);
+	ASSERT_EQ(Outcome::Attached, first.attach(_me));
+	ASSERT_EQ(Outcome::Attached, second.attach(_me));
+	auto const before = _apsio.takeStats().sessions;  // Those of the gateway, and those of the user's server
+	ASSERT_TRUE(runUntil(_iocontext, [&] { return _apsio.takeStats().sessions <= before - 2; }));
+	EXPECT_TRUE(_log.has(LogLevel::Warning, "the certificate of '" + _me + "' has expired"));
 	EXPECT_FALSE(first.isAlive());
 	EXPECT_TRUE(second.isAlive());
 }

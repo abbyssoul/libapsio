@@ -138,6 +138,32 @@ SessionBase::shed() noexcept {
 }
 
 
+bool
+SessionBase::hasExpiredCertificate() noexcept {
+#if defined(APSIO_WITH_TLS)
+	// The computer's time can be changed, or stand still while it sleeps. So look now and then, not only at the end
+	constexpr auto MaxPause = std::chrono::seconds{60};
+
+	auto const now = _shard.now();
+	if (_isCertificateForEver || now < _certificateLook) {
+		return false;
+	}
+
+	auto const left = _connection.certificateTimeLeft();
+	if (!left) {
+		_isCertificateForEver = true;
+		return false;
+	}
+
+	_certificateLook = now + std::clamp(*left, std::chrono::seconds{0}, MaxPause);
+	return *left <= std::chrono::seconds{0};
+#else
+	_isCertificateForEver = true;
+	return false;
+#endif
+}
+
+
 void
 SessionBase::count(ClientEvent event) const noexcept {
 	if (auto* const metrics = _shard.metrics()) {

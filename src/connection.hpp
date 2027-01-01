@@ -176,6 +176,10 @@ public:
 	/// Whether the client would still be the same user with other settings. False before the handshake.
 	bool isAcceptedBy(TlsContext& context);
 
+	/// How long the client's certificate is still valid, or nothing if that does not matter. By the computer's time, which
+	/// can be changed at any moment.
+	std::optional<std::chrono::seconds> certificateTimeLeft() const noexcept;
+
 	// For a gateway, instead of establish:
 
 	/// Only agree with the client on keys. Somebody else can still go on with the connection. @see establish

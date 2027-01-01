@@ -45,7 +45,9 @@ struct TlsIdentity {
 	TlsDigest								keyDigest{};  //!< Of the public key
 	std::array<Solace::byte, 20>			serial{};  //!< Number of the certificate. No authority may use longer ones
 	Solace::byte							serialSize{0};  //!< 0 if it has none that is valid
-	Solace::int64							validUntil{0};  //!< In seconds since 1970
+	/// In seconds since 1970: when the first certificate expires, its own or one of the authorities above it.
+	Solace::int64							validUntil{0};
+	bool									isListed{false};  //!< Its key is. Then it does not matter when it expires
 	std::shared_ptr<TlsAuthority const>		authority{};  //!< Who issued it, unless its key is listed
 };
 

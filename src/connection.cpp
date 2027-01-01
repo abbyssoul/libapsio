@@ -81,6 +81,18 @@ Connection::isAcceptedBy(TlsContext& context) {
 }
 
 
+std::optional<std::chrono::seconds>
+Connection::certificateTimeLeft() const noexcept {
+	if (_identity.user.empty() || _identity.isListed) {
+		return std::nullopt;
+	}
+
+	using std::chrono::seconds;
+	auto const now = std::chrono::duration_cast<seconds>(std::chrono::system_clock::now().time_since_epoch());
+	return seconds{_identity.validUntil} - now;
+}
+
+
 Next
 Connection::establish(Log const& log, MutableMemoryView& records, asio::error_code& ec) {
 	if (_isOfGateway) {

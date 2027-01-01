@@ -260,9 +260,15 @@ ClientSession::end(asio::error_code const& ec) {
 #if defined(APSIO_WITH_TLS)
 void
 ClientSession::recheckPeer(TlsContext& credentials) {
-	if (!_isTerminated && !_connection.isAcceptedBy(credentials)) {
-		end(makeError(GenericError::ACCES, "certificate"));
+	if (_isTerminated) {
+		return;
 	}
+	if (!_connection.isAcceptedBy(credentials)) {
+		end(makeError(GenericError::ACCES, "certificate"));
+		return;
+	}
+	forgetCertificateLook();
+	setClock();
 }
 #endif
 
@@ -462,6 +468,11 @@ ClientSession::onClock(TimePoint now) {
 			end(makeError(SystemErrors::TIMEDOUT, "session"));
 			return;
 		}
+	}
+	if (!_connection.isBeginning() && hasExpiredCertificate()) {
+		log().warning("TLS: the certificate of '{}' has expired", _connection.user());
+		end(makeError(GenericError::ACCES, "certificate"));
+		return;
 	}
 	if (!_lockWaits.empty() && _lockWaits.front().until <= now) {
 		onLockFree();
@@ -1894,9 +1905,12 @@ ClientSession::updateLimits() noexcept {
 
 void
 ClientSession::setClock() noexcept {
+	if (!_connection.isBeginning()) {
+		hasExpiredCertificate();  // If so, it is due at once, and the clock finds it
+	}
 	auto earliest = TimePoint{};
 	auto const lockBy	= _lockWaits.empty() || isSendBlocked() ? TimePoint{} : _lockWaits.front().until;
-	for (auto const limit : {_attachBy, _receiveBy, _sendBy, lockBy}) {
+	for (auto const limit : {_attachBy, _receiveBy, _sendBy, lockBy, nextCertificateLook()}) {
 		if (limit != TimePoint{} && (earliest == TimePoint{} || limit < earliest)) {
 			earliest = limit;
 		}

@@ -39,6 +39,10 @@ using namespace apsio::impl;
 
 namespace /*anonymous*/ {
 
+/// Most bytes of the certificates that a client sends, with those of authorities in between. Three that are signed with
+/// RSA 4096 take about 6 KiB, and three with ML-DSA 17 KiB. OpenSSL would take 100 KiB.
+constexpr auto MaxCertificatesSize = 32 * 1024L;
+
 template <auto Free>
 struct Deleter {
 	template <typename T>
@@ -378,6 +382,9 @@ TlsContext::make(TlsConfig const& config, Log log) {
 	SSL_CTX_set_num_tickets(ssl, 0);
 	SSL_CTX_set_session_cache_mode(ssl, SSL_SESS_CACHE_OFF);
 
+	// The server's thread looks at them before it knows who the client is
+	SSL_CTX_set_max_cert_list(ssl, MaxCertificatesSize);
+
 	context->_usesKernel = config.usesKernel;
 
 	if (SSL_CTX_use_certificate_chain_file(ssl, config.certificateChainFile.c_str()) != 1) {
@@ -434,6 +441,7 @@ TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log const& l
 	auto const pinned = _pinnedKeys.find(*digest);
 	if (pinned != _pinnedKeys.end()) {
 		identity.user = pinned->second;
+		identity.isListed = true;
 		return identity;
 	}
 
@@ -477,7 +485,11 @@ TlsContext::verify(X509* certificate, X509_STORE_CTX* verification, Log const& l
 	}
 
 	identity.authority = shared;
+	// The next connection is refused as soon as any of them has expired, so this one should not last longer
 	identity.validUntil = secondsOf(X509_get0_notAfter(certificate));
+	for (int i = 0; i < sk_X509_num(chain); ++i) {
+		identity.validUntil = std::min(identity.validUntil, secondsOf(X509_get0_notAfter(sk_X509_value(chain, i))));
+	}
 	keepSerial(certificate, identity);
 	identity.user = mv(user);
 	return identity;
@@ -520,7 +532,8 @@ TlsContext::accepts(TlsIdentity& identity, PeerName const& client) {
 	};
 
 	auto const pinned = _pinnedKeys.find(identity.keyDigest);
-	if (pinned != _pinnedKeys.end()) {
+	identity.isListed = pinned != _pinnedKeys.end();
+	if (identity.isListed) {
 		return pinned->second == identity.user || refuse("its key is listed for somebody else");
 	}
 	if (!identity.authority) {

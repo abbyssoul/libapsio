@@ -293,6 +293,16 @@ TEST_F(TestTlsHandshake, expiredClientDoesNotStay) {
 	EXPECT_FALSE(isAccepted(client, config));
 }
 
+TEST_F(TestTlsHandshake, clientLastsNoLongerThanTheAuthorityBetween) {
+	auto spec = pki::Spec{};
+	spec.commonName = "between";
+	spec.isAuthority = true;
+	spec.validUntil = 60 * 60;
+	auto const between = pki::issue(spec, &users);
+	auto const client = connect(issueFor("bob", &between), between.certificate.get());
+	EXPECT_NEAR(static_cast<double>(std::time(nullptr) + 60 * 60), static_cast<double>(client.validUntil), 5);
+}
+
 TEST_F(TestTlsHandshake, listedKeyStaysWithItsUser) {
 	auto const mine		 = issueFor("ann");
 	auto const client	 = connect(mine);

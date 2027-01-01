@@ -110,6 +110,21 @@ protected:
 	/// Close the sockets, as nobody waits for them any more.
 	virtual void close() noexcept = 0;
 
+	/**
+	 * Whether the certificate of the client has expired. To be asked after the handshake, and when nextCertificateLook
+	 * has come. In between, this does nothing.
+	 */
+	bool hasExpiredCertificate() noexcept;
+
+	/// When to ask that again, or nothing. @see hasExpiredCertificate
+	TimePoint nextCertificateLook() const noexcept { return _isCertificateForEver ? TimePoint{} : _certificateLook; }
+
+	/// It was checked with other settings. Now it can matter when it expires, or not any more.
+	void forgetCertificateLook() noexcept {
+		_certificateLook = {};
+		_isCertificateForEver = false;
+	}
+
 	/// Tell the application what happened to the client, if it wants to know.
 	void count(ClientEvent event) const noexcept;
 
@@ -123,6 +138,8 @@ protected:
 private:
 	void leave() noexcept;
 
+	TimePoint						  _certificateLook{};
+	bool							  _isCertificateForEver{false};
 	bool							  _hasPlace{false};
 	Endpoint::UserPlaces::value_type* _userPlaces{nullptr};	 //!< Of its user, if they are counted
 };

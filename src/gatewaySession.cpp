@@ -169,6 +169,10 @@ GatewaySession::recheckPeer(TlsContext& credentials) {
 		count(ClientEvent::Failed);
 		terminate();
 	}
+	if (!_isTerminated) {
+		forgetCertificateLook();
+		setClock();
+	}
 }
 
 
@@ -224,6 +228,12 @@ GatewaySession::onClock(TimePoint now) {
 		end("client", asio::error::timed_out);
 		return;
 	}
+	if (_state != State::Handshake && hasExpiredCertificate()) {
+		log().warning("Forwarding ended: the certificate of '{}' has expired", _connection.user());
+		count(ClientEvent::Failed);
+		terminate();
+		return;
+	}
 	if (_retryAt != TimePoint{} && _retryAt <= now) {
 		connect();
 		updateInterest({}, {});
@@ -249,8 +259,15 @@ GatewaySession::expectProgress() noexcept {
 
 void
 GatewaySession::setClock() noexcept {
-	auto const earliest = _deadline == TimePoint{} ? _retryAt
-			: _retryAt == TimePoint{} ? _deadline : std::min(_deadline, _retryAt);
+	if (_state != State::Handshake) {
+		hasExpiredCertificate();  // If so, it is due at once, and the clock finds it
+	}
+	auto earliest = TimePoint{};
+	for (auto const limit : {_deadline, _retryAt, nextCertificateLook()}) {
+		if (limit != TimePoint{} && (earliest == TimePoint{} || limit < earliest)) {
+			earliest = limit;
+		}
+	}
 	if (earliest != TimePoint{}) {
 		_shard.clock().set(*this, earliest);
 	}
