@@ -93,6 +93,15 @@ endif()
 # With a shared library, its internals have to be part of the test
 target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)
 
+# The tests of TLS once more, with a kernel that can not change keys. A sanitizer has to be the first library
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND APSIO_WITH_TLS AND NOT SANITIZE AND NOT CMAKE_CXX_FLAGS MATCHES "fsanitize")
+  add_library(oldKernel MODULE EXCLUDE_FROM_ALL oldKernel.cpp)
+  target_link_libraries(oldKernel PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(test_${PROJECT_NAME} oldKernel)
+  add_test(NAME test_oldKernel COMMAND test_${PROJECT_NAME} --gtest_filter=*Tls*:*Forwarding*)
+  set_tests_properties(test_oldKernel PROPERTIES ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:oldKernel>")
+endif()
+
 # Not a test by itself: the server for test/vm/run.sh
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(device-9p EXCLUDE_FROM_ALL vm/device-9p.cpp)

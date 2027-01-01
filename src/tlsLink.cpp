@@ -32,7 +32,9 @@
 #if defined(__linux__)
 #include <linux/tls.h>
 #include <netinet/in.h>  // IPPROTO_TCP
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <cerrno>
 #endif
@@ -48,6 +50,7 @@ namespace {
 #if defined(__linux__)
 
 constexpr int TlsLevel = 282;  // SOL_TLS, which not every C library has
+constexpr int UlpOption = 31;  // TCP_ULP, the same
 
 template <typename Info>
 int
@@ -99,6 +102,56 @@ giveToKernel(int socket, TlsTrafficKeys const& keys) noexcept {
 	return EOPNOTSUPP;
 }
 
+/// A socket that is closed at the end.
+struct ProbeSocket {
+	explicit ProbeSocket(int socket) noexcept
+		: descriptor{socket} {}
+	~ProbeSocket() {
+		if (descriptor >= 0) {
+			close(descriptor);
+		}
+	}
+
+	ProbeSocket(ProbeSocket const&) = delete;
+	ProbeSocket& operator= (ProbeSocket const&) = delete;
+
+	int descriptor;
+};
+
+/// Connect with a listener of our own, at the loopback address. Keys can only be set for a socket that is connected.
+template <typename Address>
+int
+connectToItself(int family, Address address, ProbeSocket const& listener, ProbeSocket const& client) noexcept {
+	auto* const generic = reinterpret_cast<sockaddr*>(&address);
+	auto		size	= static_cast<socklen_t>(sizeof(address));
+	if (family < 0 || bind(listener.descriptor, generic, size) != 0 || listen(listener.descriptor, 1) != 0 ||
+		getsockname(listener.descriptor, generic, &size) != 0) {
+		return -1;
+	}
+	if (connect(client.descriptor, generic, size) != 0 && errno != EINPROGRESS) {
+		return -1;
+	}
+
+	constexpr int MaxWait = 1000;  // Milliseconds. It is there at once, unless a firewall drops it
+	auto waited = pollfd{listener.descriptor, POLLIN, 0};
+	return poll(&waited, 1, MaxWait) == 1 ? accept4(listener.descriptor, nullptr, nullptr, SOCK_CLOEXEC) : -1;
+}
+
+int
+connectToItself(int family, ProbeSocket const& listener, ProbeSocket const& client) noexcept {
+	if (family == AF_INET) {
+		auto address = sockaddr_in{};
+		address.sin_family = AF_INET;
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		return connectToItself(family, address, listener, client);
+	}
+
+	auto address = sockaddr_in6{};
+	address.sin6_family = AF_INET6;
+	address.sin6_addr = in6addr_loopback;
+	return connectToItself(family, address, listener, client);
+}
+
 /// Send the message of the handshake that new keys follow. The kernel encrypts it.
 int
 sendKeyUpdate(int socket) noexcept {
@@ -134,6 +187,34 @@ sendKeyUpdate(int socket) noexcept {
 #endif  // __linux__
 
 }  // anonymous namespace
+
+
+KernelTls
+apsio::impl::probeKernelTls() noexcept {
+#if defined(__linux__)
+	constexpr int Kind = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
+	for (auto const family : {AF_INET, AF_INET6}) {  // Either can be missing
+		auto const listener = ProbeSocket{socket(family, Kind, 0)};
+		auto const client	= ProbeSocket{socket(family, Kind, 0)};
+		auto const server	= ProbeSocket{connectToItself(family, listener, client)};
+		if (server.descriptor < 0) {
+			continue;
+		}
+		if (setsockopt(server.descriptor, IPPROTO_TCP, UlpOption, "tls", sizeof("tls")) != 0) {
+			return KernelTls::None;
+		}
+
+		byte secret[32]{};  // Nothing is ever sent with these
+		auto maybeKeys = TlsTrafficKeys::make(TlsCipher::Aes128Gcm, wrapMemory(secret));
+		if (!maybeKeys || giveToKernel(server.descriptor, *maybeKeys) != 0) {
+			return KernelTls::None;
+		}
+		auto const isRenewed = (*maybeKeys).update() && giveToKernel(server.descriptor, *maybeKeys) == 0;
+		return isRenewed ? KernelTls::Full : KernelTls::FixedKeys;
+	}
+#endif
+	return KernelTls::None;
+}
 
 
 apsio::Result<std::shared_ptr<TlsWorkspace>>
@@ -231,7 +312,6 @@ TlsLink::describe(TlsSecrets& dest) const noexcept {
 void
 TlsLink::useKernel([[maybe_unused]] NativeSocket socket) noexcept {
 #if defined(__linux__)
-	constexpr int UlpOption = 31;  // TCP_ULP, which not every C library has
 	// With another process the socket can have it already
 	setsockopt(socket, IPPROTO_TCP, UlpOption, "tls", sizeof("tls"));
 	auto* const writer = std::get_if<TlsRecordWriter>(&_writer);
@@ -309,7 +389,8 @@ TlsLink::renewKernelKeys([[maybe_unused]] NativeSocket socket) noexcept {
 	if (!keys.update()) {
 		return std::make_error_code(std::errc::protocol_error);
 	}
-	// Before Linux 6.14, keys can not be replaced. The connection has to end then, as the client expects new ones
+	// The kernel was asked before whether it can do this, see probeKernelTls. If it can not after all, the connection has
+	// to end, as the client expects new keys
 	return {giveToKernel(socket, keys), asio::error::get_system_category()};
 #else
 	return asio::error::operation_not_supported;

@@ -298,8 +298,13 @@ keys are only given away when nothing is left to be sent, and there is no way ba
 built.
 
 The gain is in reads without copies. For small messages, the kernel takes more time than the library: 13% for a
-`getattr`. So clients that never read large files do not use it, and a gateway that copies does not either. Before Linux
-6.14 the kernel can not take new keys: a client that asks for them is disconnected then.
+`getattr`. So clients that never read large files do not use it, and a gateway that copies does not either. When a client asks for new keys, the kernel gets them too.
+
+**Linux before 6.14 takes keys only once,** and a client that asks for new ones would have to be disconnected. `mount.9ps`
+asks after 64 GiB at most, so its mounts ended. Therefore the server looks when it reads its credentials, with a connection
+to itself, whether the kernel can do it, see `probeKernelTls`. If not, the library encrypts everything. A gateway decides
+that for the servers of its users, which may not be allowed to use the network. The ends of very long connections are in
+the [proposal](proposals/tls-key-renewal.md).
 
 The kernel never decrypts. It would keep each record until it is whole. With some network cards, a packet that waits
 keeps 32 KiB in use, and nobody counts that: 100,000 clients that wrote at once took all memory of a computer with

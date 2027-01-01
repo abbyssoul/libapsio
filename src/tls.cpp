@@ -16,6 +16,7 @@
 #include "tls.hpp"
 
 #include "tlsHandshake.hpp"
+#include "tlsLink.hpp"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -385,7 +386,15 @@ TlsContext::make(TlsConfig const& config, Log log) {
 	// The server's thread looks at them before it knows who the client is
 	SSL_CTX_set_max_cert_list(ssl, MaxCertificatesSize);
 
-	context->_usesKernel = config.usesKernel;
+	if (config.usesKernel) {
+		auto const kernel = probeKernelTls();
+		context->_usesKernel = (kernel == KernelTls::Full);
+		if (kernel == KernelTls::FixedKeys) {
+			log.info("The library encrypts for TLS: this kernel can not change keys, as Linux 6.14 and newer can");
+		} else if (kernel == KernelTls::None) {
+			log.info("The library encrypts for TLS: the kernel can not, or its module 'tls' is not loaded");
+		}
+	}
 
 	if (SSL_CTX_use_certificate_chain_file(ssl, config.certificateChainFile.c_str()) != 1) {
 		return refuse(log, "certificate", config.certificateChainFile);

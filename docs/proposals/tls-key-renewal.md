@@ -1,6 +1,6 @@
 # New keys for long connections
 
-Proposal, 1 January 2027. Nothing of it is built. It is about libapsio, apsiod with `mount.9pfuse`, and `mount.9ps` of
+Proposal, 1 January 2027. Steps 1 and 2 are built since. It is about libapsio, apsiod with `mount.9pfuse`, and `mount.9ps` of
 9p-serial.
 
 TLS 1.3 wants both sides to change their keys before they have encrypted too much with them. A mount can last for
@@ -62,7 +62,7 @@ nothing more. With the mode left on, it does not happen.
 **The refusal:** `SSL_key_update` fails while a record is only sent in part. The client has to try again later.
 
 One test of the client, `test_writes_keep_flowing`, failed with constant changes. It counts answers on the network, and
-new keys look like one. This has to be confirmed.
+new keys look like one. This was confirmed since, and the test leaves them out.
 
 ## Proposal
 

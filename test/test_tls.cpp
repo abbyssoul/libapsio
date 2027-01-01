@@ -1124,14 +1124,12 @@ TEST_F(TestTls, largeMessagesAreServed) {
 
 namespace {
 
-/// Whether the kernel can encrypt: a process without privileges can not load the module for it.
+/// Whether the kernel is used: a process without privileges can not load the module for it, and old ones can not change
+/// keys. With the library of test/oldKernel.cpp, this one can not either.
 bool
 hasKernelTls() {
-	auto iocontext = asio::io_context{};
-	auto acceptor = asio::ip::tcp::acceptor{iocontext, {asio::ip::address_v4::loopback(), 0}};
-	auto client = asio::ip::tcp::socket{iocontext};
-	client.connect(acceptor.local_endpoint());
-	return setsockopt(client.native_handle(), IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls")) == 0;
+	static auto const isGood = impl::probeKernelTls() == impl::KernelTls::Full;
+	return isGood;
 }
 
 
@@ -1145,8 +1143,11 @@ struct Sender {
 struct TestTlsFiles : public TestTls, public ::testing::WithParamInterface<Sender> {
 	TestTlsFiles() : TestTls{GetParam().isThread} {}
 
+	/// Whether the kernel encrypts. It is asked to, but must not if it can not change keys.
+	static bool isInKernel() { return GetParam().isKernel && hasKernelTls(); }
+
 	void SetUp() override {
-		if (GetParam().isKernel && !hasKernelTls()) {
+		if (GetParam().isKernel && impl::probeKernelTls() == impl::KernelTls::None) {
 			GTEST_SKIP() << "The kernel has no TLS: sudo modprobe tls";
 		}
 
@@ -1208,7 +1209,7 @@ TEST_P(TestTlsFiles, dataArrivesAsItIs) {
 		}
 	}
 	// What is not encrypted by the kernel must not be spliced
-	EXPECT_EQ(GetParam().isKernel, _apsio.pipes().idleCount() > 0);
+	EXPECT_EQ(isInKernel(), _apsio.pipes().idleCount() > 0);
 }
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -1337,7 +1338,7 @@ TEST_P(TestTlsFiles, kernelEncryptsIfItIsAskedTo) {
 	EXPECT_FALSE(_log.has(LogLevel::Info, KernelBegins));  // It takes memory, and more time for small answers
 
 	expectRead(*client, 0, impl::RequestContext::MinPipedSize);
-	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, KernelBegins));
+	EXPECT_EQ(isInKernel(), _log.has(LogLevel::Info, KernelBegins));
 	expectRead(*client, 100, 10);
 }
 
@@ -1374,7 +1375,7 @@ TEST_P(TestTlsFiles, senderCanChangeWhileDataWaits) {
 		ASSERT_EQ(sizeOf(tag - 1u) + sizeof(uint32), client->payloadSize);
 		ASSERT_EQ(0, memcmp(_content.data() + (tag - 1u) * 1000, client->payload() + sizeof(uint32), sizeOf(tag - 1u)));
 	}
-	EXPECT_EQ(GetParam().isKernel, _log.has(LogLevel::Info, KernelBegins));
+	EXPECT_EQ(isInKernel(), _log.has(LogLevel::Info, KernelBegins));
 }
 
 /// A client that decides which bytes of its records go together.
@@ -1541,19 +1542,15 @@ TEST_P(TestTlsFiles, damagedRecordEndsTheConnection) {
 TEST_P(TestTlsFiles, keysCanBeChanged) {
 	auto client = openFile();
 	expectRead(*client, 0, LargeMessage);
-	ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
-	auto const start = std::chrono::steady_clock::now();
-	auto const isAlive = client->isAlive();
-	if (!GetParam().isKernel) {
-		EXPECT_TRUE(isAlive);
-	}
-	// The connection may end, but the request that came with the new keys may not get lost
-	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{3});
-	if (isAlive) {  // Not every kernel and OpenSSL can do it. Then the connection ends, but nothing else happens
+	for (int i = 0; i < 3; ++i) {
+		ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
+		ASSERT_TRUE(client->isAlive());	 // Whatever the kernel can do: that was found out before
 		expectRead(*client, 100, LargeMessage);
 		expectRead(*client, 200, 10);
 	}
-	expectRead(*openFile(), 0, LargeMessage);
+	if (GetParam().isKernel && !hasKernelTls()) {
+		EXPECT_TRUE(_log.has(LogLevel::Info, "this kernel can not change keys"));
+	}
 }
 
 TEST_P(TestTlsFiles, keysCanBeChangedWhileDataIsSent) {
@@ -1571,20 +1568,15 @@ TEST_P(TestTlsFiles, keysCanBeChangedWhileDataIsSent) {
 		ASSERT_TRUE(client->send(requests.slice(0, last)));
 		runUntil(_iocontext, [] { return false; }, std::chrono::milliseconds{i % 4});
 		ASSERT_EQ(1, SSL_key_update(client->ssl(), SSL_KEY_UPDATE_REQUESTED));
-		if (!client->send(requests.slice(last, requests.size()))) {  // The new keys go with this
-			continue;
-		}
+		ASSERT_TRUE(client->send(requests.slice(last, requests.size())));  // The new keys go with this
 
-		// As with keysCanBeChanged, the connection may end. But what arrives is good
 		int count = 0;
 		while (count < 5 && client->receiveResponse() == styxe::messageCodeOf<styxe::Response::Read>()) {
 			ASSERT_EQ(LargeMessage - 11 + sizeof(uint32), client->payloadSize);
 			ASSERT_EQ(0, memcmp(_content.data(), client->payload() + sizeof(uint32), LargeMessage - 11));
 			++count;
 		}
-		if (!GetParam().isKernel) {
-			EXPECT_EQ(5, count);
-		}
+		EXPECT_EQ(5, count);
 	}
 }
 

@@ -72,9 +72,10 @@ struct TlsConfig {
 
 	/**
 	 * Let the kernel encrypt large answers if it can, so that the content of files on a disk is sent without copying it.
-	 * It begins with the first answer to a client of 128 KiB or more. This needs Linux with the module "tls", which a
-	 * process without privileges can not load. Otherwise the library encrypts, as it does without this and before that:
-	 * the log tells when the kernel begins. The library always decrypts.
+	 * It begins with the first answer to a client of 128 KiB or more. This needs Linux 6.14 or newer, as older ones can
+	 * not change keys when a client asks for that, and its module "tls", which a process without privileges can not load.
+	 * Otherwise the library encrypts, as it does without this and before that. That is decided when the credentials are
+	 * read, and the log tells it. The library always decrypts.
 	 */
 	bool usesKernel{true};
 };

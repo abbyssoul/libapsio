@@ -36,6 +36,19 @@
 
 namespace apsio::impl {
 
+/// What the kernel can do with the keys of TLS.
+enum class KernelTls : Solace::byte {
+	None,  //!< Nothing. Its module may not be loaded
+	/// Encrypt, but never with other keys: Linux before 6.14. A client that wants new ones would have to be closed
+	FixedKeys,
+	Full
+};
+
+/// Find out, by a connection of this process with itself. That does not wait for anything else.
+KernelTls
+probeKernelTls() noexcept;
+
+
 /**
  * What all connections of a listener use, one after another: nothing stays here when a function returns. It belongs to
  * the thread of the server.

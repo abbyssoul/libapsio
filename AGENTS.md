@@ -61,6 +61,8 @@ Apply them to library code, examples and tests. Keep changes local and require C
 - OpenSSL only does the TLS handshake, in memory. `TlsConnection` then decrypts, and the kernel only ever encrypts. Never
   let it decrypt: it keeps parts of records that nobody counts, and it was slower. Do not add small receive windows: they
   were built and measured, and made no difference.
+- Clients can ask for new keys at any time, and `mount.9ps` does. Linux before 6.14 can not do that, which nobody sees on
+  a computer with a newer one: run tests of TLS with `LD_PRELOAD=build/Debug/lib/liboldKernel.so` too. `ctest` does.
 - The number of a TLS record must never be used twice with a key. So there is one owner of `TlsTrafficKeys`, a sealed
   record that was not sent whole is kept, and a gateway only goes on itself if the other server has not taken the keys.
 - `TlsWorkspace` is shared by all connections of a listener. Nothing may stay in it when a function returns, and only
