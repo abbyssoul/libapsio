@@ -102,7 +102,8 @@ class LibapsioConan(ConanFile):
         self.requires("libkasofs/[>=0.4 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
         self.requires("asio/1.38.2")
         if self.options.with_tls:
-            self.requires("openssl/[>=3.0 <4]")
+            # The only series of 3.x that still gets security fixes, until 2030. Move ci/export-openssl.sh with it
+            self.requires("openssl/[>=3.5 <3.6]")
 
     def validate(self):
         check_min_cppstd(self, self._min_cppstd)

@@ -7,10 +7,13 @@
 #
 # usage: ci/export-openssl.sh
 #   OPENSSL_VERSION=<version>  another version that the recipe knows
+#
+# Use a series that gets security fixes: https://openssl-library.org/policies/releasestrat/. 3.5 does until April 2030. 3.6
+# ended in November 2026, and the fixes of December never came to it. conanfile.py accepts only that series too.
 set -euo pipefail
 
-version=${OPENSSL_VERSION:-3.6.5}
-commit=298b4522d13aab2327f0f8b7e87af213f2d9da16
+version=${OPENSSL_VERSION:-3.5.10}
+commit=69e8d7b059d54fa4a31edfaac2de5daf8410d676
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 dir=${DEPS_WORK:-build/deps}/conan-center-index
 
