@@ -23,6 +23,14 @@ This project is commited to maintaining higest level of code quality. That is wh
 For fixes it is natural that existing test coverage was not sufficent to vet it. Thus it is expected that exising tests will be extended to cover issue being fixed when ever possible. This helps to avoid re-occurance of the issue as code changes over time.
 
 
+Requests that wait for a device are also tested with the Linux kernel's client, in a virtual machine. CI does not do that, so
+run it after changes to them. It needs a checkout of 9p-serial beside this one, see `test/vm/run.sh`:
+
+```sh
+cmake --build build/Release --target device-9p
+KERNEL=/path/to/a/readable/vmlinuz test/vm/run.sh
+```
+
 ## Reporting errors or bugs
 If you think you run into an error or bug with the project please let us know. It is possible that other users also might experience issues. To report an issues:
 * Open an Issue at https://github.com/abbyssoul/libapsio/issues

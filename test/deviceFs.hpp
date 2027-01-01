@@ -129,6 +129,13 @@ public:
 		return _waiting.size();
 	}
 
+	/// Writes that were accepted and are not done.
+	Solace::uint64
+	unfinished() const noexcept {
+		auto const lock = std::lock_guard{_mutex};
+		return _accepted - _done;
+	}
+
 private:
 	friend class DeviceFs;
 	friend struct DeviceWait;
@@ -256,7 +263,7 @@ struct DeviceContent final : public SharedContent {
 
 
 /// Every file of it is the same device.
-class DeviceFs final : public kasofs::Filesystem {
+class DeviceFs : public kasofs::Filesystem {
 public:
 	static constexpr NodeType Type = 1;
 

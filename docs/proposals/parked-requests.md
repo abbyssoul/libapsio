@@ -1,7 +1,8 @@
 # Proposal: requests that wait without a thread
 
-**Status:** accepted, January 2027, see the [decisions](#decisions). Steps 1 to 4 of the [plan](#plan) are built,
-see [Files that are waited for](../design.md#files-that-are-waited-for). Step 5, with Linux as the client, is next.
+**Status:** accepted, January 2027, see the [decisions](#decisions). Steps 1 to 5 of the [plan](#plan) are done,
+see [Files that are waited for](../design.md#files-that-are-waited-for), and [what Linux does](#what-linux-does). The measurement
+with 1,000 sessions and that of `HostFS` are still to be made, see [done when](#done-when).
 
 ## In short
 
@@ -96,6 +97,7 @@ A server uses `File::wait`, which checks that a file that is waited for to have 
 6. **When something ends for good,** such as a device that was removed, its waits are over, with an error or the end of the
    file.
 7. `readyDescriptor` is not the one of `changesDescriptor`: libapsio registers each by itself.
+8. **After a short answer, end the file once,** if programs on Linux are to read it: see [what Linux does](#what-linux-does).
 
 ### In the session
 
@@ -189,8 +191,8 @@ Each step ends with tests and can be used by itself.
 2. **`Tread` in libapsio, done,** with limits, `Tflush`, `Tclunk`, and the end of sessions and the server.
 3. **`Tfsync`, done,** also after writes that are not done.
 4. **Documents, done:** the exception in `ordered-requests.md`, and the rules for drivers in the design of both libraries.
-5. **Linux:** a mount in the virtual machine of 9p-serial, and a program that is killed while it waits in `read` and in
-   `fsync`. This also has to confirm what is said here about `Tflush` and signals, which was not tried yet.
+5. **Linux, done:** a mount in the virtual machine of 9p-serial, and programs that are killed while they wait in `read` and in
+   `fsync`, see [what Linux does](#what-linux-does).
 6. **9p-gpu** uses it for `events` and `submit`, and drops its limit of 5 seconds. This is Phase 2 of its roadmap.
 
 Tests for steps 2 and 3, in `test/test_session.cpp`, with both Reactors:
@@ -209,8 +211,41 @@ Tests for steps 2 and 3, in `test/test_session.cpp`, with both Reactors:
 
 - 1,000 sessions with 8 requests each wait, no thread is used for it, and the time of other requests is the same as without
   them. The memory for each is written into the design.
-- A program on a Linux mount that is killed while it waits is gone within a second.
+- A program on a Linux mount that is killed while it waits is gone within a second. **Done:** it takes less than 10 ms.
 - The speed of `HostFS` has not changed beyond what two runs of the same version differ.
+
+## What Linux does
+
+Measured with `test/vm/run.sh`, January 2027: Linux 6.17, its own 9P client on a Unix socket, `cache=none`. The same kernel
+was also tried with a driver that waits on threads, as before.
+
+| | Waits without a thread | On a thread |
+| --- | --- | --- |
+| `SIGKILL` in `read` or `fsync` | One `Tflush`, gone after 3 to 8 ms | One `Tflush`, still there after 2 s, until the answer |
+| `SIGINT` or `SIGTERM` that the program does not handle | The same, 1 to 8 ms | Not tried |
+| A signal that it handles | No `Tflush`. It waits for the answer, and its handler runs then. `SIGKILL` still ends it | Not tried |
+| 20 programs that wait, on one mount | Another file is read in less than 10 ms. All 20 are killed in less than 10 ms | Not tried |
+| The server ends | Server and program are gone after 0.15 s, the program with `ECONNRESET` | Not tried |
+
+So what is said above about `Tflush` and signals is right. What an answer does that crosses a `Tflush` was not seen: a program
+that is being killed can not tell.
+
+**A short answer is not enough for Linux.** This was not expected. If a program asks for 64 bytes and the answer has 6, the
+kernel sends another `Tread` for the other 58, at the offset after them. The program gets nothing until that is answered. So it
+does not see an event before the next one, and if it is killed, the first is lost. That is so for all sizes that were tried,
+and with `O_NONBLOCK` and `O_DIRECT`.
+
+A driver can avoid it: if an answer had fewer bytes than there was room for, the next read of the same open file at exactly the
+offset where it ended gets 0 bytes, once. Linux then gives the program what there is. The next `read` of the program begins at
+the same offset, and waits. After an answer that fills the request Linux does not ask again, and the driver must not end the
+file then: a program would take that as the end.
+
+- It belongs into the driver, as only that knows whether its file is a stream.
+- A parked answer has 8 KiB at most, and the driver can not tell whether more was asked for. So its records should not fill
+  8 KiB exactly.
+- A client that speaks 9P itself can get that end of the file too. It does not if it always reads at offset 0.
+
+`RecordFs` in `test/vm/device-9p.cpp` does this.
 
 ## Risks
 

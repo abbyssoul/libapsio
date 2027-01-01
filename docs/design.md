@@ -113,7 +113,9 @@ would soon be all of them. So a driver can let requests wait without one, with `
   session ends, they are dropped at once, and do not hold up the end of the server.
 - **There is no time limit,** and a session that waits is not idle. `ServerStats::parked` has their number.
 
-On Linux, a program can only be interrupted in such a request by a signal that ends it. Windows can not wait for descriptors
+On Linux, a program can only be interrupted in such a request by a signal that ends it. Linux also gives a program nothing of a
+short answer before it has asked for the rest, so a driver has to end its file once after each, see [what Linux
+does](proposals/parked-requests.md#what-linux-does). `test/vm/run.sh` tests both. Windows can not wait for descriptors
 of drivers, so there the driver is not asked, and threads are used. See the
 [proposal](proposals/parked-requests.md) for the reasons.
 

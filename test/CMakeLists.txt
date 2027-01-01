@@ -92,3 +92,10 @@ if (APSIO_WITH_TLS)
 endif()
 # With a shared library, its internals have to be part of the test
 target_sources(test_bufferAllocation PRIVATE ../src/buffers.cpp ../src/sendGate.cpp)
+
+# Not a test by itself: the server for test/vm/run.sh
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(device-9p EXCLUDE_FROM_ALL vm/device-9p.cpp)
+  target_include_directories(device-9p PRIVATE ${PROJECT_SOURCE_DIR}/examples ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(device-9p PRIVATE ${PROJECT_NAME})
+endif()
