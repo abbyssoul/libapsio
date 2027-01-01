@@ -95,7 +95,9 @@ struct Job final
 	PipedMessage					message{};  //!< What is left of the response otherwise
 
 	std::optional<FileWork>			work{};
-	std::list<ParkedRequest>		parked{};  //!< One, or none: a sync that waits for its file once earlier writes are done
+	/// With one, or null: a sync that waits for its file once earlier writes are done. Not a list itself: on Windows, even
+	/// an empty one allocates, and a job can be needed when there is no memory.
+	std::unique_ptr<std::list<ParkedRequest>> parked{};
 	FileWork::Outcome				outcome{Solace::types::okTag, Solace::uint64{0}};
 	std::atomic<bool>				isAbandoned{false};  //!< Nobody waits for the work any more: do not begin it
 	asio::error_code				sendError{};

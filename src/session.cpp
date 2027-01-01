@@ -1109,12 +1109,12 @@ ClientSession::startHeldWork() {
 		auto* const next = _jobs.after(*job);
 		hasWrite = job->isUnfinished() && job->isOfKind(FileWork::Reply::Write);
 		if (job->state == Job::State::Held) {
-			if (job->parked.empty()) {
+			if (!job->parked) {
 				hand(*job);
 			} else {
-				auto request = mv(job->parked);
+				auto const request = mv(job->parked);
 				drop(*job);  // It is no work from now on
-				park(mv(request));
+				park(mv(*request));
 			}
 			if (_isTerminated) {
 				return;
@@ -1816,8 +1816,10 @@ ClientSession::forEachParked(F&& function) noexcept {
 		function(request);
 	}
 	for (auto* job = _jobs.front(); job != nullptr; job = _jobs.after(*job)) {
-		for (auto& request : job->parked) {
-			function(request);
+		if (job->parked) {
+			for (auto& request : *job->parked) {
+				function(request);
+			}
 		}
 	}
 }
@@ -1848,7 +1850,8 @@ ClientSession::awaitFile(ParkedRequest::What const& what, int descriptor, std::u
 		job->tag = what.tag;
 		job->state = Job::State::Held;
 		job->work.emplace(FileWork{.reply = FileWork::Reply::FSync, .content = {}});
-		job->parked = mv(request);
+		job->parked = std::make_unique<std::list<ParkedRequest>>();
+		job->parked->splice(job->parked->end(), request);
 		adopt(mv(job));
 	} else {
 		park(mv(request));
